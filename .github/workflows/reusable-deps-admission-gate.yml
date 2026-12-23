@@ -1,0 +1,238 @@
+name: Reusable Dependency Admission Gate
+
+on:
+  workflow_call:
+    inputs:
+      repo_name:
+        description: Optional repository name for dep-budget-baseline.json lookup (defaults to caller repo name)
+        type: string
+        required: false
+        default: ''
+      mode:
+        description: Gate mode ('observe' non-blocking or 'enforce' blocking)
+        type: string
+        required: false
+        default: 'observe'
+      max_direct:
+        description: Optional explicit direct dependency ceiling override
+        type: string
+        required: false
+        default: ''
+      max_lockfile:
+        description: Optional explicit lockfile entry ceiling override
+        type: string
+        required: false
+        default: ''
+      retired:
+        description: Comma-separated list of retired packages disallowed in manifests
+        type: string
+        required: false
+        default: 'tsx,recharts,eslint-config-next,sanitize-html,framer-motion'
+      allow_retired:
+        description: Comma-separated list of retired packages explicitly exempted for this repo
+        type: string
+        required: false
+        default: ''
+      first_party_pkg:
+        description: Optional first-party npm package name (requires first_party_repo)
+        type: string
+        required: false
+        default: ''
+      first_party_repo:
+        description: Optional first-party GitHub owner/repo (requires first_party_pkg)
+        type: string
+        required: false
+        default: ''
+      min_age_hours:
+        description: Minimum npm publish age in hours for newly added/changed lockfile packages
+        type: string
+        required: false
+        default: '48'
+      skip_network:
+        description: Skip live npm registry soak, OSV vulnerability, and provenance queries
+        type: boolean
+        required: false
+        default: false
+      bom-file:
+        description: Optional path to fleet-bom.json for BOM alignment check (defaults to fleet-ci-gate/fleet-bom.json if present)
+        type: string
+        required: false
+        default: 'fleet-ci-gate/fleet-bom.json'
+      enforce-bom:
+        description: Promote Fleet BOM drift findings to blocking errors in enforce mode (default false, advisory only)
+        type: boolean
+        required: false
+        default: false
+      tooling_ref:
+        description: Required 40-char lowercase commit SHA of kjgryboski/fleet-ci-gate to check out
+        type: string
+        required: true
+    secrets:
+      fleet_deps_token:
+        description: Read-only token with contents:read access to kjgryboski/fleet-ci-gate (defaults to github.token for same-repo calls)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  deps-admission-gate:
+    name: Dependency Admission Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate event and pinned tooling_ref SHA
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TOOLING_REF: ${{ inputs.tooling_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request_target" ]; then
+            echo "ERROR: pull_request_target is explicitly forbidden for reusable-deps-admission-gate; use pull_request instead." >&2
+            exit 1
+          fi
+          if ! [[ "$INPUT_TOOLING_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: inputs.tooling_ref must be a lowercase 40-char commit SHA of kjgryboski/fleet-ci-gate." >&2
+            exit 1
+          fi
+
+      - name: Checkout target repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: target-repo
+          # PR merge commits only need HEAD^1/HEAD^2; push (BEFORE_SHA) and merge-base events need full history
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          persist-credentials: false
+
+      - name: Checkout fleet-ci-gate tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kjgryboski/fleet-ci-gate
+          ref: ${{ inputs.tooling_ref }}
+          token: ${{ secrets.fleet_deps_token || github.token }}
+          path: fleet-ci-gate
+          persist-credentials: false
+
+      - name: Setup Node.js 24.22.2
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.22.2"
+
+      - name: Run dependency admission gate
+        env:
+          INPUT_REPO_NAME: ${{ inputs.repo_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_MAX_DIRECT: ${{ inputs.max_direct }}
+          INPUT_MAX_LOCKFILE: ${{ inputs.max_lockfile }}
+          INPUT_RETIRED: ${{ inputs.retired }}
+          INPUT_ALLOW_RETIRED: ${{ inputs.allow_retired }}
+          INPUT_FIRST_PARTY_PKG: ${{ inputs.first_party_pkg }}
+          INPUT_FIRST_PARTY_REPO: ${{ inputs.first_party_repo }}
+          INPUT_MIN_AGE_HOURS: ${{ inputs.min_age_hours }}
+          INPUT_SKIP_NETWORK: ${{ inputs.skip_network }}
+          INPUT_BOM_FILE: ${{ inputs.bom-file }}
+          INPUT_ENFORCE_BOM: ${{ inputs.enforce-bom }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPO_FULL_NAME: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "pull_request_target" ]; then
+            echo "ERROR: pull_request_target is explicitly forbidden for reusable-deps-admission-gate." >&2
+            exit 1
+          fi
+
+          REPO_NAME="${INPUT_REPO_NAME:-${REPO_FULL_NAME##*/}}"
+          DEFAULT_REF="origin/${DEFAULT_BRANCH:-main}"
+          TARGET_DIR="${TARGET_REPO_DIR:-target-repo}"
+          HEAD_SHA="$(git -C "$TARGET_DIR" rev-parse HEAD)"
+          BASE_REF=""
+
+          resolve_distinct_commit() {
+            local candidate="$1"
+            if [ -z "$candidate" ]; then
+              return 1
+            fi
+            local resolved
+            if ! resolved="$(git -C "$TARGET_DIR" rev-parse --verify --quiet "${candidate}^{commit}" 2>/dev/null)"; then
+              return 1
+            fi
+            if [ "$resolved" = "$HEAD_SHA" ]; then
+              return 1
+            fi
+            printf '%s' "$resolved"
+            return 0
+          }
+
+          # BEGIN_BASE_RESOLUTION
+          case "$EVENT_NAME" in
+            pull_request)
+              # On PR merge commits, HEAD^1 is the exact merge-base parent (never stale pull_request.base.sha)
+              if git -C "$TARGET_DIR" rev-parse --verify --quiet "HEAD^2^{commit}" >/dev/null 2>&1; then
+                BASE_REF="$(resolve_distinct_commit "HEAD^1" || true)"
+              elif [ -n "$PR_BASE_SHA" ]; then
+                BASE_REF="$(resolve_distinct_commit "$PR_BASE_SHA" || true)"
+              fi
+              ;;
+            push)
+              # On push events, use BEFORE_SHA (never HEAD^1, which would miss earlier commits before a merge)
+              if [[ "$BEFORE_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+                BASE_REF="$(resolve_distinct_commit "$BEFORE_SHA" || true)"
+              elif [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] && [ -n "$DEFAULT_REF" ]; then
+                MB="$(git -C "$TARGET_DIR" merge-base "$DEFAULT_REF" HEAD 2>/dev/null || true)"
+                BASE_REF="$(resolve_distinct_commit "$MB" || true)"
+              fi
+              ;;
+            *)
+              if [ -n "$DEFAULT_REF" ]; then
+                MB="$(git -C "$TARGET_DIR" merge-base "$DEFAULT_REF" HEAD 2>/dev/null || true)"
+                BASE_REF="$(resolve_distinct_commit "$MB" || true)"
+              fi
+              ;;
+          esac
+
+          if [ -z "$BASE_REF" ]; then
+            echo "ERROR: unable to resolve a base commit distinct from HEAD (${HEAD_SHA}) for event=${EVENT_NAME}; refusing HEAD self-compare." >&2
+            BASE_REF="__UNRESOLVED_BASE_REF__"
+          fi
+          # END_BASE_RESOLUTION
+
+          ARGS=(
+            --cwd "$TARGET_DIR"
+            --base "$BASE_REF"
+            --head HEAD
+            --repo "$REPO_NAME"
+            --mode "$INPUT_MODE"
+            --retired "$INPUT_RETIRED"
+            --min-age-hours "$INPUT_MIN_AGE_HOURS"
+          )
+
+          if [ -f "fleet-ci-gate/dep-budget-baseline.json" ]; then
+            ARGS+=(--budget-file fleet-ci-gate/dep-budget-baseline.json)
+          fi
+          if [ -n "$INPUT_MAX_DIRECT" ]; then
+            ARGS+=(--max-direct "$INPUT_MAX_DIRECT")
+          fi
+          if [ -n "$INPUT_MAX_LOCKFILE" ]; then
+            ARGS+=(--max-lockfile "$INPUT_MAX_LOCKFILE")
+          fi
+          if [ -n "$INPUT_ALLOW_RETIRED" ]; then
+            ARGS+=(--allow-retired "$INPUT_ALLOW_RETIRED")
+          fi
+          if [ -n "$INPUT_FIRST_PARTY_PKG" ] || [ -n "$INPUT_FIRST_PARTY_REPO" ]; then
+            ARGS+=(--first-party-pkg "$INPUT_FIRST_PARTY_PKG" --first-party-repo "$INPUT_FIRST_PARTY_REPO")
+          fi
+          if [ "$INPUT_SKIP_NETWORK" = "true" ]; then
+            ARGS+=(--skip-network)
+          fi
+          if [ -n "$INPUT_BOM_FILE" ]; then
+            ARGS+=(--bom "$INPUT_BOM_FILE")
+          fi
+          if [ "$INPUT_ENFORCE_BOM" = "true" ]; then
+            ARGS+=(--enforce-bom)
+          fi
+
+          node fleet-ci-gate/deps-admission-gate.mjs "${ARGS[@]}"

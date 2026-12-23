@@ -1,0 +1,135 @@
+name: Publish Fleet CI Tools
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'fleet-ci-tools/**'
+      - '.github/workflows/publish-tools.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-publish-fleet-ci-tools:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve latest fleet-ci-tools commit and check GHCR state
+        id: state
+        run: |
+          set -euo pipefail
+          # Always key the immutable tag by the latest commit touching fleet-ci-tools/ on main so
+          # push and manual workflow_dispatch share one consistent artifact identity (never rolls back :v1).
+          TOOLS_SHA="$(git log -1 --format=%H -- fleet-ci-tools/)"
+          if [ -z "$TOOLS_SHA" ]; then
+            echo "ERROR: could not resolve fleet-ci-tools commit SHA" >&2
+            exit 1
+          fi
+          SHA_TAG="ghcr.io/kjgryboski/fleet-ci-gate-tools:sha-${TOOLS_SHA}"
+          V1_TAG="ghcr.io/kjgryboski/fleet-ci-gate-tools:v1"
+          INSPECT_OUT="$(mktemp)"
+          INSPECT_ERR="$(mktemp)"
+          SHA_EXISTS=0
+          SHA_DIGEST=""
+          if docker manifest inspect "$SHA_TAG" >"$INSPECT_OUT" 2>"$INSPECT_ERR"; then
+            SHA_EXISTS=1
+            SHA_DIGEST="$(sha256sum "$INSPECT_OUT" | awk '{print $1}')"
+          elif grep -qiE "manifest unknown|no such manifest" "$INSPECT_ERR" "$INSPECT_OUT"; then
+            echo "Immutable ${SHA_TAG} not yet present in GHCR; build & publish required."
+          else
+            echo "ERROR: failed to inspect ${SHA_TAG} in GHCR (fail-closed):" >&2
+            cat "$INSPECT_ERR" "$INSPECT_OUT" >&2
+            exit 1
+          fi
+          V1_DIGEST=""
+          V1_OUT="$(mktemp)"
+          V1_ERR="$(mktemp)"
+          if docker manifest inspect "$V1_TAG" >"$V1_OUT" 2>"$V1_ERR"; then
+            V1_DIGEST="$(sha256sum "$V1_OUT" | awk '{print $1}')"
+          elif grep -qiE "manifest unknown|no such manifest" "$V1_ERR" "$V1_OUT"; then
+            echo "Mutable ${V1_TAG} not yet present in GHCR; will publish."
+          else
+            echo "ERROR: failed to inspect ${V1_TAG} in GHCR (fail-closed):" >&2
+            cat "$V1_ERR" "$V1_OUT" >&2
+            exit 1
+          fi
+          NEED_PUBLISH="true"
+          if [ "$SHA_EXISTS" -eq 1 ] && [ -n "$SHA_DIGEST" ] && [ "$SHA_DIGEST" = "$V1_DIGEST" ]; then
+            echo "GHCR ${SHA_TAG} and :v1 already match (${SHA_DIGEST}); no rebuild needed."
+            NEED_PUBLISH="false"
+          fi
+          echo "tools_sha=${TOOLS_SHA}" >> "$GITHUB_OUTPUT"
+          echo "sha_exists=${SHA_EXISTS}" >> "$GITHUB_OUTPUT"
+          echo "need_publish=${NEED_PUBLISH}" >> "$GITHUB_OUTPUT"
+      - name: Verify Dockerfile stays on Node 24 LTS and matches packageManager
+        if: steps.state.outputs.need_publish == 'true'
+        run: |
+          python3 -B -c '
+          import json, re
+          from pathlib import Path
+          df = Path("fleet-ci-tools/Dockerfile").read_text(encoding="utf-8")
+          pj = json.loads(Path("fleet-ci-tools/package.json").read_text(encoding="utf-8"))
+          assert re.search(r"^FROM\s+node:24-alpine@sha256:[0-9a-f]{64}\b", df, re.M), "Dockerfile must pin node:24-alpine@sha256"
+          pm = str(pj.get("packageManager") or "")
+          assert pm.startswith("pnpm@"), f"Expected pnpm packageManager, got {pm!r}"
+          assert f"corepack prepare {pm} --activate" in df, f"Dockerfile corepack pin must match packageManager {pm!r}"
+          print("Dockerfile contract verified:", pm)
+          '
+      - name: Build, smoke-test, and publish exact artifact to GHCR
+        if: steps.state.outputs.need_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TOOLS_SHA: ${{ steps.state.outputs.tools_sha }}
+          SHA_EXISTS: ${{ steps.state.outputs.sha_exists }}
+        run: |
+          set -euo pipefail
+          SHA_TAG="ghcr.io/kjgryboski/fleet-ci-gate-tools:sha-${TOOLS_SHA}"
+          V1_TAG="ghcr.io/kjgryboski/fleet-ci-gate-tools:v1"
+          should_promote_v1() {
+            LATEST_TOOLS_SHA="$(gh api "repos/${REPO}/commits?sha=main&path=fleet-ci-tools&per_page=1" --jq '.[0].sha')"
+            if [ -z "$LATEST_TOOLS_SHA" ]; then
+              echo "ERROR: failed to resolve latest fleet-ci-tools commit SHA on main" >&2
+              exit 1
+            fi
+            [ "$LATEST_TOOLS_SHA" = "$TOOLS_SHA" ]
+          }
+          if [ "$SHA_EXISTS" -eq 1 ]; then
+            echo "Immutable ${SHA_TAG} already exists in GHCR; preserving original digest and syncing :v1."
+            docker pull "$SHA_TAG"
+            docker run --rm "$SHA_TAG" 'node -v && lhci --version && lighthouse --version && stryker --version && react-doctor --version && chromium-browser --version'
+            if should_promote_v1; then
+              docker tag "$SHA_TAG" "$V1_TAG"
+              docker push "$V1_TAG"
+            else
+              echo "Skipping :v1 tag update because a newer fleet-ci-tools commit supersedes ${TOOLS_SHA}."
+            fi
+            exit 0
+          fi
+          docker build -t "$SHA_TAG" -t "$V1_TAG" fleet-ci-tools
+          docker run --rm "$SHA_TAG" 'node -v && lhci --version && lighthouse --version && stryker --version && react-doctor --version && chromium-browser --version'
+          docker push "$SHA_TAG"
+          if should_promote_v1; then
+            docker push "$V1_TAG"
+          else
+            echo "Skipping :v1 tag update because a newer fleet-ci-tools commit supersedes ${TOOLS_SHA}; immutable $SHA_TAG pushed."
+          fi
