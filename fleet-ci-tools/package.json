@@ -7,7 +7,7 @@
     "@lhci/cli": "0.18.0",
     "@stryker-mutator/core": "10.2.0",
     "@stryker-mutator/vitest-runner": "10.2.0",
-    "lighthouse": "13.9.0",
+    "lighthouse": "13.9.1",
     "react-doctor": "^0.9.0"
   }
 }
