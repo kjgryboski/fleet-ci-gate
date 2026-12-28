@@ -1215,5 +1215,70 @@ export async function GET(req: Request) {
             r_sym_d = self._run("audit", "--root", str(root), "--no-cache", "--json")
             self.assertEqual(r_sym_d.returncode, 2, r_sym_d.stderr)
 
+
+    def test_schema_qualified_from_and_rpc_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "package.json").write_text('{"name":"schema-test","dependencies":{"next":"15.0.0"}}')
+            rfile = root / "src/app/api/archive/route.ts"
+            rfile.parent.mkdir(parents=True, exist_ok=True)
+            rfile.write_text(
+                "import { requireAdmin } from '@/lib/auth';\n"
+                "const outerDb = createClient().schema('analytics');\n"
+                "export async function GET() {\n"
+                "  await requireAdmin();\n"
+                "  const sb = createClient();\n"
+                "  const db = sb.schema('archive');\n"
+                "  await db.from('orders').select('*');\n"
+                "  await sb.from('archive.invoices').select('*');\n"
+                "  await sb.schema('archive').rpc('calc_totals');\n"
+                "  await obj.db.from('prop_not_alias').select('*');\n"
+                "  // sb.schema('fake').from('ignored')\n"
+                "  return Response.json({});\n"
+                "}\n"
+                "export async function POST() {\n"
+                "  await requireAdmin();\n"
+                "  const sb = createClient();\n"
+                "  const db = sb.schema('public');\n"
+                "  await db.rpc('calc');\n"
+                "  return Response.json({});\n"
+                "}\n"
+                "export async function PUT(outerDb: any) {\n"
+                "  await requireAdmin();\n"
+                "  await outerDb.from('shadowed_param').select('*');\n"
+                "  return Response.json({});\n"
+                "}\n"
+                "export async function DELETE() {\n"
+                "  await requireAdmin();\n"
+                "  const outerDb = createClient();\n"
+                "  await outerDb.from('shadowed_local').select('*');\n"
+                "  return Response.json({});\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r = self._run("audit", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            items = json.loads(r.stdout)["items"]
+            self.assertEqual(len(items), 1)
+            it = items[0]
+            self.assertEqual(
+                it["tables"],
+                ["archive.invoices", "archive.orders", "prop_not_alias", "shadowed_local", "shadowed_param"],
+            )
+            self.assertEqual(it["rpcs"], ["archive.calc_totals", "public.calc"])
+
+            # Single-line exported arrow handler must NOT swallow nested `const db = sb.schema('archive')`!
+            afile = root / "src/app/api/arrow-alias/route.ts"
+            afile.parent.mkdir(parents=True, exist_ok=True)
+            afile.write_text(
+                "import { requireAdmin } from '@/lib/auth';\n"
+                "export const GET = async () => { const db = sb.schema('archive'); return Response.json(await db.from('orders').select()); };\n",
+                encoding="utf-8",
+            )
+            r2 = self._run("audit", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            by_r = {x["route"]: x for x in json.loads(r2.stdout)["items"]}
+            self.assertEqual(by_r["/api/arrow-alias"]["tables"], ["archive.orders"])
+
 if __name__ == "__main__":
     unittest.main()

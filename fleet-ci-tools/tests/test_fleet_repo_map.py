@@ -26,7 +26,7 @@ class TestFleetRepoMap(unittest.TestCase):
     def test_version(self):
         r = self._run("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.strip(), "fleet-repo-map 1.0.1")
+        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.0.0")
 
     def test_cleanroom_exit_2(self):
         for tok in ("ledgercheck", "lcui", "fliff-kalshi-tracker"):
@@ -719,7 +719,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
     def test_version_is_1_0_1(self) -> None:
         r = self._run("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("1.0.1", r.stdout)
+        self.assertIn("2.0.0", r.stdout)
 
     def test_git_ls_files_error_exits_3(self) -> None:
         import shutil, stat
@@ -746,6 +746,999 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
             r = self._run("--root", str(repo), "--check", "--no-cache", env_extra=env_extra)
             self.assertEqual(r.returncode, 3, f"expected exit 3, got {r.returncode}: stderr={r.stderr}")
             self.assertIn("git ls-files", r.stderr)
+
+
+
+    def test_v2_structural_mode_invariant_to_ordinary_file_churn(self):
+        """Phase 0: --mode structural MUST stay byte-identical when ordinary files are added/removed."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "package.json").write_text('{"dependencies":{"next":"16.0.0","@supabase/supabase-js":"2.0.0"}}\n')
+            (root / "src/app/api/items").mkdir(parents=True)
+            (root / "src/app/api/items/route.ts").write_text("export async function GET() { return Response.json({}); }\n")
+            (root / "src/lib").mkdir(parents=True)
+            (root / "src/lib/a.ts").write_text("export const a = 1;\n")
+            (root / "supabase/migrations").mkdir(parents=True)
+            (root / "supabase/migrations/001_init.sql").write_text("CREATE TABLE public.items (id int);\n")
+            (root / "docs/generated").mkdir(parents=True)
+
+            rw = self._run("--root", str(root), "--mode", "structural", "--write", "--no-cache")
+            self.assertEqual(rw.returncode, 0, rw.stderr)
+            before = (root / "docs/generated/REPO-MAP.md").read_text()
+            self.assertIn("**Mode:** `structural`", before)
+            self.assertNotIn("Files (non-ignored)", before)
+            self.assertIn("`/api/items`", before)
+            self.assertIn("`src/`", before)
+
+            # Add 2 ordinary helper + test files and another route under same `/api/items` prefix
+            (root / "src/lib/b.ts").write_text("export const b = 2;\n")
+            (root / "src/lib/b.test.ts").write_text("import { b } from './b';\n")
+            (root / "src/app/api/items/detail").mkdir(parents=True)
+            (root / "src/app/api/items/detail/route.ts").write_text("export async function GET() { return Response.json({}); }\n")
+
+            rc = self._run("--root", str(root), "--mode", "structural", "--check", "--no-cache")
+            self.assertEqual(rc.returncode, 0, f"ordinary file churn should NOT drift structural mode: {rc.stderr}")
+
+            # Adding a NEW top-level directory MUST trigger structural drift (rc=1)
+            (root / "workers").mkdir()
+            (root / "workers/run.ts").write_text("export const w = 1;\n")
+            rc2 = self._run("--root", str(root), "--mode", "structural", "--check", "--no-cache")
+            self.assertEqual(rc2.returncode, 1)
+
+    def test_v2_live_cache_hit_and_dirty_invalidation_and_no_cache(self):
+        """Phase 1: --live caches by HEAD+dirty state, invalidates on edit, and --no-cache writes zero files."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            xdg = Path(td) / "xdg"
+            root.mkdir()
+            xdg.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            (root / "README.md").write_text("# hi\n")
+            (root / "src").mkdir()
+            (root / "src/a.ts").write_text("export const x = 1;\n")
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+            env = dict(os.environ, XDG_RUNTIME_DIR=str(xdg))
+            r_nc = subprocess.run([str(TOOL_PATH), "graph", "--root", str(root), "--no-cache"], capture_output=True, text=True, env=env)
+            self.assertEqual(r_nc.returncode, 0, r_nc.stderr)
+            self.assertFalse((xdg / "fleet-repo-map").exists(), "--no-cache must write zero cache files")
+
+            r1 = subprocess.run([str(TOOL_PATH), "slice", "src/a.ts", "--root", str(root), "--live", "--json"], capture_output=True, text=True, env=env)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            d1 = json.loads(r1.stdout)
+            self.assertFalse(d1["cache_hit"])
+
+            r2 = subprocess.run([str(TOOL_PATH), "slice", "src/a.ts", "--root", str(root), "--live", "--json"], capture_output=True, text=True, env=env)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            d2 = json.loads(r2.stdout)
+            self.assertTrue(d2["cache_hit"])
+
+            # Mutate file -> fingerprint MUST change -> cache miss & fresh result
+            (root / "src/a.ts").write_text("export const x = 1;\nexport const y = 2;\n")
+            r3 = subprocess.run([str(TOOL_PATH), "slice", "src/a.ts", "--root", str(root), "--live", "--json"], capture_output=True, text=True, env=env)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            d3 = json.loads(r3.stdout)
+            self.assertFalse(d3["cache_hit"])
+
+    def test_v2_pagerank_hubs_cycles_graph_slice_and_blast_radius(self):
+        """Phase 2: PageRank hubs, Tarjan cycle detection, unified repo-graph.json, slice, blast-radius, clean-room."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo"
+            root.mkdir()
+            (root / "package.json").write_text('{"dependencies":{"next":"16.0.0","@supabase/supabase-js":"2.0.0"}}\n')
+            (root / "tsconfig.json").write_text(
+                '{\n  // JSONC comment\n  "compilerOptions": {\n    "paths": { "@/*": ["./src/*"] },\n  },\n  /* block comment */\n  "include": ["**/*.ts", "**/*.tsx"],\n}\n'
+            )
+            (root / "src/lib").mkdir(parents=True)
+            (root / "src/app/api/orders").mkdir(parents=True)
+            (root / "src/app/api/orders/route.test.ts").write_text(
+                "import { GET } from './route';\nconst url = '/api/orders';\n"
+            )
+            # Core hub imported by 3 modules
+            (root / "src/lib/auth.ts").write_text("export function requireAdmin() { return true; }\nexport type Role = 'admin';\n")
+            (root / "src/lib/a.ts").write_text("import { requireAdmin } from '@/lib/auth';\nimport { b } from './b';\nexport const a = () => [requireAdmin, b];\n")
+            (root / "src/lib/b.ts").write_text("import { requireAdmin } from '@/lib/auth';\nimport { a } from './a';\nexport const b = () => [requireAdmin, a];\n")
+            (root / "src/app/api/orders/route.ts").write_text(
+                "import { requireAdmin } from '@/lib/auth';\n"
+                "import { createAdminClientTyped } from '@/lib/supabase';\n"
+                "export async function GET() {\n"
+                "  await requireAdmin();\n"
+                "  const db = createAdminClientTyped();\n"
+                "  await db.rpc('get_orders');\n"
+                "  return Response.json(await db.from('orders').select());\n"
+                "}\n"
+            )
+            (root / "supabase/migrations").mkdir(parents=True)
+            (root / "supabase/migrations/20261201_orders.sql").write_text(
+                "CREATE TABLE public.orders (id uuid primary key);\n"
+                "ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;\n"
+                "ALTER TABLE public.orders FORCE ROW LEVEL SECURITY;\n"
+                "CREATE POLICY orders_sel ON public.orders FOR SELECT TO authenticated USING (true);\n"
+                "CREATE OR REPLACE FUNCTION public.get_orders() RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1; $$;\n"
+            )
+            (root / ".codex").mkdir()
+            (root / "docs").mkdir()
+            (root / "docs/orders.md").write_text("# Orders\n")
+            (root / ".codex/context-manifest.json").write_text(
+                json.dumps({"routes": [{"name": "orders", "paths": ["src/app/api/orders/**"], "documents": [{"path": "docs/orders.md", "required": True}]}]})
+            )
+
+            # Unified graph JSON
+            out_g = Path(td) / "out-graph.json"
+            rg = self._run("graph", "--root", str(root), "--no-cache", "--output", str(out_g), "--json")
+            self.assertEqual(rg.returncode, 0, rg.stderr)
+            g = json.loads(out_g.read_text())
+            self.assertEqual(g["schema_version"], 1)
+            self.assertEqual(g["hubs"][0]["file"], "src/lib/auth.ts")
+            self.assertGreaterEqual(g["hubs"][0]["in_degree"], 3)
+            self.assertEqual(g["stats"]["cycles"], 1)
+            self.assertEqual(g["cycles"][0], ["src/lib/a.ts", "src/lib/b.ts"])
+
+            # Slice on API route
+            rs = self._run("slice", "/api/orders", "--root", str(root), "--no-cache", "--hops", "2", "--json")
+            self.assertEqual(rs.returncode, 0, rs.stderr)
+            sl = json.loads(rs.stdout)
+            self.assertTrue(sl["ok"])
+            self.assertIn("src/app/api/orders/route.ts", sl["matched_files"])
+            self.assertIn("src/lib/auth.ts", sl["callees_1hop"])
+            self.assertIn("src/app/api/orders/route.test.ts", sl["tests"])
+            self.assertIn("docs/orders.md", sl["governing_docs"])
+            self.assertIn("public.get_orders()", sl["rpcs"])
+            self.assertNotIn("note", sl["rpcs"]["public.get_orders()"], f"RPC join missed migration index: {sl['rpcs']['public.get_orders()']}")
+            self.assertEqual(sl["rpcs"]["public.get_orders()"]["security"], "DEFINER")
+            self.assertEqual(sl["rpcs"]["public.get_orders()"]["file"], "supabase/migrations/20261201_orders.sql")
+            self.assertIn("public.orders", sl["tables"])
+            self.assertTrue(sl["tables"]["public.orders"]["force_rls"])
+
+            # Verify graph RPC route_callers populated via signature-agnostic join
+            rpc_rec = g["nodes"]["sql_rpcs"]["public.get_orders()"]
+            self.assertEqual(rpc_rec["security"], "DEFINER")
+            self.assertEqual(len(rpc_rec["route_callers"]), 1)
+            self.assertEqual(rpc_rec["route_callers"][0]["route"], "/api/orders")
+
+            # Blast-radius on SQL table `orders`
+            rb = self._run("blast-radius", "orders", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rb.returncode, 0, rb.stderr)
+            br = json.loads(rb.stdout)
+            self.assertTrue(br["ok"])
+            self.assertIn("public.orders", br["tables"])
+            self.assertTrue(br["tables"]["public.orders"]["rls_enabled"])
+            self.assertTrue(br["tables"]["public.orders"]["force_rls"])
+            self.assertIn("supabase/migrations/20261201_orders.sql", br["migrations"])
+            self.assertEqual(len(br["rls_policies"]), 1)
+            self.assertIn("/api/orders", br["service_role_routes"])
+            self.assertIn("src/app/api/orders/route.test.ts", br["tests"])
+            self.assertIn("docs/orders.md", br["governing_docs"])
+
+            # Blast-radius on RPC `get_orders` MUST find RPC metadata, migration, and /api/orders
+            rbr = self._run("blast-radius", "get_orders", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rbr.returncode, 0, rbr.stderr)
+            br_rpc = json.loads(rbr.stdout)
+            self.assertTrue(br_rpc["ok"])
+            self.assertIn("public.get_orders()", br_rpc["rpcs"])
+            self.assertEqual(br_rpc["rpcs"]["public.get_orders()"]["security"], "DEFINER")
+            self.assertIn("supabase/migrations/20261201_orders.sql", br_rpc["migrations"])
+            self.assertIn("/api/orders", br_rpc["service_role_routes"])
+
+            # Full-mode markdown includes PageRank hub table & cycle note
+            rf = self._run("--root", str(root), "--mode", "full", "--no-cache", "--stdout")
+            self.assertEqual(rf.returncode, 0, rf.stderr)
+            self.assertIn("### Core Module Hubs (PageRank)", rf.stdout)
+            self.assertIn("`src/lib/auth.ts`", rf.stdout)
+            self.assertIn("Import cycles:", rf.stdout)
+
+            # Clean-room exit 2 on all new subcommands
+            for sub in ("graph", "slice", "blast-radius"):
+                args_c = [sub] + (["foo"] if sub != "graph" else []) + ["--root", "/tmp/ledgercheck", "--no-cache"]
+                rcr = self._run(*args_c)
+                self.assertEqual(rcr.returncode, 2, f"{sub} failed clean-room exit 2: {rcr.stderr}")
+
+
+    def test_v2_r2_untracked_dir_invalidation_and_turso_structural_gt10_prefixes(self):
+        """Astra P1-4 & P1-5 regressions: untracked dir edits invalidate live cache; Turso structural ignores frequency."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "tursoapp"
+            xdg = Path(td) / "xdg"
+            root.mkdir()
+            xdg.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            (root / "package.json").write_text('{"dependencies":{"next":"16.0.0","@libsql/client":"0.14.0"}}\n')
+            for i in range(12):
+                d = root / f"src/app/api/p{i:02d}"
+                d.mkdir(parents=True)
+                (d / "route.ts").write_text("export async function GET() { return Response.json({}); }\n")
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+            # Write structural map
+            rw = self._run("--root", str(root), "--mode", "structural", "--write", "--no-cache")
+            self.assertEqual(rw.returncode, 0, rw.stderr)
+            # Add 5 routes under prefix p11 (was #12 alphabetically/frequency) -> structural map MUST NOT drift!
+            for j in range(5):
+                sub = root / f"src/app/api/p11/s{j}"
+                sub.mkdir(parents=True)
+                (sub / "route.ts").write_text("export async function GET() { return Response.json({}); }\n")
+            subprocess.run(["git", "add", "src/app/api/p11"], cwd=root, check=True)
+            rc = self._run("--root", str(root), "--mode", "structural", "--check", "--no-cache")
+            self.assertEqual(rc.returncode, 0, f"Turso structural drifted on existing prefix frequency change: {rc.stderr}")
+
+            # Untracked directory in-place file edit MUST invalidate --live graph cache!
+            udir = root / "src/app/api/untracked-dir"
+            udir.mkdir(parents=True)
+            ufile = udir / "route.ts"
+            ufile.write_text("export async function GET() { return Response.json({}); }\n")
+            env = dict(os.environ, XDG_RUNTIME_DIR=str(xdg))
+            r1 = subprocess.run([str(TOOL_PATH), "graph", "--root", str(root), "--live"], capture_output=True, text=True, env=env)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            # Edit file inside untracked dir (same directory mtime, file content & size change)
+            ufile.write_text("export async function GET() { await requireAdmin(); return Response.json({ ok: true }); }\n")
+            r2 = subprocess.run([str(TOOL_PATH), "slice", "src/app/api/untracked-dir/route.ts", "--root", str(root), "--live", "--json"], capture_output=True, text=True, env=env)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            sl = json.loads(r2.stdout)
+            self.assertFalse(sl["cache_hit"], "in-place edit inside untracked dir MUST invalidate live cache")
+            self.assertEqual(sl["routes"][0]["auth_class"], "session-rbac")
+
+
+    def test_v2_r3_exact_overload_migration_roots_catalogs_and_gt24_dirs(self):
+        """Astra Round-2 P1-2, P1-3, P1-4 + non-blocking sensitivity regressions."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "r3app"
+            root.mkdir()
+            (root / "package.json").write_text('{"dependencies":{"next":"16.0.0"}}\n')
+            # Custom non-default tsconfig alias `@custom/*` + `**/*.ts` to prove JSONC parser works beyond fallback
+            (root / "tsconfig.json").write_text(
+                '{\n  // JSONC line comment\n  "compilerOptions": { "paths": { "@custom/*": ["./custom/*"] }, },\n  /* block comment */\n  "include": ["**/*.ts"]\n}\n'
+            )
+            (root / "custom").mkdir()
+            (root / "custom/helper.ts").write_text("export const h = 1;\n")
+            # Pure server-action Next.js app (NO /api/ routes!) + db/migrations/ root (NO supabase/migrations/!)
+            (root / "src/lib/actions").mkdir(parents=True)
+            (root / "src/lib/actions/orders.ts").write_text(
+                '"use server";\n'
+                'import { h } from "@custom/helper";\n'
+                'export async function runAct() {\n'
+                '  await requireAdmin();\n'
+                '  const db = createAdminClientTyped();\n'
+                '  await db.rpc("get_orders");\n'
+                '  return h;\n'
+                '}\n'
+            )
+            (root / "db/migrations").mkdir(parents=True)
+            (root / "db/migrations/001_init.SQL").write_text(
+                "CREATE OR REPLACE FUNCTION public.get_orders(p_id uuid) RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1; $$;\n"
+                "CREATE OR REPLACE FUNCTION public.get_orders(p_code text) RETURNS void LANGUAGE sql SECURITY INVOKER AS $$ SELECT 1; $$;\n"
+                "DROP FUNCTION public.get_orders(uuid);\n"
+            )
+            # Also verify 26 top-level directories all contribute to structural drift (no [:24] truncation!)
+            for i in range(25):
+                d = root / f"d{i:02d}"
+                d.mkdir()
+                (d / "x.txt").write_text("x\n")
+
+            rg = self._run("graph", "--root", str(root), "--no-cache")
+            self.assertEqual(rg.returncode, 0, rg.stderr)
+            g = json.loads(rg.stdout)
+            self.assertFalse(g["incomplete"])
+            # P1-3: server action + db/migrations discovered even without /api/ or supabase/
+            self.assertEqual(g["stats"]["server_actions"], 1)
+            self.assertEqual(g["stats"]["sql_migrations"], 1)
+            self.assertEqual(g["stats"]["sql_rpcs"], 1)
+            # Custom non-default @custom/helper import resolved!
+            self.assertIn("custom/helper.ts", g["nodes"]["files"]["src/lib/actions/orders.ts"].get("imports", []))
+
+            # P1-2: dropped signature `public.get_orders(uuid)` MUST NOT return active `text` overload!
+            rb_drop = self._run("blast-radius", "public.get_orders(uuid)", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rb_drop.returncode, 0, rb_drop.stderr)
+            bd = json.loads(rb_drop.stdout)
+            self.assertEqual(bd["rpcs"], {}, f"dropped overload matched wrong active overload: {bd}")
+            self.assertFalse(bd["ok"], f"dropped overload must not claim ok=True via bare-name route fallback: {bd}")
+
+            # Active exact signature MUST match!
+            rb_act = self._run("blast-radius", "public.get_orders(text)", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rb_act.returncode, 0, rb_act.stderr)
+            ba = json.loads(rb_act.stdout)
+            self.assertIn("public.get_orders(text)", ba["rpcs"])
+
+            # P1-4b: Structural map with 25 dirs -> adding 26th alphabetically-later dir `zzz_workers/` MUST drift!
+            rw = self._run("--root", str(root), "--mode", "structural", "--write", "--no-cache")
+            self.assertEqual(rw.returncode, 0, rw.stderr)
+            (root / "zzz_workers").mkdir()
+            (root / "zzz_workers/run.ts").write_text("export const w = 1;\n")
+            rc = self._run("--root", str(root), "--mode", "structural", "--check", "--no-cache")
+            self.assertEqual(rc.returncode, 1, "26th top-level directory MUST trigger structural drift")
+
+            # P1-4a: Supabase catalog parity includes permission-matrix.md & financial-sql-entry-catalog.json
+            (root / "package.json").write_text('{"dependencies":{"next":"16.0.0","@supabase/supabase-js":"2.0.0"}}\n')
+            (root / "src/app/api/ping").mkdir(parents=True, exist_ok=True)
+            (root / "src/app/api/ping/route.ts").write_text("export async function GET() { return Response.json({}); }\n")
+            (root / "supabase/migrations").mkdir(parents=True, exist_ok=True)
+            (root / "supabase/migrations/001.sql").write_text("SELECT 1;\n")
+            (root / "docs/generated").mkdir(parents=True, exist_ok=True)
+            (root / "docs/generated/permission-matrix.md").write_text("# perms\n")
+            (root / "docs/generated/financial-sql-entry-catalog.json").write_text("{}\n")
+            rs_md = self._run("--root", str(root), "--mode", "structural", "--no-cache", "--stdout")
+            self.assertEqual(rs_md.returncode, 0, rs_md.stderr)
+            self.assertIn("docs/generated/permission-matrix.md", rs_md.stdout)
+            self.assertIn("docs/generated/financial-sql-entry-catalog.json", rs_md.stdout)
+
+
+    def test_v2_r4_untracked_migration_direct_rpc_slice_and_nested_root_cache(self):
+        """Fresh Astra #4, #5, #6: untracked first migration, direct RPC slice, and nested-root live cache invalidation."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "mono"
+            xdg = Path(td) / "xdg"
+            repo.mkdir()
+            xdg.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            # Tracked file in nested subdir `apps/web`
+            sub = repo / "apps/web"
+            (sub / "src").mkdir(parents=True)
+            (sub / "src/a.ts").write_text("export const a = 1;\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+            # #4: First migration is UNTRACKED at db/migrations/001_init.SQL
+            (sub / "db/migrations").mkdir(parents=True)
+            (sub / "db/migrations/001_init.SQL").write_text(
+                "CREATE OR REPLACE FUNCTION public.calc_fee(p_code text) RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1; $$;\n"
+            )
+            env = dict(os.environ, XDG_RUNTIME_DIR=str(xdg))
+            rg = subprocess.run([str(TOOL_PATH), "graph", "--root", str(sub), "--live"], capture_output=True, text=True, env=env)
+            self.assertEqual(rg.returncode, 0, rg.stderr)
+            g = json.loads(rg.stdout)
+            self.assertEqual(g["stats"]["sql_migrations"], 1, f"untracked first migration missed: {g['stats']}")
+            self.assertIn("public.calc_fee(text)", g["nodes"]["sql_rpcs"])
+
+            # #5: Direct RPC target in `slice` (both exact signature and bare name!)
+            rs1 = subprocess.run([str(TOOL_PATH), "slice", "public.calc_fee(text)", "--root", str(sub), "--live", "--json"], capture_output=True, text=True, env=env)
+            self.assertEqual(rs1.returncode, 0, rs1.stderr)
+            d1 = json.loads(rs1.stdout)
+            self.assertTrue(d1["ok"], f"direct RPC signature slice failed: {d1}")
+            self.assertIn("public.calc_fee(text)", d1["rpcs"])
+            self.assertEqual(d1["rpcs"]["public.calc_fee(text)"]["security"], "DEFINER")
+
+            rs2 = subprocess.run([str(TOOL_PATH), "slice", "calc_fee", "--root", str(sub), "--live", "--json"], capture_output=True, text=True, env=env)
+            self.assertEqual(rs2.returncode, 0, rs2.stderr)
+            d2 = json.loads(rs2.stdout)
+            self.assertTrue(d2["ok"], f"direct bare RPC slice failed: {d2}")
+            self.assertIn("public.calc_fee(text)", d2["rpcs"])
+
+            # #6: Repeated edits to an already-dirty file in nested repo root `apps/web` MUST invalidate live cache!
+            (sub / "src/a.ts").write_text("export const a = 2;\n")
+            rc1 = subprocess.run([str(TOOL_PATH), "slice", "src/a.ts", "--root", str(sub), "--live", "--json"], capture_output=True, text=True, env=env)
+            self.assertEqual(rc1.returncode, 0, rc1.stderr)
+            self.assertFalse(json.loads(rc1.stdout)["cache_hit"])
+            # Second edit while already dirty (same git status code ` M`, different content/size/mtime!)
+            (sub / "src/a.ts").write_text("export const a = 2;\nexport const extraSym = 3;\n")
+            rc2 = subprocess.run([str(TOOL_PATH), "slice", "src/a.ts", "--root", str(sub), "--live", "--json"], capture_output=True, text=True, env=env)
+            self.assertEqual(rc2.returncode, 0, rc2.stderr)
+            self.assertFalse(json.loads(rc2.stdout)["cache_hit"], "nested repo root second dirty edit reused stale cache!")
+
+
+    def test_r6_inaccessible_and_dangling_migration_parents_and_git_toplevel_untracked(self) -> None:
+        # 1) Dangling parent symlink `db -> /nonexistent` must delegate to sql-rpc-map and set incomplete=True
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo-dangle"
+            root.mkdir()
+            (root / "package.json").write_text('{"name":"dangle"}')
+            os.symlink("/nonexistent-target-for-test", root / "db")
+            r = self._run("graph", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            g = json.loads(r.stdout)
+            self.assertTrue(g["incomplete"], f"expected incomplete=True for dangling db symlink: {g.get('errors')}")
+
+        # 2) Non-searchable parent dir `db/` (chmod 000) must delegate to sql-rpc-map and set incomplete=True
+        if os.geteuid() != 0:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "repo-eacces"
+                root.mkdir()
+                (root / "package.json").write_text('{"name":"eacces"}')
+                (root / "db" / "migrations").mkdir(parents=True)
+                (root / "db" / "migrations" / "001_init.sql").write_text("CREATE TABLE public.items(id int);\n")
+                os.chmod(root / "db", 0o000)
+                try:
+                    r = self._run("graph", "--root", str(root), "--no-cache", "--json")
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    g = json.loads(r.stdout)
+                    self.assertTrue(g["incomplete"], f"expected incomplete=True for chmod 000 db/: {g.get('errors')}")
+                finally:
+                    os.chmod(root / "db", 0o755)
+
+        # 3) Git-toplevel repo (.git at analyzed root) with untracked db/migrations/001.sql
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo-git-top"
+            root.mkdir()
+            (root / "package.json").write_text('{"name":"git-top"}')
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "package.json"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+            (root / "db" / "migrations").mkdir(parents=True)
+            (root / "db" / "migrations" / "001_init.sql").write_text("CREATE TABLE public.widgets(id int);\n")
+            r = self._run("graph", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            g = json.loads(r.stdout)
+            self.assertIn("public.widgets", g["nodes"]["sql_tables"])
+
+    def test_r6_schema_qualified_table_queries_do_not_cross_schemas(self) -> None:
+        # Case A: only archive.orders exists -> public.orders must miss
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo-schema-single"
+            root.mkdir()
+            (root / "package.json").write_text('{"name":"schema-app","dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}')
+            (root / "supabase" / "migrations").mkdir(parents=True)
+            (root / "supabase" / "migrations" / "001.sql").write_text(
+                "CREATE SCHEMA archive;\n"
+                "CREATE TABLE archive.orders(id uuid primary key);\n"
+                "DO $$ BEGIN\n"
+                "  IF true THEN\n"
+                "    ALTER TABLE archive.orders ENABLE ROW LEVEL SECURITY;\n"
+                "    ALTER TABLE archive.orders FORCE ROW LEVEL SECURITY;\n"
+                "  END IF;\n"
+                "END $$;\n"
+            )
+            (root / "src" / "app" / "api" / "orders").mkdir(parents=True)
+            (root / "src" / "app" / "api" / "orders" / "route.ts").write_text(
+                "import { createClient } from '@/lib/supabase';\n"
+                "export async function GET() { const sb = createClient(); return sb.from('orders').select('*'); }\n"
+            )
+
+            rs_miss = self._run("slice", "public.orders", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rs_miss.returncode, 0, rs_miss.stderr)
+            self.assertFalse(json.loads(rs_miss.stdout)["ok"])
+
+            rb_miss = self._run("blast-radius", "public.orders", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rb_miss.returncode, 0, rb_miss.stderr)
+            db_miss = json.loads(rb_miss.stdout)
+            self.assertFalse(db_miss["ok"])
+            self.assertEqual(db_miss["tables"], {})
+            self.assertEqual(db_miss["api_routes"], [])
+
+            rb_hit = self._run("blast-radius", "archive.orders", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rb_hit.returncode, 0, rb_hit.stderr)
+            db_hit = json.loads(rb_hit.stdout)
+            self.assertTrue(db_hit["ok"])
+            self.assertTrue(db_hit["tables"]["archive.orders"]["rls_uncertain"])
+            self.assertTrue(db_hit["tables"]["archive.orders"]["rls_forced_uncertain"])
+
+        # Case B: BOTH public.orders AND archive.orders active simultaneously -> zero cross-schema leakage!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo-two-schemas"
+            root.mkdir()
+            (root / "package.json").write_text('{"name":"two-schemas","dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}')
+            (root / "supabase" / "migrations").mkdir(parents=True)
+            (root / "supabase" / "migrations" / "001.sql").write_text(
+                "CREATE SCHEMA archive;\n"
+                "CREATE TABLE public.orders(id uuid primary key);\n"
+                "CREATE TABLE archive.orders(id uuid primary key);\n"
+                "ALTER TABLE archive.orders ENABLE ROW LEVEL SECURITY;\n"
+            )
+            (root / "src" / "app" / "api" / "archive-orders").mkdir(parents=True)
+            (root / "src" / "app" / "api" / "archive-orders" / "route.ts").write_text(
+                "import { createClient } from '@/lib/supabase';\n"
+                "export async function GET() { const sb = createClient(); return sb.schema('archive').from('orders').select('*'); }\n"
+            )
+            (root / "src" / "app" / "api" / "public-orders").mkdir(parents=True)
+            (root / "src" / "app" / "api" / "public-orders" / "route.ts").write_text(
+                "import { createClient } from '@/lib/supabase';\n"
+                "export async function GET() { const sb = createClient(); return sb.from('orders').select('*'); }\n"
+            )
+
+            # slice archive.orders must contain ONLY archive.orders (rls=True) and ONLY /api/archive-orders!
+            rs_arch = self._run("slice", "archive.orders", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rs_arch.returncode, 0, rs_arch.stderr)
+            ds_arch = json.loads(rs_arch.stdout)
+            self.assertTrue(ds_arch["ok"])
+            self.assertEqual(list(ds_arch["tables"].keys()), ["archive.orders"])
+            self.assertTrue(ds_arch["tables"]["archive.orders"]["rls_enabled"])
+            self.assertEqual([r["route"] for r in ds_arch["routes"]], ["/api/archive-orders"])
+
+            # blast-radius public.orders must include ONLY /api/public-orders (NEVER /api/archive-orders)!
+            rb_pub = self._run("blast-radius", "public.orders", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rb_pub.returncode, 0, rb_pub.stderr)
+            db_pub = json.loads(rb_pub.stdout)
+            self.assertTrue(db_pub["ok"])
+            self.assertEqual(list(db_pub["tables"].keys()), ["public.orders"])
+            self.assertFalse(db_pub["tables"]["public.orders"]["rls_enabled"])
+            self.assertEqual([r["route"] for r in db_pub["api_routes"]], ["/api/public-orders"])
+
+            # blast-radius archive.orders must include ONLY /api/archive-orders (NEVER /api/public-orders)!
+            rb_arch = self._run("blast-radius", "archive.orders", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rb_arch.returncode, 0, rb_arch.stderr)
+            db_arch = json.loads(rb_arch.stdout)
+            self.assertTrue(db_arch["ok"])
+            self.assertEqual(list(db_arch["tables"].keys()), ["archive.orders"])
+            self.assertEqual([r["route"] for r in db_arch["api_routes"]], ["/api/archive-orders"])
+
+    def test_r6_sparse_checkout_expansion_invalidates_live_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            origin = Path(td) / "origin"
+            origin.mkdir()
+            (origin / "README.md").write_text("# Sparse Test\n")
+            (origin / "db" / "migrations").mkdir(parents=True)
+            (origin / "db" / "migrations" / "001_init.sql").write_text("CREATE TABLE public.sparse_tbl(id int);\n")
+            subprocess.run(["git", "init", "-q"], cwd=origin, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=origin, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=origin, check=True)
+            subprocess.run(["git", "add", "."], cwd=origin, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=origin, check=True)
+
+            sparse = Path(td) / "sparse"
+            subprocess.run(["git", "clone", "-q", "--no-checkout", str(origin), str(sparse)], check=True)
+            subprocess.run(["git", "sparse-checkout", "init", "--cone"], cwd=sparse, check=True)
+            subprocess.run(["git", "sparse-checkout", "set", "--skip-checks"], cwd=sparse, check=True)
+            subprocess.run(["git", "checkout", "-q"], cwd=sparse, check=True)
+            self.assertFalse((sparse / "db" / "migrations").exists())
+
+            env = dict(os.environ)
+            env["XDG_RUNTIME_DIR"] = str(Path(td) / "rt")
+            Path(env["XDG_RUNTIME_DIR"]).mkdir(mode=0o700)
+
+            # First slice populates live cache; second slice proves warm cache_hit=True
+            s1 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.sparse_tbl", "--root", str(sparse), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s1.returncode, 0, s1.stderr)
+            d1 = json.loads(s1.stdout)
+            self.assertFalse(d1["cache_hit"])
+            self.assertFalse(d1["ok"])
+
+            s1_warm = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.sparse_tbl", "--root", str(sparse), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s1_warm.returncode, 0, s1_warm.stderr)
+            self.assertTrue(json.loads(s1_warm.stdout)["cache_hit"], "unchanged sparse checkout should hit live cache")
+
+            # Expand sparse checkout without changing HEAD or porcelain status!
+            subprocess.run(["git", "sparse-checkout", "add", "db/migrations"], cwd=sparse, check=True)
+            self.assertTrue((sparse / "db" / "migrations" / "001_init.sql").exists())
+
+            s2 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.sparse_tbl", "--root", str(sparse), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s2.returncode, 0, s2.stderr)
+            d2 = json.loads(s2.stdout)
+            self.assertFalse(d2["cache_hit"], "expanding sparse-checkout must invalidate live cache")
+            self.assertTrue(d2["ok"])
+            self.assertIn("public.sparse_tbl", d2["tables"])
+
+
+    def test_r8_ambiguous_non_public_tables_and_rpcs_stay_separated_across_all_stages(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo-ambig"
+            root.mkdir()
+            (root / "package.json").write_text('{"name":"ambig-app","dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}')
+            (root / "supabase" / "migrations").mkdir(parents=True)
+            (root / "supabase" / "migrations" / "001.sql").write_text(
+                "CREATE SCHEMA archive;\n"
+                "CREATE SCHEMA sales;\n"
+                "CREATE TABLE archive.orders(id uuid primary key);\n"
+                "CREATE TABLE sales.orders(id uuid primary key);\n"
+                "CREATE FUNCTION archive.calc_total() RETURNS int LANGUAGE sql AS $$ SELECT 1; $$;\n"
+                "CREATE FUNCTION sales.calc_total() RETURNS int LANGUAGE sql AS $$ SELECT 2; $$;\n"
+            )
+            (root / "src" / "app" / "api" / "ambig").mkdir(parents=True)
+            (root / "src" / "app" / "api" / "ambig" / "route.ts").write_text(
+                "import { createClient } from '@/lib/supabase';\n"
+                "export async function GET() {\n"
+                "  const sb = createClient();\n"
+                "  await sb.from('orders').select('*');\n"
+                "  await sb.rpc('calc_total');\n"
+                "  return Response.json({});\n"
+                "}\n"
+            )
+
+            # 1) Graph: definitive route_callers MUST be empty; ambiguous_route_callers carries the candidate!
+            rg = self._run("graph", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rg.returncode, 0, rg.stderr)
+            g = json.loads(rg.stdout)
+            for tk in ("archive.orders", "sales.orders"):
+                self.assertEqual(g["nodes"]["sql_tables"][tk]["route_callers"], [])
+                self.assertEqual([c["route"] for c in g["nodes"]["sql_tables"][tk]["ambiguous_route_callers"]], ["/api/ambig"])
+            for rk in ("archive.calc_total()", "sales.calc_total()"):
+                self.assertEqual(g["nodes"]["sql_rpcs"][rk]["route_callers"], [])
+                self.assertEqual([c["route"] for c in g["nodes"]["sql_rpcs"][rk]["ambiguous_route_callers"]], ["/api/ambig"])
+
+            # 2) Route slice: reports ambiguous=True with both candidates for both table & RPC!
+            rs = self._run("slice", "/api/ambig", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rs.returncode, 0, rs.stderr)
+            sl = json.loads(rs.stdout)
+            self.assertTrue(sl["tables"]["orders"]["ambiguous"])
+            self.assertEqual(sl["tables"]["orders"]["candidates"], ["archive.orders", "sales.orders"])
+            self.assertTrue(sl["rpcs"]["calc_total"]["ambiguous"])
+            self.assertEqual(sl["rpcs"]["calc_total"]["candidates"], ["archive.calc_total()", "sales.calc_total()"])
+
+            # 3) Blast-radius on archive.orders / sales.orders / archive.calc_total / sales.calc_total:
+            #    definitive api_routes MUST be empty; ambiguous_routes carries /api/ambig separately!
+            for q in ("archive.orders", "sales.orders", "archive.calc_total", "sales.calc_total"):
+                rb = self._run("blast-radius", q, "--root", str(root), "--no-cache", "--json")
+                self.assertEqual(rb.returncode, 0, rb.stderr)
+                br = json.loads(rb.stdout)
+                self.assertTrue(br["ok"], q)
+                self.assertEqual(br["api_routes"], [], f"{q} must not attach ambiguous caller as definitive")
+                self.assertEqual([r["route"] for r in br["ambiguous_routes"]], ["/api/ambig"], q)
+
+
+    def test_r9_paired_handler_schema_aliases_downstream_and_warm_cache_dangling_and_ignored_sql(self) -> None:
+        # 1) End-to-end paired GET/POST handler alias isolation in graph & blast-radius
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo-paired-alias"
+            root.mkdir()
+            (root / "package.json").write_text('{"name":"paired-alias","dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}')
+            (root / "supabase" / "migrations").mkdir(parents=True)
+            (root / "supabase" / "migrations" / "001.sql").write_text(
+                "CREATE SCHEMA archive;\n"
+                "CREATE TABLE public.orders(id uuid primary key);\n"
+                "CREATE TABLE archive.orders(id uuid primary key);\n"
+                "CREATE FUNCTION public.calc() RETURNS int LANGUAGE sql AS $$ SELECT 1; $$;\n"
+                "CREATE FUNCTION archive.calc() RETURNS int LANGUAGE sql AS $$ SELECT 2; $$;\n"
+            )
+            (root / "src" / "app" / "api" / "paired").mkdir(parents=True)
+            (root / "src" / "app" / "api" / "paired" / "route.ts").write_text(
+                "import { createClient } from '@/lib/supabase';\n"
+                "export async function GET() {\n"
+                "  const sb = createClient();\n"
+                "  const db = sb.schema('archive');\n"
+                "  return Response.json(await db.from('orders').select());\n"
+                "}\n"
+                "export async function POST() {\n"
+                "  const sb = createClient();\n"
+                "  const db = sb.schema('public');\n"
+                "  return Response.json(await db.rpc('calc'));\n"
+                "}\n"
+            )
+            rg = self._run("graph", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rg.returncode, 0, rg.stderr)
+            g = json.loads(rg.stdout)
+            self.assertEqual([c["route"] for c in g["nodes"]["sql_tables"]["archive.orders"]["route_callers"]], ["/api/paired"])
+            self.assertEqual(g["nodes"]["sql_tables"]["public.orders"]["route_callers"], [])
+            self.assertEqual([c["route"] for c in g["nodes"]["sql_rpcs"]["public.calc()"]["route_callers"]], ["/api/paired"])
+            self.assertEqual(g["nodes"]["sql_rpcs"]["archive.calc()"]["route_callers"], [])
+
+            # Single-line exported arrow handler attaches ONLY to archive.orders (never public.orders)!
+            (root / "src" / "app" / "api" / "arrow").mkdir(parents=True)
+            (root / "src" / "app" / "api" / "arrow" / "route.ts").write_text(
+                "import { createClient } from '@/lib/supabase';\n"
+                "export const GET = async () => { const db = createClient().schema('archive'); return Response.json(await db.from('orders').select()); };\n"
+            )
+            rg2 = self._run("graph", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rg2.returncode, 0, rg2.stderr)
+            g2 = json.loads(rg2.stdout)
+            self.assertEqual(sorted(c["route"] for c in g2["nodes"]["sql_tables"]["archive.orders"]["route_callers"]), ["/api/arrow", "/api/paired"])
+            self.assertEqual(g2["nodes"]["sql_tables"]["public.orders"]["route_callers"], [])
+
+        # 2) Warm live cache invalidation for:
+        #    (a) gitignored SQL addition & in-place edit,
+        #    (b) gitignored non-SQL clean-room symlink `notes.txt` -> exit 2,
+        #    (c) gitignored `/db` dangling symlink with strictly empty `git status --porcelain`!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo-warm-dangle"
+            root.mkdir()
+            (root / "package.json").write_text('{"name":"warm-dangle"}')
+            (root / ".gitignore").write_text("/db\nsupabase/migrations/*.local.sql\nsupabase/migrations/notes.txt\n")
+            (root / "supabase" / "migrations").mkdir(parents=True)
+            (root / "supabase" / "migrations" / "001_base.sql").write_text("CREATE TABLE public.base_t(id int);\n")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+            env = dict(os.environ)
+            env["XDG_RUNTIME_DIR"] = str(Path(td) / "rt")
+            Path(env["XDG_RUNTIME_DIR"]).mkdir(mode=0o700)
+
+            # Cold -> warm hit on base_t
+            s1 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.base_t", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s1.returncode, 0, s1.stderr)
+            self.assertFalse(json.loads(s1.stdout)["cache_hit"])
+            s2 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.base_t", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s2.returncode, 0, s2.stderr)
+            d2 = json.loads(s2.stdout)
+            self.assertTrue(d2["cache_hit"])
+            self.assertFalse(d2["incomplete"])
+
+            # (a) Add gitignored SQL migration -> miss + discover; warm hit; in-place edit -> miss + discover!
+            ign_sql = root / "supabase" / "migrations" / "002_extra.local.sql"
+            ign_sql.write_text("CREATE TABLE public.ignored_t(id int);\n")
+            s3 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.ignored_t", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s3.returncode, 0, s3.stderr)
+            d3 = json.loads(s3.stdout)
+            self.assertFalse(d3["cache_hit"])
+            self.assertIn("public.ignored_t", d3["tables"])
+
+            s3_warm = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.ignored_t", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s3_warm.returncode, 0, s3_warm.stderr)
+            self.assertTrue(json.loads(s3_warm.stdout)["cache_hit"])
+
+            ign_sql.write_text("CREATE TABLE public.ignored_t(id int);\nCREATE TABLE public.edited_t(id int);\n")
+            s3_edit = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.edited_t", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s3_edit.returncode, 0, s3_edit.stderr)
+            d3_edit = json.loads(s3_edit.stdout)
+            self.assertFalse(d3_edit["cache_hit"])
+            self.assertIn("public.edited_t", d3_edit["tables"])
+
+            # (b) Ignored non-SQL clean-room symlink `notes.txt` under warm cache MUST refuse with exit 2!
+            notes_lnk = root / "supabase" / "migrations" / "notes.txt"
+            os.symlink("/tmp/ledgercheck-secret.txt", notes_lnk)
+            porc_notes = subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)
+            self.assertEqual(porc_notes.strip(), "", "notes.txt symlink must be gitignored")
+            s_cr = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.base_t", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s_cr.returncode, 2, f"ignored non-SQL clean-room symlink must exit 2 under warm cache: rc={s_cr.returncode} out={s_cr.stdout} err={s_cr.stderr}")
+            notes_lnk.unlink()
+
+            # (c) Ignored non-code route-discovery clean-room symlink `src/app/api/ok/readme.md` -> exit 2!
+            (root / "src" / "app" / "api" / "ok").mkdir(parents=True, exist_ok=True)
+            (root / "src" / "app" / "api" / "ok" / "route.ts").write_text("export async function GET() { return Response.json({ ok: true }); }\n")
+            (root / ".gitignore").write_text("/db\nsupabase/migrations/*.local.sql\nsupabase/migrations/notes.txt\nsrc/app/api/ok/readme.md\n")
+            subprocess.run(["git", "add", ".gitignore", "src/app/api/ok/route.ts"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add api route"], cwd=root, check=True)
+            sr1 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "/api/ok", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(sr1.returncode, 0, sr1.stderr)
+            sr2 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "/api/ok", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(sr2.returncode, 0, sr2.stderr)
+            self.assertTrue(json.loads(sr2.stdout)["cache_hit"])
+
+            rm_lnk = root / "src" / "app" / "api" / "ok" / "readme.md"
+            os.symlink("/tmp/ledgercheck-route-secret.md", rm_lnk)
+            porc_rm = subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)
+            self.assertEqual(porc_rm.strip(), "", "readme.md symlink must be gitignored")
+            sr_cr = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "/api/ok", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(sr_cr.returncode, 2, f"ignored route-dir clean-room symlink must exit 2 under warm cache: rc={sr_cr.returncode} err={sr_cr.stderr}")
+            rm_lnk.unlink()
+
+            # (d) Warm SQL file losing read access (chmod 000) MUST invalidate warm cache & report incomplete=True!
+            if os.geteuid() != 0:
+                base_sql = root / "supabase" / "migrations" / "001_base.sql"
+                os.chmod(base_sql, 0o000)
+                try:
+                    s_unr = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.base_t", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+                    self.assertEqual(s_unr.returncode, 0, s_unr.stderr)
+                    d_unr = json.loads(s_unr.stdout)
+                    self.assertFalse(d_unr["cache_hit"])
+                    self.assertTrue(d_unr["incomplete"], f"unreadable SQL file must report incomplete=True: {d_unr}")
+                finally:
+                    os.chmod(base_sql, 0o644)
+
+            # (e) Re-warm (chmod 0644 changed ctime_ns under non-root), verify warm hit, then introduce gitignored `/db` dangling symlink!
+            sw0 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.base_t", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(sw0.returncode, 0, sw0.stderr)
+            if os.geteuid() != 0:
+                self.assertFalse(json.loads(sw0.stdout)["cache_hit"], "chmod restore changes ctime_ns and must miss cache")
+            sw = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.base_t", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(sw.returncode, 0, sw.stderr)
+            self.assertTrue(json.loads(sw.stdout)["cache_hit"])
+            os.symlink("/nonexistent-dangling-db", root / "db")
+            porc_db = subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)
+            self.assertEqual(porc_db.strip(), "", "/db symlink must be gitignored")
+            s4 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "public.base_t", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s4.returncode, 0, s4.stderr)
+            d4 = json.loads(s4.stdout)
+            self.assertFalse(d4["cache_hit"])
+            self.assertTrue(d4["incomplete"], f"dangling gitignored /db symlink must report incomplete=True: {d4}")
+
+
+    def test_r10_warm_cache_tracked_cleanroom_symlink_and_live_check_ignored_doc_removal(self) -> None:
+        # P1-1a: Cache-eligible tracked `config/ledgercheck-consumer/pin.json` (confirmed warm hit!) replaced by clean-room symlink -> exit 2!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo-tracked-cr"
+            root.mkdir()
+            (root / "package.json").write_text('{"name":"tracked-cr"}')
+            pin = root / "config" / "ledgercheck-consumer" / "pin.json"
+            pin.parent.mkdir(parents=True)
+            pin.write_text('{"ok":true}\n')
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+            env = dict(os.environ)
+            env["XDG_RUNTIME_DIR"] = str(Path(td) / "rt")
+            Path(env["XDG_RUNTIME_DIR"]).mkdir(mode=0o700)
+
+            # Cold -> confirmed warm cache_hit=True on graph AND st_ino-verified warm reuse on snapshot-*.json!
+            cdir = Path(env["XDG_RUNTIME_DIR"]) / "fleet-repo-map"
+            g0 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "package.json", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(g0.returncode, 0, g0.stderr)
+            self.assertFalse(json.loads(g0.stdout)["cache_hit"])
+            g1 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "package.json", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(g1.returncode, 0, g1.stderr)
+            self.assertTrue(json.loads(g1.stdout)["cache_hit"], "config/ledgercheck-consumer must be cache-eligible when regular file")
+            s0 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s0.returncode, 0, s0.stderr)
+            snaps = list(cdir.glob("snapshot-*.json"))
+            self.assertEqual(len(snaps), 1)
+            ino_before = snaps[0].stat().st_ino
+            s1 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s1.returncode, 0, s1.stderr)
+            self.assertEqual(snaps[0].stat().st_ino, ino_before, "unchanged snapshot must reuse cache without atomic rewrite")
+
+            # Replace tracked regular file with symlink pointing to clean-room path -> MUST refuse with exit 2!
+            pin.unlink()
+            os.symlink("/tmp/ledgercheck-secret.json", pin)
+
+            g2 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "package.json", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(g2.returncode, 2, f"warm graph must refuse tracked cleanroom symlink replacement: rc={g2.returncode} err={g2.stderr}")
+            s2 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s2.returncode, 2, f"warm snapshot must refuse tracked cleanroom symlink replacement: rc={s2.returncode} err={s2.stderr}")
+
+        # P1-1b: Ignored `tsconfig.json -> /tmp/ledgercheck-tsconfig.json` under confirmed warm graph & snapshot -> exit 2!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo-ignored-ts"
+            root.mkdir()
+            (root / "package.json").write_text('{"name":"ign-ts"}')
+            (root / ".gitignore").write_text("tsconfig.json\n")
+            (root / "src").mkdir()
+            (root / "src" / "a.ts").write_text("export const a = 1;\n")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+            env = dict(os.environ)
+            env["XDG_RUNTIME_DIR"] = str(Path(td) / "rt-ts")
+            Path(env["XDG_RUNTIME_DIR"]).mkdir(mode=0o700)
+            cdir = Path(env["XDG_RUNTIME_DIR"]) / "fleet-repo-map"
+
+            g0 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "src/a.ts", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(g0.returncode, 0, g0.stderr)
+            g1 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "src/a.ts", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(g1.returncode, 0, g1.stderr)
+            self.assertTrue(json.loads(g1.stdout)["cache_hit"])
+            s0 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--mode", "full", "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s0.returncode, 0, s0.stderr)
+            snaps = list(cdir.glob("snapshot-*.json"))
+            self.assertEqual(len(snaps), 1)
+            ino_before = snaps[0].stat().st_ino
+            s1 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--mode", "full", "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s1.returncode, 0, s1.stderr)
+            self.assertEqual(snaps[0].stat().st_ino, ino_before)
+
+            os.symlink("/tmp/ledgercheck-tsconfig.json", root / "tsconfig.json")
+            self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True).strip(), "")
+
+            g2 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "src/a.ts", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(g2.returncode, 2, f"warm graph must refuse ignored tsconfig.json cleanroom symlink: rc={g2.returncode} err={g2.stderr}")
+            s2 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--mode", "full", "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s2.returncode, 2, f"warm full snapshot must refuse ignored tsconfig.json cleanroom symlink: rc={s2.returncode} err={s2.stderr}")
+
+        # P1-1c: Nested monorepo root (`apps/web`) ignored symlink under confirmed warm graph & snapshot -> exit 2!
+        with tempfile.TemporaryDirectory() as td:
+            mono = Path(td) / "mono-nested"
+            sub = mono / "apps" / "web"
+            sub.mkdir(parents=True)
+            (mono / ".gitignore").write_text("apps/web/ignored-secret.txt\n")
+            (sub / "package.json").write_text('{"name":"nested-web"}')
+            (sub / "src").mkdir()
+            (sub / "src" / "a.ts").write_text("export const a = 1;\n")
+            subprocess.run(["git", "init", "-q"], cwd=mono, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=mono, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=mono, check=True)
+            subprocess.run(["git", "add", "."], cwd=mono, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=mono, check=True)
+
+            env = dict(os.environ)
+            env["XDG_RUNTIME_DIR"] = str(Path(td) / "rt-mono")
+            Path(env["XDG_RUNTIME_DIR"]).mkdir(mode=0o700)
+            cdir = Path(env["XDG_RUNTIME_DIR"]) / "fleet-repo-map"
+
+            g0 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "src/a.ts", "--root", str(sub), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(g0.returncode, 0, g0.stderr)
+            g1 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "src/a.ts", "--root", str(sub), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(g1.returncode, 0, g1.stderr)
+            self.assertTrue(json.loads(g1.stdout)["cache_hit"])
+            s0 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(sub), "--mode", "full", "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s0.returncode, 0, s0.stderr)
+            snaps = list(cdir.glob("snapshot-*.json"))
+            self.assertEqual(len(snaps), 1)
+            ino_before = snaps[0].stat().st_ino
+            s1 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(sub), "--mode", "full", "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s1.returncode, 0, s1.stderr)
+            self.assertEqual(snaps[0].stat().st_ino, ino_before)
+
+            os.symlink("/tmp/ledgercheck-nested.txt", sub / "ignored-secret.txt")
+            self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=mono, text=True).strip(), "")
+
+            g2 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "src/a.ts", "--root", str(sub), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(g2.returncode, 2, f"warm nested-root graph must refuse ignored cleanroom symlink: rc={g2.returncode} err={g2.stderr}")
+            s2 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(sub), "--mode", "full", "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s2.returncode, 2, f"warm nested-root snapshot must refuse ignored cleanroom symlink: rc={s2.returncode} err={s2.stderr}")
+
+        # P1-1d: Committed Git symlink (`config/settings.json -> settings.local.json`) whose ignored local
+        # target is replaced by a clean-room symlink MUST refuse with exit 2 on both graph & snapshot!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo-committed-sym"
+            root.mkdir()
+            (root / "package.json").write_text('{"name":"committed-sym"}')
+            (root / ".gitignore").write_text("config/settings.local.json\n")
+            (root / "config").mkdir()
+            local_tgt = root / "config" / "settings.local.json"
+            local_tgt.write_text('{"ok":true}\n')
+            os.symlink("settings.local.json", root / "config" / "settings.json")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "package.json", ".gitignore", "config/settings.json"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+            env = dict(os.environ)
+            env["XDG_RUNTIME_DIR"] = str(Path(td) / "rt-sym")
+            Path(env["XDG_RUNTIME_DIR"]).mkdir(mode=0o700)
+
+            # Live runs succeed cleanly (cache safely disabled for repos with committed symlinks)
+            g1 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "package.json", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(g1.returncode, 0, g1.stderr)
+            s1 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--mode", "full", "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s1.returncode, 0, s1.stderr)
+
+            # Mutate ONLY the ignored local target into a clean-room symlink (porcelain stays empty!)
+            local_tgt.unlink()
+            os.symlink("/tmp/ledgercheck-settings.json", local_tgt)
+            self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True).strip(), "")
+
+            g2 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "package.json", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(g2.returncode, 2, f"committed symlink pointing to cleanroom ignored target must exit 2 (graph): rc={g2.returncode} err={g2.stderr}")
+            s2 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--mode", "full", "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(s2.returncode, 2, f"committed symlink pointing to cleanroom ignored target must exit 2 (snapshot): rc={s2.returncode} err={s2.stderr}")
+
+        # P1-2: `--live --check` MUST fail (exit 1) when a gitignored required manifest document is removed!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo-live-check-doc"
+            root.mkdir()
+            (root / "package.json").write_text('{"name":"live-check-doc"}')
+            (root / ".gitignore").write_text("docs/ignored-guide.md\n")
+            (root / ".codex").mkdir()
+            (root / ".codex" / "context-manifest.json").write_text(
+                json.dumps({
+                    "routes": [
+                        {
+                            "paths": ["**"],
+                            "documents": [{"path": "docs/ignored-guide.md", "required": True}],
+                        }
+                    ]
+                }) + "\n"
+            )
+            (root / "docs").mkdir()
+            (root / "docs" / "INDEX.md").write_text("# Docs\n- [Guide](./ignored-guide.md)\n")
+            ign_doc = root / "docs" / "ignored-guide.md"
+            ign_doc.write_text("# Ignored Guide\n")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+            # Write committed REPO-MAP.md so --check passes initially
+            w = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--mode", "structural", "--write", "--no-cache"], capture_output=True, text=True, check=False)
+            self.assertEqual(w.returncode, 0, w.stderr)
+            subprocess.run(["git", "add", "docs/generated/REPO-MAP.md"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add map"], cwd=root, check=True)
+
+            env = dict(os.environ)
+            env["XDG_RUNTIME_DIR"] = str(Path(td) / "rt2")
+            Path(env["XDG_RUNTIME_DIR"]).mkdir(mode=0o700)
+
+            # Populate warm snapshot cache and confirm --live --check passes twice
+            c1 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--mode", "structural", "--live", "--check", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(c1.returncode, 0, c1.stdout + c1.stderr)
+            c2 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--mode", "structural", "--live", "--check", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(c2.returncode, 0, c2.stdout + c2.stderr)
+
+            # Remove the gitignored required doc (git porcelain stays completely empty!)
+            ign_doc.unlink()
+            porc = subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)
+            self.assertEqual(porc.strip(), "")
+
+            c3 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--mode", "structural", "--live", "--check", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(c3.returncode, 1, f"--live --check must fail when gitignored required doc is removed: out={c3.stdout} err={c3.stderr}")
+            d3 = json.loads(c3.stdout)
+            self.assertFalse(d3["ok"])
+            self.assertIn("docs/ignored-guide.md", d3["manifest_missing_required"])
+            self.assertIn("./ignored-guide.md", d3["index_missing"])
 
 if __name__ == "__main__":
     unittest.main()
