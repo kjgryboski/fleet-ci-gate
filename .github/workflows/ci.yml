@@ -30,3 +30,27 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-markdown-it ripgrep
       - name: Run fleet-ci-tools Python analyzer unit tests
         run: python3 -m unittest discover -s fleet-ci-tools/tests -v
+      - name: Automated repository map check (observe)
+        env:
+          FLEET_REPO_MAP_MODE: observe
+        shell: bash
+        run: |
+          rc=0
+          docker run --rm -v "$GITHUB_WORKSPACE:/workspace:ro" -w /workspace \
+            ghcr.io/kjgryboski/fleet-ci-gate-tools@sha256:e2d0b0e8c135905e057cfecacc00d432560812ab10097b996f56087f199c1eaa \
+            'fleet-repo-map --check --no-cache --target docs/generated/REPO-MAP.md' || rc=$?
+          if [ "$rc" -eq 2 ]; then
+            echo "::error::fleet-repo-map clean-room boundary refusal (exit 2)"
+            exit 2
+          elif [ "$rc" -eq 3 ]; then
+            echo "::error::fleet-repo-map git operational error (exit 3)"
+            exit 3
+          elif [ "$rc" -eq 1 ]; then
+            if [ "${FLEET_REPO_MAP_MODE:-observe}" = "enforce" ]; then
+              exit 1
+            fi
+            echo "::warning::fleet-repo-map drift detected (rc=1, observe mode)"
+          elif [ "$rc" -ne 0 ]; then
+            echo "::error::fleet-repo-map execution failed (rc=$rc)"
+            exit "$rc"
+          fi
