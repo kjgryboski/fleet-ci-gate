@@ -26,7 +26,7 @@ class TestFleetRepoMap(unittest.TestCase):
     def test_version(self):
         r = self._run("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.strip(), "fleet-repo-map 1.0.0")
+        self.assertEqual(r.stdout.strip(), "fleet-repo-map 1.0.1")
 
     def test_cleanroom_exit_2(self):
         for tok in ("ledgercheck", "lcui", "fliff-kalshi-tracker"):
@@ -701,6 +701,51 @@ class TestFleetRepoMap(unittest.TestCase):
             self.assertEqual(r_sym_mig.returncode, 2, r_sym_mig.stderr)
             bad_mig.unlink()
             bad_mig.write_text(orig_mig, encoding="utf-8")
+
+
+class TestFleetRepoMapExitCodes(unittest.TestCase):
+    def _run(self, *args: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(TOOL_PATH), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_version_is_1_0_1(self) -> None:
+        r = self._run("--version")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1.0.1", r.stdout)
+
+    def test_git_ls_files_error_exits_3(self) -> None:
+        import shutil, stat
+        real_git = shutil.which("git")
+        assert real_git
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "badgit"
+            repo.mkdir()
+            subprocess.run([real_git, "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run([real_git, "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run([real_git, "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "README.md").write_text("# Valid repo with failing ls-files\n", encoding="utf-8")
+            subprocess.run([real_git, "-C", str(repo), "add", "README.md"], check=True)
+            subprocess.run([real_git, "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            shim_dir = Path(td) / "bin"
+            shim_dir.mkdir()
+            shim = shim_dir / "git"
+            shim.write_text(
+                f"#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"ls-files\" ]; then\n    echo \"fatal: simulated ls-files error\" >&2\n    exit 128\n  fi\ndone\nexec {real_git} \"$@\"\n",
+                encoding="utf-8",
+            )
+            shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            env_extra = {"PATH": f"{shim_dir}:{os.environ.get('PATH', '')}"}
+            r = self._run("--root", str(repo), "--check", "--no-cache", env_extra=env_extra)
+            self.assertEqual(r.returncode, 3, f"expected exit 3, got {r.returncode}: stderr={r.stderr}")
+            self.assertIn("git ls-files", r.stderr)
 
 if __name__ == "__main__":
     unittest.main()
