@@ -2338,6 +2338,97 @@ def cmd_find(root: Path, substr: str, as_json: bool) -> int:
     return 0
 
 
+
+def cmd_dump(root: Path, as_json: bool) -> int:
+    idx, cache_hit = load_or_build(root)
+    # Count active overloads per (schema, name)
+    overload_counts: dict[tuple[str, str], int] = {}
+    for rec in idx["functions"].values():
+        if rec.get("dropped"):
+            continue
+        sn = (rec.get("schema", "public"), rec.get("name", ""))
+        overload_counts[sn] = overload_counts.get(sn, 0) + 1
+
+    funcs_out = {}
+    for k, rec in sorted(idx["functions"].items()):
+        latest = _pick_latest_def(rec)
+        sec = latest.get("security") if isinstance(latest, dict) else None
+        if not sec:
+            # Fallback to alters if alter-only function record
+            for alt in reversed(rec.get("alters") or []):
+                op = str(alt.get("op") or "")
+                if op == "SECURITY DEFINER":
+                    sec = "DEFINER"
+                    break
+                if op == "SECURITY INVOKER":
+                    sec = "INVOKER"
+                    break
+        sec = sec or "INVOKER"
+        fpath = (latest.get("file") if isinstance(latest, dict) else None) or ((rec.get("sql_files") or [""])[-1])
+        fline = int((latest.get("line") if isinstance(latest, dict) else None) or 0)
+        sn = (rec.get("schema", "public"), rec.get("name") or k)
+        funcs_out[k] = {
+            "key": k,
+            "name": rec.get("name") or k,
+            "schema": rec.get("schema", "public"),
+            "arg_types": rec.get("arg_types", ""),
+            "security": sec,
+            "security_uncertain": bool(rec.get("security_uncertain", False)),
+            "dropped": bool(rec.get("dropped", False)),
+            "file": fpath,
+            "line": fline,
+            "sql_files": list(rec.get("sql_files") or []),
+            "overloads": overload_counts.get(sn, 0 if rec.get("dropped") else 1),
+        }
+
+    tables_out = {}
+    for k, rec in sorted(idx["tables"].items()):
+        created_in = rec.get("created_in") or ""
+        tfile, tline = "", 0
+        if isinstance(created_in, str) and ":" in created_in:
+            parts = created_in.rsplit(":", 1)
+            tfile = parts[0]
+            try:
+                tline = int(parts[1])
+            except ValueError:
+                tline = 0
+        elif rec.get("sql_files"):
+            tfile = rec["sql_files"][0]
+        rls_forced = bool(rec.get("rls_forced", False))
+        tables_out[k] = {
+            "key": k,
+            "name": rec.get("name") or k,
+            "schema": rec.get("schema", "public"),
+            "dropped": bool(rec.get("dropped", False)),
+            "created_in": created_in,
+            "file": tfile,
+            "line": tline,
+            "sql_files": list(rec.get("sql_files") or []),
+            "rls_enabled": bool(rec.get("rls_enabled", False)),
+            "rls_forced": rls_forced,
+            "force_rls": rls_forced,
+            "rls_uncertain": bool(rec.get("rls_uncertain", False)),
+            "rls_forced_uncertain": bool(rec.get("rls_forced_uncertain", False)),
+            "policies": list(rec.get("policies", {}).values()),
+            "triggers": list(rec.get("triggers", {}).values()),
+        }
+
+    out = {
+        "ok": True,
+        "version": CACHE_VERSION,
+        "root": idx["root"],
+        "cache_hit": cache_hit,
+        "incomplete": bool(idx.get("incomplete")),
+        "read_errors": idx.get("read_errors", []),
+        "migration_count": idx["migration_count"],
+        "function_count": idx["function_count"],
+        "table_count": idx["table_count"],
+        "functions": funcs_out,
+        "tables": tables_out,
+    }
+    print(json.dumps(out, indent=2 if as_json else None, sort_keys=True))
+    return 0
+
 def cmd_status(root: Path, as_json: bool) -> int:
     idx, cache_hit = load_or_build(root)
     cp_str = idx.get("_cache_path")
@@ -2373,7 +2464,7 @@ def main() -> int:
         p.add_argument("--history", action="store_true")
         p.add_argument("--json", action="store_true")
         p.add_argument("--no-cache", action="store_true")
-    for name in ("status", "rebuild"):
+    for name in ("status", "rebuild", "dump"):
         p = sub.add_parser(name)
         p.add_argument("--root", default=None)
         p.add_argument("--json", action="store_true")
@@ -2412,6 +2503,8 @@ def main() -> int:
             return 0
         if args.cmd == "status":
             return cmd_status(root, args.json)
+        if args.cmd == "dump":
+            return cmd_dump(root, args.json)
         if args.cmd == "rpc":
             return cmd_rpc(root, args.target, args.prod_only, args.history, args.json)
         if args.cmd == "table":

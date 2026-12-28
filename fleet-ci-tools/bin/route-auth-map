@@ -44,7 +44,7 @@ import time
 import uuid
 from pathlib import Path
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 GIT_ENV_STRIP = (
     "GIT_DIR",
@@ -181,10 +181,20 @@ SESSION_CLIENTS_RE = re.compile(r"\b(" + "|".join(re.escape(c) for c in SESSION_
 SERVICE_ROLE_CLIENTS_RE = re.compile(r"\b(" + "|".join(re.escape(c) for c in SERVICE_ROLE_CLIENTS) + r")\b")
 AUTH_GET_USER_RE = re.compile(r"\bauth\s*\.\s*getUser\s*\(")
 REQ_PERM_RE = re.compile(r"\brequirePermission\s*\(\s*[^,\n)]{1,80},\s*['\"]([^'\"]+)['\"]")
-RPC_CALL_RE = re.compile(r"\.rpc\s*(?:<[\s\S]{0,120}?>)?\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]")
+RPC_CALL_RE = re.compile(r"\.rpc\s*(?:<[\s\S]{0,120}?>)?\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)['\"]")
 FROM_CALL_RE = re.compile(
-    r"(?<!\bBuffer)(?<!\bArray)(?<!\bObject)\.from\s*(?:<[\s\S]{0,120}?>)?\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]"
+    r"(?<!\bBuffer)(?<!\bArray)(?<!\bObject)\.from\s*(?:<[\s\S]{0,120}?>)?\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)['\"]"
 )
+SCHEMA_CHAIN_RE = re.compile(r"\.schema\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)\s*$")
+SCHEMA_DECL_HDR_RE = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^={};\n]{1,80})?="
+)
+SCHEMA_RHS_RE = re.compile(r"\.schema\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)\s*$")
+RECV_STANDALONE_IDENT_RE = re.compile(r"(?<![.\w$])([A-Za-z_$][A-Za-z0-9_$]*)\s*$")
+FUNC_PARAM_HDR_RE = re.compile(
+    r"(?:\bfunction\b(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(([^)]{0,300})\)|\(([^)]{0,300})\)\s*(?::[^{=]{1,80})?=>\s*\{|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=>\s*\{)"
+)
+PARAM_IDENT_RE = re.compile(r"^\s*(?:\.\.\.)?([A-Za-z_$][A-Za-z0-9_$]*)")
 STRIPE_WH_RE = re.compile(r"\bwebhooks\s*\.\s*constructEvent\b")
 RATE_LIMIT_CALL_RE = re.compile(r"\b(?:rateLimit|rateLimitedResponse|withRateLimitUnavailable|checkRateBudget|rateBudgetRefusal)\s*\(")
 DEFINE_ROUTE_IDENT_RE = re.compile(r"\bdefineApiRoute\b")
@@ -2258,17 +2268,131 @@ def analyze_file(rel: str, src: str, is_api_route: bool) -> dict | None:
         or sp.get("rateBudget") not in (None, False, "false")
         for sp in def_specs
     )
-    # Match .rpc('name') and .from('name') only where .rpc/.from itself is outside strings/comments
-    rpcs = sorted({
-        m.group(1)
-        for m in RPC_CALL_RE.finditer(body_code)
-        if masked_body[m.start() : m.start() + 4] == ".rpc"
-    })
-    tables = sorted({
-        m.group(1)
-        for m in FROM_CALL_RE.finditer(body_code)
-        if masked_body[m.start() : m.start() + 5] == ".from"
-    })
+    # Lexical brace-scoped extraction of `.rpc('name')` and `.from('name')` preserving:
+    # - dotted literals (`from('archive.orders')`)
+    # - direct chains (`sb.schema('archive').from('orders')`)
+    # - handler/block-local `const db = sb.schema('archive')` bindings with proper shadowing & isolation
+    def _extract_scoped_db_calls() -> tuple[list[str], list[str]]:
+        events: list[tuple[int, int, str, object]] = []
+        # Braces from masked_body (strings/comments/regex already blanked out)
+        for i, ch in enumerate(masked_body):
+            if ch == "{":
+                events.append((i, 1, "open", None))
+            elif ch == "}":
+                events.append((i, 0, "close", None))
+        # Function parameter lists -> shadow outer schema aliases inside their `{` block
+        pending_param_by_brace: dict[int, list[str]] = {}
+        for pm in FUNC_PARAM_HDR_RE.finditer(masked_body):
+            if pm.group(3):
+                pnames = [pm.group(3)]
+            else:
+                plist = pm.group(1) if pm.group(1) is not None else (pm.group(2) or "")
+                pnames = []
+                for seg in plist.split(","):
+                    mi = PARAM_IDENT_RE.match(seg)
+                    if mi:
+                        pnames.append(mi.group(1))
+            if not pnames:
+                continue
+            # Bind to the `{` opening this function body (either end of match or next `{` within 80 chars)
+            if masked_body[pm.end() - 1] == "{":
+                bpos = pm.end() - 1
+            else:
+                bpos = masked_body.find("{", pm.end(), min(len(masked_body), pm.end() + 80))
+            if bpos >= 0:
+                pending_param_by_brace.setdefault(bpos, []).extend(pnames)
+        # Variable declarations: match only header (`const|let|var id =`) so nested declarations inside
+        # single-line arrow handlers (`export const GET = async () => { const db = sb.schema('x'); ... }`)
+        # are never swallowed; scan RHS up to first unmasked `;`, `{`, `}`, `\n`, or top-level `,`.
+        for dm in SCHEMA_DECL_HDR_RE.finditer(body_code):
+            if not masked_body[dm.start() : dm.start() + 3].strip():
+                continue
+            var_name = dm.group(1)
+            rhs_start = dm.end()
+            rhs_lim = min(len(body_code), rhs_start + 180)
+            pdepth = 0
+            rhs_end = rhs_lim
+            for j in range(rhs_start, rhs_lim):
+                mc = masked_body[j]
+                if mc in "([":
+                    pdepth += 1
+                elif mc in ")]":
+                    if pdepth > 0:
+                        pdepth -= 1
+                elif pdepth == 0 and mc in ";{}\n,":
+                    rhs_end = j
+                    break
+            rhs_raw = body_code[rhs_start:rhs_end]
+            sm = SCHEMA_RHS_RE.search(rhs_raw)
+            sch_val: str | None = None
+            if sm:
+                abs_sch = rhs_start + sm.start()
+                if masked_body[abs_sch : abs_sch + 7] == ".schema":
+                    sch_val = sm.group(1)
+            events.append((dm.start(), 2, "decl", (var_name, sch_val)))
+        for m in RPC_CALL_RE.finditer(body_code):
+            if masked_body[m.start() : m.start() + 4] == ".rpc":
+                events.append((m.start(), 3, "rpc", m))
+        for m in FROM_CALL_RE.finditer(body_code):
+            if masked_body[m.start() : m.start() + 5] == ".from":
+                events.append((m.start(), 3, "from", m))
+
+        events.sort(key=lambda e: (e[0], e[1]))
+        scopes: list[dict[str, str | None]] = [{}]
+        rpc_set: set[str] = set()
+        tbl_set: set[str] = set()
+
+        def _lookup_alias(ident: str) -> str | None:
+            for sc in reversed(scopes):
+                if ident in sc:
+                    return sc[ident]
+            return None
+
+        def _qualify(m: re.Match[str]) -> str:
+            name = m.group(1)
+            if "." in name:
+                return name
+            p_start = max(0, m.start() - 120)
+            prefix = body_code[p_start : m.start()]
+            sm = SCHEMA_CHAIN_RE.search(prefix)
+            if sm:
+                abs_pos = p_start + sm.start()
+                if masked_body[abs_pos : abs_pos + 7] == ".schema":
+                    return f"{sm.group(1)}.{name}"
+            rm = RECV_STANDALONE_IDENT_RE.search(prefix)
+            if rm:
+                ident = rm.group(1)
+                abs_pos = p_start + rm.start(1)
+                if masked_body[abs_pos : abs_pos + len(ident)] == ident:
+                    # Reject property access like `obj.db.from(...)` using masked_body char before ident
+                    prev_i = abs_pos - 1
+                    while prev_i >= 0 and masked_body[prev_i].isspace():
+                        prev_i -= 1
+                    if prev_i < 0 or masked_body[prev_i] != ".":
+                        sch = _lookup_alias(ident)
+                        if sch:
+                            return f"{sch}.{name}"
+            return name
+
+        for pos, _prio, kind, payload in events:
+            if kind == "open":
+                sc: dict[str, str | None] = {}
+                for pn in pending_param_by_brace.get(pos, ()):
+                    sc[pn] = None
+                scopes.append(sc)
+            elif kind == "close":
+                if len(scopes) > 1:
+                    scopes.pop()
+            elif kind == "decl":
+                vname, sval = payload  # type: ignore[misc]
+                scopes[-1][vname] = sval
+            elif kind == "rpc":
+                rpc_set.add(_qualify(payload))  # type: ignore[arg-type]
+            elif kind == "from":
+                tbl_set.add(_qualify(payload))  # type: ignore[arg-type]
+        return sorted(rpc_set), sorted(tbl_set)
+
+    rpcs, tables = _extract_scoped_db_calls()
 
     if is_api_route and method_auth:
         classes = {method_auth[m]["auth_class"] for m in methods}

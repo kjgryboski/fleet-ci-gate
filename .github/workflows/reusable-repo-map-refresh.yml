@@ -1,0 +1,145 @@
+name: Reusable Automated Repo Map Refresh
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: Repo-relative map file to regenerate (e.g. docs/generated/REPO-MAP.md)
+        type: string
+        required: false
+        default: 'docs/generated/REPO-MAP.md'
+      mode:
+        description: Map generation mode ('structural' or 'full')
+        type: string
+        required: false
+        default: 'structural'
+      tools_image:
+        description: Immutable SHA-pinned ghcr.io/kjgryboski/fleet-ci-gate-tools@sha256:... image
+        type: string
+        required: true
+      branch_name:
+        description: Single rolling refresh branch name
+        type: string
+        required: false
+        default: 'chore/auto-refresh-repo-map'
+      upload_graph_artifact:
+        description: Generate and upload unified repo-graph.json as a 7-day CI artifact
+        type: boolean
+        required: false
+        default: true
+      runner:
+        description: Runner label (must have Docker access)
+        type: string
+        required: false
+        default: 'ubuntu-24.04'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo-map-refresh-${{ github.repository }}-${{ inputs.branch_name }}
+  cancel-in-progress: false
+
+jobs:
+  refresh-repo-map:
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Validate workflow inputs
+        env:
+          TOOLS_IMAGE: ${{ inputs.tools_image }}
+          MAP_MODE: ${{ inputs.mode }}
+          MAP_TARGET: ${{ inputs.target }}
+          BRANCH_NAME: ${{ inputs.branch_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$TOOLS_IMAGE" =~ ^ghcr\.io/kjgryboski/fleet-ci-gate-tools@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::tools_image must pin ghcr.io/kjgryboski/fleet-ci-gate-tools@sha256:<64hex>" >&2
+            exit 2
+          fi
+          if [ "$MAP_MODE" != "structural" ] && [ "$MAP_MODE" != "full" ]; then
+            echo "::error::mode must be structural or full" >&2
+            exit 2
+          fi
+          if ! [[ "$MAP_TARGET" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] || [[ "$MAP_TARGET" == *".."* ]] || [[ "$MAP_TARGET" == /* ]]; then
+            echo "::error::invalid relative target path" >&2
+            exit 2
+          fi
+          if ! [[ "$BRANCH_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] || [[ "$BRANCH_NAME" == *".."* ]] || [[ "$BRANCH_NAME" == /* ]] || [[ "$BRANCH_NAME" == "main" ]]; then
+            echo "::error::invalid branch_name" >&2
+            exit 2
+          fi
+          git check-ref-format --branch "$BRANCH_NAME" >/dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Regenerate repository map and unified code graph
+        id: regen
+        env:
+          TOOLS_IMAGE: ${{ inputs.tools_image }}
+          MAP_MODE: ${{ inputs.mode }}
+          MAP_TARGET: ${{ inputs.target }}
+          UPLOAD_GRAPH: ${{ inputs.upload_graph_artifact }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          MAIN_SHA="$(git rev-parse --short=12 HEAD)"
+          echo "main_sha=${MAIN_SHA}" >> "$GITHUB_OUTPUT"
+          docker run --rm --user "$(id -u):$(id -g)"             -v "$GITHUB_WORKSPACE:/workspace"             -w /workspace             "$TOOLS_IMAGE"             "fleet-repo-map --mode $MAP_MODE --write --no-cache --target $MAP_TARGET"
+          if git diff --quiet -- "$MAP_TARGET" && [ -z "$(git ls-files --others --exclude-standard -- "$MAP_TARGET")" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Repo map is up to date ($MAP_TARGET at $MAIN_SHA)."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git diff --stat -- "$MAP_TARGET" || true
+          fi
+          if [ "$UPLOAD_GRAPH" = "true" ]; then
+            mkdir -p "$RUNNER_TEMP/fleet-repo-graph"
+            docker run --rm --user "$(id -u):$(id -g)"               -v "$GITHUB_WORKSPACE:/workspace:ro"               -v "$RUNNER_TEMP/fleet-repo-graph:/out"               -w /workspace               "$TOOLS_IMAGE"               "fleet-repo-map graph --no-cache --output /out/repo-graph.json"
+          fi
+
+      - name: Upload unified repo-graph.json artifact
+        if: inputs.upload_graph_artifact == true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repo-graph
+          path: ${{ runner.temp }}/fleet-repo-graph/repo-graph.json
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Open or update single rolling refresh PR
+        if: steps.regen.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH_NAME: ${{ inputs.branch_name }}
+          MAP_TARGET: ${{ inputs.target }}
+          MAP_MODE: ${{ inputs.mode }}
+          MAIN_SHA: ${{ steps.regen.outputs.main_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          REMOTE_OID="$(git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" ls-remote --heads origin "refs/heads/${BRANCH_NAME}" | awk '{print $1}')"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH_NAME"
+          git add -- "$MAP_TARGET"
+          git commit -m "chore(docs): refresh automated repo map (${MAP_MODE})"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push             --force-with-lease="refs/heads/${BRANCH_NAME}:${REMOTE_OID}"             origin "HEAD:refs/heads/${BRANCH_NAME}"
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH_NAME" --base main --state open --json number --jq '.[0].number // empty')"
+          if [ -z "$existing" ]; then
+            gh pr create --repo "$GITHUB_REPOSITORY"               --base main               --head "$BRANCH_NAME"               --title "chore(docs): refresh automated repo map"               --body "Automated post-merge refresh of \`${MAP_TARGET}\` (\`fleet-repo-map --mode ${MAP_MODE}\`) from \`main@${MAIN_SHA}\`."
+          else
+            echo "Updated existing rolling refresh PR #${existing}"
+          fi

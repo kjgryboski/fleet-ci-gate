@@ -28,6 +28,8 @@ jobs:
         run: node --test deps-admission-gate.test.mjs npm-provenance-audit.test.mjs
       - name: Install Python CommonMark parser for fleet-repo-map tests
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-markdown-it ripgrep
+      - name: Install fleet-ci-tools Node dependencies (TypeScript 5.9.3 for AST tests)
+        run: corepack enable && corepack prepare pnpm@12.30.1 --activate && pnpm --dir fleet-ci-tools install --frozen-lockfile --ignore-scripts
       - name: Run fleet-ci-tools Python analyzer unit tests
         run: python3 -m unittest discover -s fleet-ci-tools/tests -v
       - name: Automated repository map check (observe)
