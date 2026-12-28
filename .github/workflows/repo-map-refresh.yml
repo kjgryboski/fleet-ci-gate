@@ -1,0 +1,30 @@
+name: Repo Map Refresh
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '.beads/**'
+      - '**/*.test.*'
+      - '**/*.spec.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo-map-refresh-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/reusable-repo-map-refresh.yml
+    with:
+      target: 'docs/generated/REPO-MAP.md'
+      mode: 'structural'
+      tools_image: 'ghcr.io/kjgryboski/fleet-ci-gate-tools@sha256:b43b6e66362a1fb4759b14c0c6a2ad32319c699dd402a56db3a4ff06187402b4'
+      runner: 'ubuntu-24.04'
+      upload_graph_artifact: true
