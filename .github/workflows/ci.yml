@@ -39,8 +39,8 @@ jobs:
         run: |
           rc=0
           docker run --rm -v "$GITHUB_WORKSPACE:/workspace:ro" -w /workspace \
-            ghcr.io/kjgryboski/fleet-ci-gate-tools@sha256:e2d0b0e8c135905e057cfecacc00d432560812ab10097b996f56087f199c1eaa \
-            'fleet-repo-map --check --no-cache --target docs/generated/REPO-MAP.md' || rc=$?
+            ghcr.io/kjgryboski/fleet-ci-gate-tools@sha256:b43b6e66362a1fb4759b14c0c6a2ad32319c699dd402a56db3a4ff06187402b4 \
+            'fleet-repo-map --check --mode structural --no-cache --target docs/generated/REPO-MAP.md' || rc=$?
           if [ "$rc" -eq 2 ]; then
             echo "::error::fleet-repo-map clean-room boundary refusal (exit 2)"
             exit 2

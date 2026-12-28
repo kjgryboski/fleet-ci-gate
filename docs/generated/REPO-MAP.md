@@ -10,16 +10,12 @@ generated_by: fleet-repo-map
 <!-- fleet-repo-map:start -->
 ## Automated Repository Map — `fleet-ci-gate`
 
-- **Stacks:** `generic` · **Files (tracked):** `22` · **Workflows:** `3` · **Docs files:** `0`
+- **Stacks:** `generic` · **Mode:** `structural` · **Workflows:** `5`
 - **Entry docs:** `README.md` · **`docs/INDEX.md`:** `absent`
 
-### Top-Level Layout
+### Top-Level Directories
 
-| Path | Files |
-|---|---:|
-| `fleet-ci-tools/` | 11 |
-| (root) | 8 |
-| `.github/` | 3 |
+`.github/`, `fleet-ci-tools/`
 
 ### CI Workflows
 
@@ -27,6 +23,8 @@ generated_by: fleet-repo-map
 |---|---|---|
 | `ci.yml` | pull_request, push, workflow_dispatch | `ubuntu-latest` |
 | `publish-tools.yml` | push, workflow_dispatch | `ubuntu-latest` |
+| `repo-map-refresh.yml` | push, workflow_dispatch | — |
 | `reusable-deps-admission-gate.yml` | workflow_call | `ubuntu-latest` |
+| `reusable-repo-map-refresh.yml` | workflow_call | `${{ inputs.runner }}` |
 
 <!-- fleet-repo-map:end -->
