@@ -1,0 +1,1434 @@
+#!/usr/bin/env python3
+"""Deterministic, polyglot, zero-daemon repository map generator & manifest link verifier.
+
+Uses `markdown-it-py` (CommonMark) for `docs/INDEX.md` local-link verification (fails closed if absent).
+
+Generates compact, zero-timestamp, zero-SHA Markdown repository maps (`<=250` lines default)
+from live repository structure and sibling static analyzers (`route-auth-map`, `sql-rpc-map`).
+
+Features:
+  - Hard clean-room guard (exit 2) for `ledgercheck`, `lcui`, `fliff-kalshi-tracker` across
+    --root, --target, CWD, GIT_*/TSGO_LSP_* env vars, symlinked ancestors/targets, sanitized
+    git metadata (incl. nested repo subdirs and all remotes; fail-closed when `.git` exists),
+    and propagated exit-2 refusals from sibling analyzers.
+  - Ancestor-symlink-safe, root-contained reads and atomic `dir_fd` + `O_NOFOLLOW` +
+    `O_CREAT|O_EXCL` + `os.replace` writes.
+  - Full-file mode and fenced-block mode (`<!-- fleet-repo-map:start -->` /
+    `<!-- fleet-repo-map:end -->`). Fails closed (exit 2) on missing, duplicate, or inverted markers.
+  - `--check` verifies LF-normalized freshness of target map AND validates
+    `.codex/context-manifest.json` required regular-file paths + local links in `docs/INDEX.md`
+    (ignoring code blocks and supporting optional link titles).
+  - Auto-detected adapters: Universal, Next.js + Supabase, Next.js + Turso/Drizzle,
+    Go + Next + Postgres + OpenAPI, Rust Workspace, Python / Swift / Design Library.
+  - `--no-cache` guarantees zero cache writes (skips `sql-rpc-map` unless it advertises `--no-cache`).
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import difflib
+import errno
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import urllib.parse
+import uuid
+from pathlib import Path
+
+VERSION = "1.0.0"
+CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
+FENCE_START = "<!-- fleet-repo-map:start -->"
+FENCE_END = "<!-- fleet-repo-map:end -->"
+GIT_ENV_STRIP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+PATH_ENV_HINT_KEYS = ("XDG_RUNTIME_DIR", "PWD")
+PRUNE_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    ".next",
+    ".turbo",
+    ".cache",
+    "dist",
+    "build",
+    "target",
+    ".beads",
+    "coverage",
+    "vendor",
+    "playwright-report",
+    "test-results",
+    "__pycache__",
+    ".venv",
+    "venv",
+})
+HTTP_METHODS_LOWER = ("get", "post", "put", "patch", "delete", "head", "options")
+
+
+def _match_cleanroom(val: str) -> str | None:
+    low = (val or "").lower()
+    for tok in CLEANROOM_TOKENS:
+        if tok in low:
+            return tok
+    return None
+
+
+def _refuse(reason: str) -> None:
+    sys.stderr.write(f"fleet-repo-map: refused on clean-room boundary ({reason})\n")
+    raise SystemExit(2)
+
+
+def _check_path_cleanroom(raw_val: str, label: str, split_pathsep: bool = False) -> None:
+    parts = raw_val.split(os.pathsep) if split_pathsep else [raw_val]
+    for part in parts:
+        p = part.strip()
+        if not p:
+            continue
+        hit = _match_cleanroom(p)
+        if hit:
+            _refuse(f"{label} matched {hit!r}")
+        if "/" in p or "\\" in p or p.startswith(".") or os.path.lexists(p):
+            try:
+                rp = str(Path(p).resolve())
+            except OSError:
+                rp = os.path.realpath(p)
+            hit = _match_cleanroom(rp)
+            if hit:
+                _refuse(f"{label}_resolved matched {hit!r}")
+
+
+def _sanitized_git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for k in list(env.keys()):
+        if k in GIT_ENV_STRIP or k.startswith("GIT_"):
+            env.pop(k, None)
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _git_cmd(root: Path, args: list[str]) -> list[str]:
+    return ["git", "-c", "safe.directory=*", "-c", "core.fsmonitor=false", "-C", str(root), *args]
+
+
+def _check_git_cleanroom(root: Path) -> None:
+    if not root.is_dir():
+        return
+    has_git = os.path.lexists(root / ".git")
+    git_discovered = False
+    env = _sanitized_git_env()
+    try:
+        r = subprocess.run(
+            _git_cmd(root, ["rev-parse", "--git-common-dir", "--show-toplevel"]),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if r.returncode == 0:
+            git_discovered = True
+            for ln in r.stdout.splitlines():
+                _check_path_cleanroom(ln, "git:rev-parse")
+        elif has_git:
+            _refuse("git:rev-parse failed on git repository")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if has_git:
+            _refuse(f"git:rev-parse error ({type(exc).__name__})")
+    if not has_git and not git_discovered:
+        return
+    for args in (
+        ["config", "--get-regexp", r"^remote\..*\.url$"],
+        ["symbolic-ref", "--short", "-q", "HEAD"],
+    ):
+        try:
+            r = subprocess.run(
+                _git_cmd(root, args),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if r.returncode == 0:
+                for ln in r.stdout.splitlines():
+                    hit = _match_cleanroom(ln)
+                    if hit:
+                        _refuse(f"git:{args[0]} matched {hit!r}")
+            elif r.returncode not in (0, 1):
+                _refuse(f"git:{args[0]} unexpected exit {r.returncode}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _refuse(f"git:{args[0]} error ({type(exc).__name__})")
+
+
+def check_cleanroom(root: Path | None = None, raw_root: str | None = None) -> None:
+    for k, v in os.environ.items():
+        if not v:
+            continue
+        if k.startswith(("GIT_", "TSGO_LSP_")) or k in PATH_ENV_HINT_KEYS or k == "FLYWHEEL_BEAD":
+            _check_path_cleanroom(v, f"env:{k}", split_pathsep=(k == "GIT_ALTERNATE_OBJECT_DIRECTORIES"))
+    if raw_root:
+        _check_path_cleanroom(raw_root, "raw_root")
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    if cwd:
+        _check_path_cleanroom(cwd, "cwd")
+    if root is not None:
+        try:
+            rr = str(root.resolve())
+        except OSError:
+            rr = str(root)
+        hit = _match_cleanroom(rr)
+        if hit:
+            _refuse(f"resolved_root matched {hit!r}")
+        _check_git_cleanroom(root)
+
+
+def _validate_rel_spec(raw: str, *, allow_dot_files: bool = True) -> str | None:
+    """Validate a repo-relative path BEFORE any normalization.
+
+    Returns normalized POSIX relative path, or None if invalid/traversal/absolute.
+    """
+    if not raw or "\x00" in raw or raw != raw.strip():
+        return None
+    s = raw.replace("\\", "/")
+    if s.startswith("/") or re.match(r"^[A-Za-z]:", s):
+        return None
+    if s.endswith("/"):
+        return None
+    parts = s.split("/")
+    out_parts: list[str] = []
+    for i, seg in enumerate(parts):
+        if seg == "" or seg == "..":
+            return None
+        if seg == ".":
+            continue
+        if not allow_dot_files and seg.startswith("."):
+            return None
+        out_parts.append(seg)
+    if not out_parts:
+        return None
+    return "/".join(out_parts)
+
+
+def _check_contained_path(
+    root_res: Path,
+    rel: str,
+    *,
+    require_regular: bool = False,
+    allow_missing: bool = False,
+    check_name_cleanroom: bool = True,
+) -> tuple[Path | None, str | None]:
+    """Validate EVERY path component inside root_res against symlinks, traversal, and clean-room.
+
+    Returns (full_path, error_reason).
+    """
+    norm = _validate_rel_spec(rel)
+    if norm is None:
+        return None, "invalid-relpath"
+    if check_name_cleanroom:
+        hit = _match_cleanroom(norm)
+        if hit:
+            _refuse(f"path matched {hit!r}")
+    cur = root_res
+    parts = norm.split("/")
+    for i, seg in enumerate(parts):
+        is_last = (i == len(parts) - 1)
+        cur = cur / seg
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            return None, "missing"
+        except OSError as exc:
+            return None, f"lstat-error:{exc.errno}"
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                tgt = os.readlink(cur)
+                _check_path_cleanroom(tgt, f"symlink:{norm}")
+                _check_path_cleanroom(str(cur.resolve()), f"symlink_resolved:{norm}")
+            except OSError:
+                pass
+            return None, "symlink"
+        if not is_last and not stat.S_ISDIR(st.st_mode):
+            return None, "parent-not-dir"
+        if is_last and require_regular and not stat.S_ISREG(st.st_mode):
+            return None, "not-regular-file"
+    try:
+        res = cur.resolve() if cur.exists() else cur
+        res.relative_to(root_res)
+    except (OSError, ValueError):
+        return None, "escapes-root"
+    return cur, None
+
+
+def _strip_yaml_comment(val: str) -> str:
+    """Strip inline YAML # comments while respecting quotes and backslash escapes."""
+    in_sq = in_dq = False
+    i = 0
+    while i < len(val):
+        ch = val[i]
+        if in_dq and ch == "\\" and i + 1 < len(val):
+            i += 2
+            continue
+        if in_sq and ch == "'" and i + 1 < len(val) and val[i + 1] == "'":
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            if i == 0 or val[i - 1].isspace():
+                return val[:i].strip()
+        i += 1
+    return val.strip()
+
+
+def _strip_toml_comment(val: str) -> str:
+    """Strip inline TOML # comments while respecting quotes and escapes."""
+    in_sq = in_dq = False
+    i = 0
+    while i < len(val):
+        ch = val[i]
+        if in_dq and ch == "\\" and i + 1 < len(val):
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            return val[:i].strip()
+        i += 1
+    return val.strip()
+
+
+def _safe_read_text_rel(root_res: Path, rel: str) -> tuple[str | None, str | None]:
+    """Read a contained regular file via O_NOFOLLOW | O_NONBLOCK. Returns (text, error)."""
+    fp, err = _check_contained_path(root_res, rel, require_regular=True)
+    if err or fp is None:
+        return None, err
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(fp), flags)
+    except OSError as exc:
+        return None, f"open-error:{exc.errno}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "not-regular-file"
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        return b"".join(chunks).decode("utf-8", errors="replace"), None
+    except OSError as exc:
+        return None, f"read-error:{exc.errno}"
+    finally:
+        os.close(fd)
+
+
+def _safe_read_text(path: Path, root_res: Path | None = None) -> str | None:
+    if root_res is not None:
+        try:
+            rel = path.relative_to(root_res).as_posix()
+        except ValueError:
+            return None
+        txt, _ = _safe_read_text_rel(root_res, rel)
+        return txt
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _safe_read_json_rel(root_res: Path, rel: str) -> object | None:
+    txt, err = _safe_read_text_rel(root_res, rel)
+    if err or txt is None:
+        return None
+    try:
+        return json.loads(txt)
+    except json.JSONDecodeError:
+        return None
+
+
+def _atomic_write_contained(root_res: Path, norm_rel: str, content: str) -> None:
+    """Create non-symlink parent dirs and atomically write content inside root_res."""
+    _, err = _check_contained_path(root_res, norm_rel, require_regular=True, allow_missing=True)
+    if err:
+        _refuse(f"target {norm_rel!r} failed containment ({err})")
+
+    parts = norm_rel.split("/")
+    dir_parts = parts[:-1]
+    fname = parts[-1]
+
+    # Walk/create directories anchored by dir_fd with O_NOFOLLOW
+    dfd = os.open(str(root_res), os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        for seg in dir_parts:
+            try:
+                os.mkdir(seg, 0o755, dir_fd=dfd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+            os.close(dfd)
+            dfd = next_fd
+        tmp_name = f".{fname}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        tfd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o644,
+            dir_fd=dfd,
+        )
+        try:
+            with os.fdopen(tfd, "wb") as fh:
+                tfd = -1
+                fh.write(content.encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            if tfd >= 0:
+                os.close(tfd)
+            try:
+                os.unlink(tmp_name, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+        try:
+            os.replace(tmp_name, fname, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dfd)
+
+
+def _find_sibling_tool(name: str) -> str | None:
+    here = Path(__file__).resolve().parent / name
+    if here.is_file() and os.access(here, os.X_OK):
+        return str(here)
+    return shutil.which(name)
+
+
+def _tool_supports_no_cache(path: str) -> bool:
+    try:
+        r = subprocess.run([path, "status", "--help"], capture_output=True, text=True, timeout=5)
+        return r.returncode == 0 and "--no-cache" in (r.stdout + r.stderr)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _repo_name(root: Path) -> str:
+    if os.path.lexists(root / ".git"):
+        try:
+            r = subprocess.run(
+                _git_cmd(root, ["config", "--get", "remote.origin.url"]),
+                env=_sanitized_git_env(),
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if r.returncode == 0:
+                url = r.stdout.strip()
+                m = re.search(r"[:/]([^/]+?)(?:\.git)?$", url)
+                if m and m.group(1):
+                    return m.group(1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    pj = _safe_read_json_rel(root.resolve(), "package.json")
+    if isinstance(pj, dict) and isinstance(pj.get("name"), str) and pj["name"].strip():
+        return pj["name"].strip()
+    return root.resolve().name
+
+
+def _walk_repo_files(
+    root_res: Path, exclude_rel: str | None = None
+) -> tuple[list[str], list[str], dict[str, int], bool, dict | None, set[str]]:
+    """Return (tracked_files, materialized_files, top_counts, used_git, sparse_info, skip_worktree).
+
+    Uses `git ls-files -v -s -z` inside git repositories (fail-closed on git error).
+    Excludes tracked symlinks (120000) and submodules (160000). Under sparse
+    checkouts (`core.sparseCheckout = true`), unmaterialized tracked regular files
+    stay in `tracked_files` for accurate structural counts while `materialized_files`
+    only contains verified on-disk regular files.
+    """
+    tracked: list[str] = []
+    materialized: list[str] = []
+    top_counts: dict[str, int] = collections.Counter()
+    if os.path.lexists(root_res / ".git"):
+        genv = _sanitized_git_env()
+        is_sparse_cfg = False
+        try:
+            rs = subprocess.run(
+                _git_cmd(root_res, ["config", "--bool", "core.sparseCheckout"]),
+                env=genv,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if rs.returncode == 0 and rs.stdout.strip().lower() == "true":
+                is_sparse_cfg = True
+        except (OSError, subprocess.TimeoutExpired):
+            is_sparse_cfg = False
+        try:
+            r = subprocess.run(
+                _git_cmd(root_res, ["ls-files", "-v", "-s", "-z"]),
+                env=genv,
+                capture_output=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            sys.stderr.write(f"fleet-repo-map: git ls-files failed ({type(exc).__name__})\n")
+            raise SystemExit(1)
+        if r.returncode != 0:
+            sys.stderr.write(f"fleet-repo-map: git ls-files exited {r.returncode}\n")
+            raise SystemExit(1)
+        seen_tracked: set[str] = set()
+        skip_worktree: set[str] = set()
+        for raw in r.stdout.split(b"\x00"):
+            if not raw:
+                continue
+            tab_idx = raw.find(b"\t")
+            if tab_idx == -1:
+                continue
+            meta = raw[:tab_idx].decode("ascii", errors="ignore").split()
+            if len(meta) < 2:
+                continue
+            tag, mode = meta[0], meta[1]
+            if mode == "120000":
+                rel = raw[tab_idx + 1 :].decode("utf-8", errors="surrogateescape").replace("\\", "/")
+                norm = _validate_rel_spec(rel)
+                if norm is not None:
+                    _check_contained_path(root_res, norm, require_regular=False, check_name_cleanroom=False)
+                continue
+            if mode not in ("100644", "100755"):
+                continue
+            is_skip = (tag == "S")
+            rel = raw[tab_idx + 1 :].decode("utf-8", errors="surrogateescape").replace("\\", "/")
+            norm = _validate_rel_spec(rel)
+            if norm is None or norm == exclude_rel or norm in seen_tracked:
+                continue
+            parts = norm.split("/")
+            if any(seg in PRUNE_DIRS for seg in parts[:-1]):
+                continue
+            _, err = _check_contained_path(
+                root_res, norm, require_regular=True, check_name_cleanroom=False
+            )
+            if _match_cleanroom(norm):
+                continue
+            if err is None:
+                seen_tracked.add(norm)
+                tracked.append(norm)
+                materialized.append(norm)
+                top = parts[0] if len(parts) > 1 else "."
+                top_counts[top] += 1
+            elif err == "missing" and is_sparse_cfg and is_skip:
+                seen_tracked.add(norm)
+                skip_worktree.add(norm)
+                tracked.append(norm)
+                top = parts[0] if len(parts) > 1 else "."
+                top_counts[top] += 1
+        tracked.sort()
+        materialized.sort()
+        sparse_info = (
+            {"materialized_files": len(materialized), "tracked_files": len(tracked)}
+            if is_sparse_cfg and skip_worktree
+            else None
+        )
+        return tracked, materialized, dict(sorted(top_counts.items())), True, sparse_info, skip_worktree
+
+    for dirpath, dirnames, filenames in os.walk(root_res, followlinks=False):
+        dp = Path(dirpath)
+        next_dirs: list[str] = []
+        for d in sorted(dirnames):
+            dd = dp / d
+            if dd.is_symlink():
+                try:
+                    rel_d = dd.relative_to(root_res).as_posix()
+                    _check_path_cleanroom(os.readlink(dd), f"symlink:{rel_d}")
+                    _check_path_cleanroom(str(dd.resolve()), f"symlink_resolved:{rel_d}")
+                except OSError:
+                    pass
+                continue
+            if d in PRUNE_DIRS:
+                continue
+            rel_d = dd.relative_to(root_res).as_posix()
+            if _match_cleanroom(rel_d):
+                continue
+            next_dirs.append(d)
+        dirnames[:] = next_dirs
+        for fn in sorted(filenames):
+            fp = dp / fn
+            if fp.is_symlink():
+                try:
+                    rel_f = fp.relative_to(root_res).as_posix()
+                    _check_path_cleanroom(os.readlink(fp), f"symlink:{rel_f}")
+                    _check_path_cleanroom(str(fp.resolve()), f"symlink_resolved:{rel_f}")
+                except OSError:
+                    pass
+                continue
+            try:
+                st = os.lstat(fp)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+            except OSError:
+                continue
+            rel = fp.relative_to(root_res).as_posix()
+            if rel == exclude_rel or _match_cleanroom(rel):
+                continue
+            tracked.append(rel)
+            top = rel.split("/", 1)[0] if "/" in rel else "."
+            top_counts[top] += 1
+    tracked.sort()
+    return tracked, list(tracked), dict(sorted(top_counts.items())), False, None, set()
+
+
+def _parse_workflows(root_res: Path, files: list[str]) -> list[dict]:
+    wf_paths = sorted(
+        f for f in files
+        if f.startswith(".github/workflows/")
+        and f.count("/") == 2
+        and f.endswith((".yml", ".yaml"))
+    )
+    out: list[dict] = []
+    for rel in wf_paths:
+        txt, err = _safe_read_text_rel(root_res, rel)
+        if err or txt is None:
+            continue
+        triggers: list[str] = []
+        in_on = False
+        on_indent = 0
+        runners: set[str] = set()
+        for line in txt.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if re.match(r"^on\s*:", line):
+                rhs = _strip_yaml_comment(line.split(":", 1)[1])
+                if rhs.startswith("[") and rhs.endswith("]"):
+                    for t in rhs[1:-1].split(","):
+                        tt = t.strip().strip("'\"")
+                        if tt:
+                            triggers.append(tt)
+                    in_on = False
+                elif rhs:
+                    triggers.append(rhs.strip("'\""))
+                    in_on = False
+                else:
+                    in_on = True
+                    on_indent = indent
+                continue
+            if in_on:
+                if indent <= on_indent:
+                    in_on = False
+                else:
+                    m_seq = re.match(r"^\s*-\s*([A-Za-z_][A-Za-z0-9_-]*)\s*(?:#.*)?$", line)
+                    m_map = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*:", line)
+                    if m_seq and indent == on_indent + 2:
+                        triggers.append(m_seq.group(1))
+                    elif m_map and indent == on_indent + 2:
+                        triggers.append(m_map.group(1))
+            m_ro = re.match(r"^\s*runs-on\s*:\s*(.+)$", line)
+            if m_ro:
+                raw_ro = _strip_yaml_comment(m_ro.group(1))
+                if raw_ro:
+                    runners.add(raw_ro)
+        out.append({
+            "file": rel.rsplit("/", 1)[-1],
+            "triggers": sorted(set(triggers)),
+            "runners": sorted(runners),
+        })
+    return out
+
+
+def _detect_stacks(root_res: Path, files: list[str]) -> list[str]:
+    stacks: list[str] = []
+    pj = _safe_read_json_rel(root_res, "package.json")
+    deps: dict = {}
+    if isinstance(pj, dict):
+        for k in ("dependencies", "devDependencies"):
+            if isinstance(pj.get(k), dict):
+                deps.update(pj[k])
+    has_next = "next" in deps or any(f.endswith(("next.config.ts", "next.config.mjs", "next.config.js")) for f in files)
+    has_api_dir = any(f.startswith(("src/app/api/", "app/api/")) for f in files)
+    has_supa = any(f.startswith("supabase/migrations/") and f.endswith(".sql") for f in files)
+    has_turso = (
+        any("libsql" in d or "drizzle" in d for d in deps)
+        or "src/lib/api-route-manifest.generated.ts" in files
+    )
+    if has_next and has_turso:
+        stacks.append("nextjs-turso")
+    elif has_next and has_api_dir and has_supa:
+        stacks.append("nextjs-supabase")
+    elif has_next:
+        stacks.append("nextjs")
+    elif isinstance(pj, dict):
+        stacks.append("node")
+
+    if "api/go.mod" in files or "go.mod" in files:
+        stacks.append("go")
+    if "api/SCHEMA_SNAPSHOT.sql" in files or any(f.startswith("api/openapi/") for f in files):
+        stacks.append("openapi-postgres")
+    if "Cargo.toml" in files:
+        stacks.append("rust")
+    if "pyproject.toml" in files or any(f.startswith("requirements") and f.endswith(".txt") for f in files):
+        stacks.append("python")
+    if "Package.swift" in files or any(f.endswith(".xcodeproj/project.pbxproj") for f in files):
+        stacks.append("swift")
+    if "designs.json" in files and any(f.startswith("pieces/") for f in files):
+        stacks.append("design-library")
+    if not stacks:
+        stacks.append("generic")
+    return stacks
+
+
+def _verify_context_manifest(root_res: Path, planned_target_rel: str | None = None, *, tracked_set: set[str] | None = None, is_sparse: bool = False) -> dict:
+    txt, err = _safe_read_text_rel(root_res, ".codex/context-manifest.json")
+    if err == "missing":
+        return {"present": False, "total": 0, "missing_required": [], "missing_optional": []}
+    if err or txt is None:
+        return {"present": True, "parse_error": True, "total": 0, "missing_required": [f".codex/context-manifest.json ({err})"], "missing_optional": []}
+    try:
+        data = json.loads(txt)
+    except json.JSONDecodeError:
+        return {"present": True, "parse_error": True, "total": 0, "missing_required": [".codex/context-manifest.json"], "missing_optional": []}
+    if not isinstance(data, dict):
+        return {"present": True, "parse_error": True, "total": 0, "missing_required": [".codex/context-manifest.json"], "missing_optional": []}
+    refs: list[tuple[str, bool]] = []
+    for item in data.get("always", []) if isinstance(data.get("always"), list) else []:
+        if isinstance(item, dict) and isinstance(item.get("path"), str):
+            refs.append((item["path"], bool(item.get("required", True))))
+    for route in data.get("routes", []) if isinstance(data.get("routes"), list) else []:
+        if not isinstance(route, dict):
+            continue
+        docs_list = route.get("documents") if isinstance(route.get("documents"), list) else route.get("docs")
+        if not isinstance(docs_list, list):
+            continue
+        for item in docs_list:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                refs.append((item["path"], bool(item.get("required", True))))
+            elif isinstance(item, str):
+                refs.append((item, True))
+    seen: dict[str, bool] = {}
+    for p, req in refs:
+        seen[p] = seen.get(p, False) or req
+    missing_req: list[str] = []
+    missing_opt: list[str] = []
+    for p, req in sorted(seen.items()):
+        p_norm = _validate_rel_spec(p)
+        if planned_target_rel is not None and p_norm == planned_target_rel:
+            continue
+        _, perr = _check_contained_path(root_res, p, require_regular=True)
+        if perr == "missing" and is_sparse and tracked_set is not None and p_norm in tracked_set:
+            perr = None
+        if perr:
+            if req:
+                missing_req.append(p)
+            else:
+                missing_opt.append(p)
+    return {
+        "present": True,
+        "total": len(seen),
+        "missing_required": missing_req,
+        "missing_optional": missing_opt,
+    }
+
+
+def _strip_query_fragment(dest: str) -> str:
+    for sep in ("#", "?"):
+        idx = dest.find(sep)
+        if idx != -1:
+            dest = dest[:idx]
+    return dest.strip()
+
+
+def _extract_markdown_local_links(txt: str) -> list[str]:
+    """Extract all CommonMark link destinations via markdown-it-py (fail-closed if missing)."""
+    from markdown_it import MarkdownIt  # type: ignore[import-not-found]
+
+    md = MarkdownIt("commonmark")
+    links: list[str] = []
+
+    def walk(toks: list) -> None:
+        for tok in toks:
+            if tok.type == "link_open":
+                href = tok.attrGet("href") or ""
+                if href:
+                    links.append(href)
+            if tok.children:
+                walk(tok.children)
+
+    walk(md.parse(txt))
+    return links
+
+
+def _verify_docs_index(root_res: Path, *, tracked_set: set[str] | None = None, is_sparse: bool = False) -> dict:
+    txt, err = _safe_read_text_rel(root_res, "docs/INDEX.md")
+    if err == "missing":
+        return {"present": False, "links": 0, "missing": [], "error": None}
+    if err or txt is None:
+        return {"present": True, "links": 0, "missing": [f"docs/INDEX.md ({err})"], "error": err}
+    missing: set[str] = set()
+    links = 0
+    try:
+        extracted_links = _extract_markdown_local_links(txt)
+    except ImportError:
+        return {"present": True, "links": 0, "missing": ["docs/INDEX.md (missing python3-markdown-it)"], "error": "missing-markdown-it"}
+    for href in extracted_links:
+        raw_pre = _strip_query_fragment(href)
+        if not raw_pre or raw_pre.startswith(("/", "#")):
+            continue
+        parsed = urllib.parse.urlsplit(raw_pre)
+        if parsed.scheme and len(parsed.scheme) > 1:
+            continue
+        raw = urllib.parse.unquote(raw_pre)
+        if not raw:
+            continue
+        links += 1
+        rel_candidate = os.path.normpath(f"docs/{raw}").replace("\\", "/")
+        norm = _validate_rel_spec(rel_candidate)
+        if norm is None:
+            missing.add(raw)
+            continue
+        _, perr = _check_contained_path(root_res, norm, require_regular=True)
+        if perr == "missing" and is_sparse and tracked_set is not None and norm in tracked_set:
+            perr = None
+        if perr:
+            missing.add(raw)
+    return {"present": True, "links": links, "missing": sorted(missing), "error": None}
+
+
+def _inspect_nextjs_supabase(root_res: Path, files: list[str], no_cache: bool) -> dict:
+    info: dict = {
+        "migration_count": sum(1 for f in files if f.startswith("supabase/migrations/") and f.endswith(".sql")),
+        "api_route_files": sum(1 for f in files if f.startswith(("src/app/api/", "app/api/")) and re.search(r"/route\.[cm]?[jt]sx?$", f)),
+    }
+    ram = _find_sibling_tool("route-auth-map")
+    if ram:
+        # Single `audit --json` call gives both counts and route prefixes.
+        use_nc = no_cache and _tool_supports_no_cache(ram)
+        if no_cache and not use_nc:
+            sys.stderr.write("fleet-repo-map: warning: skipping route-auth-map under --no-cache (missing --no-cache flag)\n")
+        else:
+            acmd = [ram, "audit", "--root", str(root_res), "--json"]
+            if no_cache:
+                acmd.append("--no-cache")
+            try:
+                ra = subprocess.run(acmd, capture_output=True, text=True, timeout=45)
+                if ra.returncode == 2:
+                    _refuse("sibling route-auth-map refused repository (exit 2)")
+                if ra.returncode == 0:
+                    ad = json.loads(ra.stdout)
+                    items = ad.get("items", [])
+                    api_items = [e for e in items if e.get("kind") == "api-route"]
+                    act_items = [e for e in items if e.get("kind") == "server-action"]
+                    info["route_auth_map"] = {
+                        "version": ad.get("version"),
+                        "incomplete": bool(ad.get("incomplete")),
+                        "api_route_count": len(api_items),
+                        "server_action_count": len(act_items),
+                        "service_role_count": sum(1 for e in items if e.get("uses_service_role")),
+                        "session_rbac_count": sum(1 for e in items if e.get("auth_class") == "session-rbac"),
+                        "cron_or_token_count": sum(1 for e in items if e.get("auth_class") == "cron-or-token"),
+                        "public_explicit_count": sum(1 for e in items if e.get("auth_class") == "public-explicit"),
+                        "unclassified_count": sum(1 for e in items if e.get("auth_class") == "public-or-unclassified"),
+                        "unguarded_method_count": sum(1 for e in items if e.get("has_unguarded_method")),
+                    }
+                    pref: dict[str, int] = collections.Counter()
+                    for e in api_items:
+                        parts = [x for x in str(e.get("route", "")).split("/") if x]
+                        pref["/" + "/".join(parts[:2])] += 1
+                    info["top_route_prefixes"] = sorted(pref.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                pass
+
+    srm = _find_sibling_tool("sql-rpc-map")
+    if srm and info["migration_count"] > 0:
+        if no_cache and not _tool_supports_no_cache(srm):
+            # Never invoke sql-rpc-map under --no-cache unless it genuinely supports --no-cache.
+            sys.stderr.write("fleet-repo-map: warning: skipping sql-rpc-map under --no-cache (missing --no-cache flag)\n")
+        else:
+            try:
+                cmd = [srm, "status", "--root", str(root_res), "--json"]
+                if no_cache:
+                    cmd.append("--no-cache")
+                senv = os.environ.copy()
+                senv["SQL_RPC_MAP_STRICT_CONTAINMENT"] = "1"
+                r = subprocess.run(cmd, env=senv, capture_output=True, text=True, timeout=45)
+                if r.returncode == 2:
+                    _refuse("sibling sql-rpc-map refused repository (exit 2)")
+                if r.returncode == 0:
+                    d = json.loads(r.stdout)
+                    info["sql_rpc_map"] = {
+                        "incomplete": bool(d.get("incomplete")),
+                        "migration_count": d.get("migration_count", 0),
+                        "function_count": d.get("function_count", 0),
+                        "table_count": d.get("table_count", 0),
+                    }
+            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                pass
+
+    catalogs = [
+        rel for rel in (
+            "docs/reference/route-rpc-catalog.md",
+            "docs/generated/table-acl-posture.json",
+            "docs/generated/container-catalog.md",
+            "docs/generated/permission-matrix.md",
+            "docs/generated/financial-sql-entry-catalog.json",
+        )
+        if rel in files
+    ]
+    info["existing_catalogs"] = catalogs
+    return info
+
+
+def _inspect_nextjs_turso(root_res: Path, files: list[str]) -> dict:
+    info: dict = {
+        "api_route_files": sum(1 for f in files if f.startswith(("src/app/api/", "app/api/")) and re.search(r"/route\.[cm]?[jt]sx?$", f)),
+        "db_files": sorted(f for f in files if f.startswith("src/db/") and f.endswith((".ts", ".sql", ".js", ".mjs")))[:12],
+    }
+    arm, err = _safe_read_text_rel(root_res, "src/lib/api-route-manifest.generated.ts")
+    if not err and arm:
+        routes = re.findall(r"""['"](/api/[^'"]+)['"]""", arm)
+        uniq = sorted(set(routes))
+        info["manifest_routes"] = len(uniq)
+        pref: dict[str, int] = collections.Counter()
+        for rt in uniq:
+            parts = [x for x in rt.split("/") if x]
+            pref["/" + "/".join(parts[:2])] += 1
+        info["top_route_prefixes"] = sorted(pref.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    rmc, err = _safe_read_text_rel(root_res, "src/lib/runtime-migration-catalog.generated.ts")
+    if not err and rmc:
+        migs = set(re.findall(r"""['"]([0-9]{3,}_[^'"]+)['"]""", rmc))
+        if not migs:
+            migs = set(re.findall(r"""\bid\s*:\s*['"]([^'"]+)['"]""", rmc))
+        info["migration_count"] = len(migs)
+    return info
+
+
+def _count_openapi_paths_ops(root_res: Path, files: list[str]) -> tuple[int, int]:
+    paths_count = 0
+    ops_count = 0
+    oa, err = _safe_read_text_rel(root_res, "api/openapi/openapi.yaml")
+    if not err and oa:
+        in_paths = False
+        cur_path_indent: int | None = None
+        for line in oa.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if indent == 0:
+                in_paths = bool(re.match(r"^paths\s*:", line))
+                cur_path_indent = None
+                continue
+            if not in_paths:
+                continue
+            m_p = re.match(r"^\s*(['\"]?/[^:'\"]*['\"]?)\s*:", line)
+            if indent == 2 and m_p:
+                paths_count += 1
+                cur_path_indent = indent
+                continue
+            if cur_path_indent is not None and indent == cur_path_indent + 2:
+                m_op = re.match(r"^\s*([a-z]+)\s*:", line)
+                if m_op and m_op.group(1) in HTTP_METHODS_LOWER:
+                    ops_count += 1
+    if paths_count == 0:
+        for rel in sorted(f for f in files if f.startswith("api/openapi/paths/") and f.endswith(".yaml")):
+            txt, perr = _safe_read_text_rel(root_res, rel)
+            if perr or not txt:
+                continue
+            for line in txt.splitlines():
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                indent = len(line) - len(line.lstrip(" "))
+                if indent == 0 and re.match(r"^['\"]?/", line):
+                    paths_count += 1
+                elif indent == 2:
+                    m_op = re.match(r"^\s*([a-z]+)\s*:", line)
+                    if m_op and m_op.group(1) in HTTP_METHODS_LOWER:
+                        ops_count += 1
+    return paths_count, ops_count
+
+
+def _inspect_go_openapi(root_res: Path, files: list[str]) -> dict:
+    info: dict = {}
+    go_base = "api" if "api/go.mod" in files else ""
+    cmd_prefix = f"{go_base}/cmd/" if go_base else "cmd/"
+    int_prefix = f"{go_base}/internal/" if go_base else "internal/"
+    cmds: set[str] = set()
+    pkgs: dict[str, int] = collections.Counter()
+    for f in files:
+        if f.startswith(cmd_prefix) and f.endswith(".go"):
+            parts = f[len(cmd_prefix):].split("/")
+            if parts:
+                cmds.add(parts[0])
+        elif f.startswith(int_prefix) and f.endswith(".go"):
+            parts = f[len(int_prefix):].split("/")
+            if parts:
+                pkgs[parts[0]] += 1
+    info["go_cmds"] = sorted(cmds)
+    info["go_internal_packages"] = sorted(pkgs.items(), key=lambda kv: (-kv[1], kv[0]))[:15]
+    info["go_internal_pkg_count"] = len(pkgs)
+
+    oa_paths, oa_ops = _count_openapi_paths_ops(root_res, files)
+    if oa_paths or oa_ops:
+        info["openapi_paths"] = oa_paths
+        info["openapi_ops"] = oa_ops
+
+    snap, err = _safe_read_text_rel(root_res, "api/SCHEMA_SNAPSHOT.sql")
+    if not err and snap:
+        info["schema_tables"] = len(re.findall(r"(?im)^CREATE\s+TABLE\s+", snap))
+        info["schema_enable_rls"] = len(re.findall(r"(?im)\bENABLE\s+ROW\s+LEVEL\s+SECURITY\b", snap))
+        info["schema_force_rls"] = len(re.findall(r"(?im)\bFORCE\s+ROW\s+LEVEL\s+SECURITY\b", snap))
+        info["schema_triggers"] = len(re.findall(r"(?im)^CREATE\s+TRIGGER\s+", snap))
+        info["schema_functions"] = len(re.findall(r"(?im)^CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+", snap))
+
+    apps = sorted({f.split("/")[1] for f in files if f.startswith("apps/") and len(f.split("/")) > 2})
+    pkgs_js = sorted({f.split("/")[1] for f in files if f.startswith("packages/") and len(f.split("/")) > 2})
+    if apps:
+        info["apps"] = apps
+    if pkgs_js:
+        info["packages"] = pkgs_js
+    info["deploy_configs"] = sorted(
+        f for f in files if "/" not in f and (re.match(r"^railway\..*\.toml$", f) or re.match(r"^fly(\..*)?\.toml$", f))
+    )
+    return info
+
+
+def _inspect_rust(root_res: Path, files: list[str]) -> dict:
+    txt, err = _safe_read_text_rel(root_res, "Cargo.toml")
+    txt = "" if (err or txt is None) else txt
+    members: list[str] = []
+    bins: list[str] = []
+    pkg_name = ""
+    in_members = False
+    in_pkg = False
+    in_bin = False
+    for line in txt.splitlines():
+        s = _strip_toml_comment(line)
+        if not s:
+            continue
+        if s.startswith("["):
+            in_pkg = (s == "[package]")
+            in_bin = (s == "[[bin]]")
+            in_members = False
+            continue
+        if in_pkg:
+            m = re.match(r'^name\s*=\s*"([^"]+)"', s)
+            if m:
+                pkg_name = m.group(1)
+        elif in_bin:
+            m = re.match(r'^name\s*=\s*"([^"]+)"', s)
+            if m:
+                bins.append(m.group(1))
+        elif re.match(r"^members\s*=\s*\[", s):
+            in_members = "]" not in s
+            for mm in re.findall(r'"([^"]+)"', s):
+                members.append(mm)
+        elif in_members:
+            for mm in re.findall(r'"([^"]+)"', s):
+                members.append(mm)
+            if "]" in s:
+                in_members = False
+    contracts = sorted({f.split("/")[1] for f in files if f.startswith("contracts/") and len(f.split("/")) > 2})
+    return {
+        "package": pkg_name,
+        "workspace_members": sorted(members),
+        "bins": sorted(bins),
+        "contracts": contracts,
+    }
+
+
+def _inspect_python_swift_design(root_res: Path, files: list[str], stacks: list[str]) -> dict:
+    info: dict = {}
+    if "python" in stacks:
+        info["py_files"] = sum(1 for f in files if f.endswith(".py"))
+        info["systemd_units"] = sorted(f for f in files if f.endswith((".service", ".timer")))[:12]
+        info["py_roots"] = sorted(f for f in files if "/" not in f and f.endswith(".py"))[:12]
+    if "swift" in stacks:
+        info["swift_files"] = sum(1 for f in files if f.endswith(".swift"))
+        info["xcode_projects"] = sorted({f.split("/")[0] for f in files if f.endswith(".xcodeproj/project.pbxproj")})
+        info["swift_dirs"] = sorted({f.rsplit("/", 1)[0] for f in files if f.endswith(".swift") and "/" in f})[:12]
+    if "design-library" in stacks:
+        dj = _safe_read_json_rel(root_res, "designs.json")
+        if isinstance(dj, list):
+            info["design_count"] = len(dj)
+        elif isinstance(dj, dict):
+            designs_v = dj.get("designs")
+            info["design_count"] = len(designs_v) if isinstance(designs_v, (list, dict)) else len(dj)
+        info["piece_dirs"] = len({f.split("/")[1] for f in files if f.startswith("pieces/") and len(f.split("/")) > 2})
+        info["tools"] = sorted(f for f in files if f.startswith("tools/") and f.endswith((".mjs", ".js", ".ts")))[:12]
+    return info
+
+
+def collect_snapshot(root: Path, *, target_rel: str | None = None, no_cache: bool = False) -> dict:
+    root_res = root.resolve()
+    files, materialized_files, top_counts, used_git, sparse_info, skip_worktree = _walk_repo_files(root_res, exclude_rel=target_rel)
+    is_sparse = sparse_info is not None
+    stacks = _detect_stacks(root_res, files)
+    workflows = _parse_workflows(root_res, materialized_files)
+    manifest = _verify_context_manifest(root_res, planned_target_rel=target_rel, tracked_set=skip_worktree, is_sparse=is_sparse)
+    docs_index = _verify_docs_index(root_res, tracked_set=skip_worktree, is_sparse=is_sparse)
+
+    pj = _safe_read_json_rel(root_res, "package.json")
+    scripts: list[str] = []
+    workspaces: list[str] = []
+    if isinstance(pj, dict):
+        if isinstance(pj.get("scripts"), dict):
+            scripts = sorted(pj["scripts"].keys())[:20]
+        ws = pj.get("workspaces")
+        if isinstance(ws, list):
+            workspaces = sorted(str(x) for x in ws)
+
+    root_docs = [name for name in ("AGENTS.md", "ARCHITECTURE.md", "CLAUDE.md", "CONSTITUTION.md", "README.md") if name in files]
+    docs_subdirs = sorted({f.split("/")[1] for f in files if f.startswith("docs/") and len(f.split("/")) > 2})
+
+    snap: dict = {
+        "repo": _repo_name(root_res),
+        "stacks": stacks,
+        "used_git_ls_files": used_git,
+        "total_files": len(files),
+        "top_dirs": top_counts,
+        "root_docs": root_docs,
+        "docs_subdirs": docs_subdirs,
+        "docs_file_count": sum(1 for f in files if f.startswith("docs/")),
+        "docs_index": docs_index,
+        "context_manifest": manifest,
+        "workflows": workflows,
+        "scripts_sample": scripts,
+        "workspaces": workspaces,
+    }
+    if "nextjs-supabase" in stacks:
+        snap["supabase"] = _inspect_nextjs_supabase(root_res, files, no_cache=no_cache)
+    if "nextjs-turso" in stacks:
+        snap["turso"] = _inspect_nextjs_turso(root_res, files)
+    if "go" in stacks or "openapi-postgres" in stacks:
+        snap["go_openapi"] = _inspect_go_openapi(root_res, files)
+    if "rust" in stacks:
+        snap["rust"] = _inspect_rust(root_res, files)
+    extra = _inspect_python_swift_design(root_res, files, stacks)
+    if extra:
+        snap["extra"] = extra
+    if sparse_info is not None:
+        snap["sparse"] = sparse_info
+    return snap
+
+
+def render_markdown_body(snap: dict, max_lines: int = 250) -> str:
+    label_scope = "tracked" if snap.get("used_git_ls_files") else "non-ignored"
+    lines: list[str] = [
+        FENCE_START,
+        f"## Automated Repository Map — `{snap['repo']}`",
+        "",
+        f"- **Stacks:** {', '.join(f'`{s}`' for s in snap['stacks'])} · **Files ({label_scope}):** `{snap['total_files']}` · **Workflows:** `{len(snap['workflows'])}` · **Docs files:** `{snap['docs_file_count']}`"
+        + (f" · **Checkout:** sparse (`{snap['sparse']['materialized_files']}/{snap['sparse']['tracked_files']}` files materialized)" if snap.get("sparse") else ""),
+        f"- **Entry docs:** {', '.join(f'`{d}`' for d in snap['root_docs']) or 'none'} · **`docs/INDEX.md`:** `{'present' if snap['docs_index']['present'] else 'absent'}`",
+    ]
+    cm = snap["context_manifest"]
+    if cm["present"]:
+        miss_r = cm["missing_required"]
+        miss_o = cm["missing_optional"]
+        status = f"BROKEN ({len(miss_r)} missing required)" if miss_r else "OK"
+        lines.append(f"- **Context manifest (`.codex/context-manifest.json`):** `{cm['total']}` refs · `{status}`" + (f" · optional missing: `{len(miss_o)}`" if miss_o else ""))
+        for mp in miss_r[:8]:
+            lines.append(f"  - MISSING required: `{mp}`")
+
+    if "supabase" in snap:
+        sb = snap["supabase"]
+        lines.extend(["", "### Next.js + Supabase Surface"])
+        if "route_auth_map" in sb:
+            rm = sb["route_auth_map"]
+            inc = " (incomplete)" if rm.get("incomplete") else ""
+            lines.append(
+                f"- **API routes:** `{rm['api_route_count']}` · **Server actions:** `{rm['server_action_count']}` · "
+                f"**`service_role`:** `{rm['service_role_count']}` · **Session/RBAC:** `{rm['session_rbac_count']}` · "
+                f"**Cron/token:** `{rm['cron_or_token_count']}` · **Public explicit:** `{rm['public_explicit_count']}` · "
+                f"**Unclassified:** `{rm['unclassified_count']}` · **Mixed unguarded methods:** `{rm['unguarded_method_count']}`{inc}"
+            )
+        else:
+            lines.append(f"- **API route files:** `{sb['api_route_files']}`")
+        if "sql_rpc_map" in sb:
+            sm = sb["sql_rpc_map"]
+            sinc = " (incomplete)" if sm.get("incomplete") else ""
+            lines.append(
+                f"- **SQL schema:** `{sm['migration_count']}` migrations · `{sm['function_count']}` RPCs/functions · `{sm['table_count']}` tables{sinc}"
+            )
+        else:
+            lines.append(f"- **SQL migrations:** `{sb['migration_count']}`")
+        if sb.get("top_route_prefixes"):
+            pref_s = ", ".join(f"`{k}` ({v})" for k, v in sb["top_route_prefixes"])
+            lines.append(f"- **Top route prefixes:** {pref_s}")
+        if sb.get("existing_catalogs"):
+            lines.append(f"- **Existing generated catalogs:** {', '.join(f'`{c}`' for c in sb['existing_catalogs'])}")
+
+    if "turso" in snap:
+        tr = snap["turso"]
+        lines.extend(["", "### Next.js + Turso/Drizzle Surface"])
+        parts = [f"**API route files:** `{tr['api_route_files']}`"]
+        if "manifest_routes" in tr:
+            parts.append(f"**Manifest routes:** `{tr['manifest_routes']}`")
+        if "migration_count" in tr:
+            parts.append(f"**Migrations:** `{tr['migration_count']}`")
+        lines.append("- " + " · ".join(parts))
+        if tr.get("top_route_prefixes"):
+            lines.append("- **Top route prefixes:** " + ", ".join(f"`{k}` ({v})" for k, v in tr["top_route_prefixes"]))
+        if tr.get("db_files"):
+            lines.append("- **DB modules:** " + ", ".join(f"`{f}`" for f in tr["db_files"][:8]))
+
+    if "go_openapi" in snap:
+        go = snap["go_openapi"]
+        lines.extend(["", "### Go + OpenAPI + PostgreSQL Surface"])
+        if go.get("openapi_paths") or go.get("openapi_ops"):
+            lines.append(f"- **OpenAPI contract:** `{go.get('openapi_paths', 0)}` paths · `{go.get('openapi_ops', 0)}` operations")
+        if "schema_tables" in go:
+            lines.append(
+                f"- **Schema snapshot:** `{go['schema_tables']}` tables · "
+                f"`{go['schema_enable_rls']}` ENABLE RLS · `{go['schema_force_rls']}` FORCE RLS · "
+                f"`{go['schema_triggers']}` triggers · `{go['schema_functions']}` functions"
+            )
+        if go.get("go_cmds"):
+            lines.append("- **Go `cmd/`:** " + ", ".join(f"`{c}`" for c in go["go_cmds"]))
+        if go.get("go_internal_packages"):
+            lines.append(
+                f"- **Go `internal/` ({go['go_internal_pkg_count']} pkgs):** "
+                + ", ".join(f"`{k}` ({v})" for k, v in go["go_internal_packages"][:12])
+            )
+        if go.get("apps"):
+            lines.append("- **Apps:** " + ", ".join(f"`{a}`" for a in go["apps"]))
+        if go.get("packages"):
+            lines.append("- **Packages:** " + ", ".join(f"`{p}`" for p in go["packages"]))
+        if go.get("deploy_configs"):
+            lines.append("- **Deploy configs:** " + ", ".join(f"`{c}`" for c in go["deploy_configs"]))
+
+    if "rust" in snap:
+        rs = snap["rust"]
+        lines.extend(["", "### Rust Surface"])
+        if rs.get("package"):
+            lines.append(f"- **Package:** `{rs['package']}`")
+        if rs.get("bins"):
+            lines.append("- **Binaries:** " + ", ".join(f"`{b}`" for b in rs["bins"]))
+        if rs.get("workspace_members"):
+            lines.append("- **Workspace members:** " + ", ".join(f"`{m}`" for m in rs["workspace_members"]))
+        if rs.get("contracts"):
+            lines.append("- **Contracts:** " + ", ".join(f"`{c}`" for c in rs["contracts"]))
+
+    if "extra" in snap:
+        ex = snap["extra"]
+        if "design_count" in ex:
+            lines.extend(["", "### Design Library Surface"])
+            lines.append(f"- **`designs.json` entries:** `{ex['design_count']}` · **`pieces/` dirs:** `{ex['piece_dirs']}`")
+            if ex.get("tools"):
+                lines.append("- **Build tools:** " + ", ".join(f"`{t}`" for t in ex["tools"]))
+        if "swift_files" in ex:
+            lines.extend(["", "### Swift / iOS Surface"])
+            lines.append(f"- **Swift files:** `{ex['swift_files']}` · **Projects:** {', '.join(f'`{p}`' for p in ex.get('xcode_projects', [])) or 'none'}")
+        if "py_files" in ex:
+            lines.extend(["", "### Python Surface"])
+            lines.append(f"- **Python files:** `{ex['py_files']}` · **Root scripts:** {', '.join(f'`{p}`' for p in ex.get('py_roots', [])) or 'none'}")
+            if ex.get("systemd_units"):
+                lines.append("- **Systemd units:** " + ", ".join(f"`{u}`" for u in ex["systemd_units"]))
+
+    lines.extend(["", "### Top-Level Layout", "", "| Path | Files |", "|---|---:|"])
+    for path_name, count in sorted(snap["top_dirs"].items(), key=lambda kv: (-kv[1], kv[0]))[:16]:
+        label = "(root)" if path_name == "." else f"`{path_name}/`"
+        lines.append(f"| {label} | {count} |")
+
+    if snap["workflows"]:
+        lines.extend(["", "### CI Workflows", "", "| Workflow | Triggers | Runners |", "|---|---|---|"])
+        for wf in snap["workflows"][:20]:
+            trigs = ", ".join(wf["triggers"]) or "—"
+            runs = ", ".join(f"`{r}`" for r in wf["runners"]) or "—"
+            lines.append(f"| `{wf['file']}` | {trigs} | {runs} |")
+
+    if snap["docs_subdirs"]:
+        lines.extend(["", f"**`docs/` sections:** {', '.join(f'`{d}/`' for d in snap['docs_subdirs'][:16])}"])
+
+    lines.extend(["", FENCE_END])
+    if len(lines) > max_lines:
+        lines = lines[: max_lines - 2] + ["_...truncated to max-lines budget..._", FENCE_END]
+    return "\n".join(lines)
+
+
+def _frontmatter_for_target(target_rel: str, repo_name: str) -> str:
+    if not target_rel.startswith("docs/"):
+        return ""
+    return (
+        "---\n"
+        f"title: \"{repo_name} Automated Repository Map\"\n"
+        "status: current\n"
+        "owner: engineering\n"
+        "generated_by: fleet-repo-map\n"
+        "---\n\n"
+    )
+
+
+def build_target_content(root_res: Path, target_rel: str, snap: dict, max_lines: int) -> str:
+    body = render_markdown_body(snap, max_lines=max_lines)
+    existing, err = _safe_read_text_rel(root_res, target_rel)
+    if err and err != "missing":
+        _refuse(f"target {target_rel!r} failed safe read ({err})")
+    if existing is not None:
+        n_start = existing.count(FENCE_START)
+        n_end = existing.count(FENCE_END)
+        if (n_start, n_end) not in ((0, 0), (1, 1)):
+            sys.stderr.write(
+                f"fleet-repo-map: malformed fence markers in {target_rel} (start={n_start}, end={n_end})\n"
+            )
+            raise SystemExit(2)
+        if n_start == 1 and n_end == 1:
+            norm_existing = existing.replace("\r\n", "\n")
+            s_idx = norm_existing.index(FENCE_START)
+            e_idx = norm_existing.index(FENCE_END) + len(FENCE_END)
+            if e_idx <= s_idx or norm_existing.index(FENCE_END) < s_idx:
+                sys.stderr.write(f"fleet-repo-map: inverted fence markers in {target_rel}\n")
+                raise SystemExit(2)
+            updated = norm_existing[:s_idx] + body + norm_existing[e_idx:]
+            return updated if updated.endswith("\n") else updated + "\n"
+    header = _frontmatter_for_target(target_rel, snap["repo"])
+    note = "> Auto-generated by `fleet-repo-map`. Do not edit inside the fenced block.\n\n"
+    return header + note + body + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Deterministic polyglot repository map generator & manifest verifier")
+    ap.add_argument("--version", action="version", version=f"fleet-repo-map {VERSION}")
+    ap.add_argument("--root", default=os.getcwd())
+    ap.add_argument("--target", default="docs/generated/REPO-MAP.md")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--write", action="store_true")
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--stdout", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument("--max-lines", type=int, default=250)
+    args = ap.parse_args(argv)
+
+    raw_root = args.root
+    check_cleanroom(raw_root=raw_root)
+    root = Path(raw_root)
+    check_cleanroom(root=root, raw_root=raw_root)
+    if not root.is_dir():
+        sys.stderr.write(f"fleet-repo-map: root not found: {raw_root}\n")
+        return 1
+    root_res = root.resolve()
+
+    # Validate raw --target BEFORE any normalization.
+    target_rel = _validate_rel_spec(args.target)
+    if target_rel is None:
+        sys.stderr.write(f"fleet-repo-map: invalid relative target path: {args.target!r}\n")
+        return 2
+    _, terr = _check_contained_path(root_res, target_rel, require_regular=True, allow_missing=True)
+    if terr:
+        _refuse(f"target {target_rel!r} failed containment ({terr})")
+
+    snap = collect_snapshot(root_res, target_rel=target_rel, no_cache=bool(args.no_cache))
+    if args.json and not args.write and not args.check:
+        print(json.dumps(snap, indent=2, sort_keys=True))
+        return 0
+
+    rendered = build_target_content(root_res, target_rel, snap, max_lines=max(40, args.max_lines))
+
+    if args.stdout or (not args.write and not args.check):
+        sys.stdout.write(rendered)
+        return 0
+
+    if args.write:
+        _atomic_write_contained(root_res, target_rel, rendered)
+        if args.json:
+            print(json.dumps({"ok": True, "target": target_rel, "lines": len(rendered.splitlines())}))
+        else:
+            print(f"fleet-repo-map: wrote {target_rel} ({len(rendered.splitlines())} lines)")
+        return 0
+
+    # --check mode (LF-normalized comparison against generated map + manifest & index verification)
+    ok = True
+    stale = False
+    missing_target = False
+    actual, rerr = _safe_read_text_rel(root_res, target_rel)
+    if rerr == "missing":
+        missing_target = True
+        ok = False
+    elif rerr or actual is None:
+        _refuse(f"target {target_rel!r} failed safe read ({rerr})")
+    else:
+        norm_actual = actual.replace("\r\n", "\n")
+        if norm_actual != rendered:
+            stale = True
+            ok = False
+
+    cm = snap["context_manifest"]
+    manifest_missing = list(cm.get("missing_required", []))
+    if manifest_missing:
+        ok = False
+
+    di = snap["docs_index"]
+    index_missing = list(di.get("missing", []))
+    if index_missing:
+        ok = False
+
+    if args.json:
+        print(json.dumps({
+            "ok": ok,
+            "target": target_rel,
+            "missing_target": missing_target,
+            "stale": stale,
+            "lines": len(rendered.splitlines()),
+            "manifest_missing_required": manifest_missing,
+            "index_missing": index_missing,
+        }, indent=2, sort_keys=True))
+        return 0 if ok else 1
+
+    if missing_target:
+        print(f"fleet-repo-map: MISSING {target_rel}", file=sys.stderr)
+    elif stale and actual is not None:
+        print(f"fleet-repo-map: STALE {target_rel}", file=sys.stderr)
+        diff = list(difflib.unified_diff(
+            actual.replace("\r\n", "\n").splitlines(),
+            rendered.splitlines(),
+            fromfile=f"a/{target_rel}",
+            tofile=f"b/{target_rel}",
+            lineterm="",
+            n=2,
+        ))
+        for dline in diff[:40]:
+            print(dline, file=sys.stderr)
+        if len(diff) > 40:
+            print(f"... ({len(diff) - 40} more diff lines)", file=sys.stderr)
+    if manifest_missing:
+        print(f"fleet-repo-map: BROKEN .codex/context-manifest.json ({len(manifest_missing)} missing required):", file=sys.stderr)
+        for mp in manifest_missing:
+            print(f"  MISSING: {mp}", file=sys.stderr)
+    if index_missing:
+        print(f"fleet-repo-map: BROKEN docs/INDEX.md ({len(index_missing)} missing links):", file=sys.stderr)
+        for mp in index_missing:
+            print(f"  MISSING: {mp}", file=sys.stderr)
+
+    if ok:
+        print(f"fleet-repo-map: OK {target_rel} ({len(rendered.splitlines())} lines, manifest_missing=0, index_missing=0)")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

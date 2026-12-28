@@ -116,7 +116,7 @@ jobs:
           if [ "$SHA_EXISTS" -eq 1 ]; then
             echo "Immutable ${SHA_TAG} already exists in GHCR; preserving original digest and syncing :v1."
             docker pull "$SHA_TAG"
-            docker run --rm "$SHA_TAG" 'node -v && lhci --version && lighthouse --version && stryker --version && react-doctor --version && chromium-browser --version'
+            docker run --rm "$SHA_TAG" 'node -v && lhci --version && lighthouse --version && stryker --version && react-doctor --version && chromium-browser --version && python3 -c "import markdown_it" && rg --version >/dev/null && fleet-repo-map --version && route-auth-map status --help >/dev/null && sql-rpc-map status --help >/dev/null'
             if should_promote_v1; then
               docker tag "$SHA_TAG" "$V1_TAG"
               docker push "$V1_TAG"
@@ -126,7 +126,7 @@ jobs:
             exit 0
           fi
           docker build -t "$SHA_TAG" -t "$V1_TAG" fleet-ci-tools
-          docker run --rm "$SHA_TAG" 'node -v && lhci --version && lighthouse --version && stryker --version && react-doctor --version && chromium-browser --version'
+          docker run --rm "$SHA_TAG" 'node -v && lhci --version && lighthouse --version && stryker --version && react-doctor --version && chromium-browser --version && python3 -c "import markdown_it" && rg --version >/dev/null && fleet-repo-map --version && route-auth-map status --help >/dev/null && sql-rpc-map status --help >/dev/null'
           docker push "$SHA_TAG"
           if should_promote_v1; then
             docker push "$V1_TAG"

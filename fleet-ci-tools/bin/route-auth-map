@@ -1,0 +1,3020 @@
+#!/usr/bin/env python3
+"""Lean, stateless, zero-daemon, zero-MCP route/action -> auth/client -> RPC/table map (v2) for Next.js repos.
+
+v2 improvements over v1:
+  - Recognizes centralized repo guard wrappers:
+      * BookClub: defineApiRoute (incl. generic defineApiRoute<...>, auth: admin|staff|user|public|cron|webhook,
+        rateBudget), checkRateBudget, runCronJob, verifyWebhookSignature, requireActivePaidEntitlement,
+        requireActiveCommunityMember, requireStaff, authorizeChannelAccess, authorizeChannelRead,
+        authorizePollAccess.
+      * PropVault: withAdminMutation, withAdminRead, getAdminSessionIdentity, authorizeRulesExport,
+        verifyFirmStatementDkim, verifyPlanFollow.
+      * VaultDash: runCronJob, runCronDomainOrchestrator, runScopedQueueTask, requireScannerWorker,
+        createAdminClientTyped, getVaultBaseAuth, requireClassifierOwner,
+        requireTradovateSetupMutationGate, requireTradovateSetupReadGate,
+        verifyVaultPasswordFactorToken, verifyAuthenticationResponse, and re-exported route delegation.
+  - Per-HTTP-method guard scoping (incl. transitive local helper propagation) so an unguarded DELETE
+    sibling beside a guarded GET sets has_unguarded_method=True and surfaces in `audit --unclassified`.
+  - Masks TS string literals when scanning guards/clients so literal text never yields fake guards.
+  - Moves requireTrustedMutatingOrigin out of AUTH_GUARDS into ORIGIN_GUARDS so CSRF-only routes stay
+    public-or-unclassified.
+  - Adds `public-explicit` auth_class for explicit `defineApiRoute({ auth: 'public' })`.
+  - Adds `--no-cache` CLI flag (and `ROUTE_AUTH_MAP_NO_CACHE=1`) for read-only container/CI runs.
+  - Hardens clean-room git checks fail-closed when `.git` exists, with GIT_CONFIG_GLOBAL=/dev/null,
+    GIT_CONFIG_NOSYSTEM=1, and `-c safe.directory=*`.
+  - Reaps stale `.*.tmp` files (>300s) and enforces a combined byte cap across XDG and /tmp cache dirs.
+  - Scope contract: zero-dependency Python 3 static discovery analyzer (recursive-descent JS/TS
+    tokenizer + lexical block/arrow/loop scope resolver for Next.js App Router auth patterns).
+    Not a full TypeScript compiler/typechecker; conservative on unresolved dynamic indirection.
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+from dataclasses import dataclass
+import errno
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+CACHE_VERSION = 3
+CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
+GIT_ENV_STRIP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+PATH_ENV_HINT_KEYS = ("XDG_RUNTIME_DIR", "PWD")
+PRUNE_DIRS = frozenset({"node_modules", ".next", ".git", "dist", "build", "__tests__", "__mocks__", "coverage", "e2e-fixtures"})
+ROUTE_FILE_RE = re.compile(r"^route\.(ts|tsx|js|jsx|mjs|cjs)$")
+CODE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+TEST_FILE_RE = re.compile(r"\.(test|spec|e2e\.test|browser\.test|fixture)\.(ts|tsx|js|jsx|mjs|cjs)$")
+USE_SERVER_RE = re.compile(r"""^\s*(?:['"]use server['"])\s*;?""")
+HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+
+AUTH_GUARDS = (
+    "getAuthContext",
+    "requireOwnerRole",
+    "requireOwnerOrCpa",
+    "requireVaultEdit",
+    "requireStrongSession",
+    "requireUser",
+    "requireStatementWrite",
+    "requireCurrentAddendumSignature",
+    "requireAdmin",
+    "requireConfirmedClaim",
+    "requireKnownProviderAccount",
+    "requireGmailProviderAccount",
+    "verifyRecentAuth",
+    "verifyAdminCookie",
+    "verifyRecentAdminCookie",
+    "verifyCronAuth",
+    "verifyCronSecret",
+    "verifyPartnerBearer",
+    "verifyRulesExportPartnerBearer",
+    "verifyLeaderboardExtensionToken",
+    "verifyRevalidateSecret",
+    "verifyDigestUnsubscribeToken",
+    # BookClub wrappers & guards
+    "runCronJob",
+    "verifyWebhookSignature",
+    "requireActivePaidEntitlement",
+    "requireActiveCommunityMember",
+    "requireStaff",
+    "authorizeChannelAccess",
+    "authorizeChannelRead",
+    "authorizePollAccess",
+    # PropVault wrappers & guards
+    "withAdminMutation",
+    "withAdminRead",
+    "getAdminSessionIdentity",
+    "authorizeRulesExport",
+    "verifyFirmStatementDkim",
+    "verifyPlanFollow",
+    # VaultDash wrappers & guards
+    "runCronDomainOrchestrator",
+    "runScopedQueueTask",
+    "requireScannerWorker",
+    "getVaultBaseAuth",
+    "requireClassifierOwner",
+    "requireTradovateSetupMutationGate",
+    "requireTradovateSetupReadGate",
+    "verifyVaultPasswordFactorToken",
+    "verifyAuthenticationResponse",
+)
+ORIGIN_GUARDS = (
+    "requireTrustedMutatingOrigin",
+)
+CRON_OR_TOKEN_GUARDS = frozenset({
+    "verifyCronAuth",
+    "verifyCronSecret",
+    "verifyPartnerBearer",
+    "verifyRulesExportPartnerBearer",
+    "verifyLeaderboardExtensionToken",
+    "verifyRevalidateSecret",
+    "verifyDigestUnsubscribeToken",
+    "stripe.webhooks.constructEvent",
+    "runCronJob",
+    "runCronDomainOrchestrator",
+    "runScopedQueueTask",
+    "requireScannerWorker",
+    "verifyWebhookSignature",
+    "verifyFirmStatementDkim",
+    "verifyPlanFollow",
+    "defineApiRoute:auth=cron",
+    "defineApiRoute:auth=webhook",
+    "defineApiRoute:auth=token",
+    "defineApiRoute:auth=service",
+})
+DEFINE_SESSION_AUTH_VALUES = frozenset({"admin", "staff", "user", "authenticated", "member", "owner"})
+DEFINE_CRON_AUTH_VALUES = frozenset({"cron", "webhook", "token", "service"})
+
+SESSION_CLIENTS = ("createClientTyped", "createServerSupabase", "createLiveRlsPgClient")
+SERVICE_ROLE_CLIENTS = (
+    "createAdminClient",
+    "createAdminClientTyped",
+    "createScopedAdminClient",
+    "createAdminSupabase",
+    "createFinancialServiceRoleClient",
+    "createVaultServiceRoleClient",
+    "createEmailServiceRoleClient",
+    "getServiceClient",
+    "supabaseAdmin",
+)
+REQUIRED_INT_KEYS = (
+    "api_route_count",
+    "server_action_count",
+    "service_role_count",
+    "unclassified_count",
+    "unguarded_method_count",
+    "public_explicit_count",
+    "session_rbac_count",
+    "cron_or_token_count",
+)
+REQUIRED_ENTRY_KEYS = (
+    "kind",
+    "route",
+    "file",
+    "methods",
+    "exported_actions",
+    "auth_class",
+    "auth_guards",
+    "rate_limited",
+    "uses_service_role",
+    "rpcs",
+    "tables",
+)
+
+AUTH_GUARDS_RE = re.compile(r"\b(" + "|".join(re.escape(g) for g in AUTH_GUARDS) + r")\b")
+ORIGIN_GUARDS_RE = re.compile(r"\b(" + "|".join(re.escape(g) for g in ORIGIN_GUARDS) + r")\b")
+SESSION_CLIENTS_RE = re.compile(r"\b(" + "|".join(re.escape(c) for c in SESSION_CLIENTS) + r")\b")
+SERVICE_ROLE_CLIENTS_RE = re.compile(r"\b(" + "|".join(re.escape(c) for c in SERVICE_ROLE_CLIENTS) + r")\b")
+AUTH_GET_USER_RE = re.compile(r"\bauth\s*\.\s*getUser\s*\(")
+REQ_PERM_RE = re.compile(r"\brequirePermission\s*\(\s*[^,\n)]{1,80},\s*['\"]([^'\"]+)['\"]")
+RPC_CALL_RE = re.compile(r"\.rpc\s*(?:<[\s\S]{0,120}?>)?\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]")
+FROM_CALL_RE = re.compile(
+    r"(?<!\bBuffer)(?<!\bArray)(?<!\bObject)\.from\s*(?:<[\s\S]{0,120}?>)?\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]"
+)
+STRIPE_WH_RE = re.compile(r"\bwebhooks\s*\.\s*constructEvent\b")
+RATE_LIMIT_CALL_RE = re.compile(r"\b(?:rateLimit|rateLimitedResponse|withRateLimitUnavailable|checkRateBudget|rateBudgetRefusal)\s*\(")
+DEFINE_ROUTE_IDENT_RE = re.compile(r"\bdefineApiRoute\b")
+EXPORT_FN_RE = re.compile(r"\bexport\s+(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+EXPORT_CONST_RE = re.compile(r"\bexport\s+const\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=")
+EXPORT_BRACE_RE = re.compile(r"\bexport\s*\{([^}]+)\}")
+IMPORT_STMT_RE = re.compile(
+    r"""(?m)(?:^[ \t]*|(?<=;)[ \t]*)import\s+(?:['"][^'"]+['"]|(?:type\s+)?[^;'"]*?\s+from\s+['"][^'"]+['"])\s*;?"""
+)
+IMPORT_ROUTE_ALIAS_RE = re.compile(
+    r"""import\s*\{([^}]+)\}\s*from\s*['"](\.\.?/[^'"]*route(?:\.[cm]?[jt]sx?)?)['"]"""
+)
+EXPORT_REEXPORT_ROUTE_RE = re.compile(
+    r"""export\s*\{([^}]+)\}\s*from\s*['"](\.\.?/[^'"]*route(?:\.[cm]?[jt]sx?)?)['"]"""
+)
+LOCAL_FN_RE = re.compile(r"(?m)^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>{]*>)?\s*\(")
+LOCAL_CONST_FN_RE = re.compile(
+    r"(?m)^(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=\s*(?:async\s*)?(?:<[^>{]*>)?\s*(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=>{};\n]+)?=>"
+)
+LOCAL_CONST_WRAP_HEAD_RE = re.compile(
+    r"(?m)^const\s+([A-Za-z_][A-Za-z0-9_$]*)\s*(?::[^=\n]+)?=\s*[A-Za-z_][A-Za-z0-9_$.]*"
+)
+EXPORT_METHOD_RE = re.compile(
+    r"(?m)^[ \t]*export\s+(?:(?:async\s+)?function\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b|const\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s*(?::[^=\n]+)?=)"
+)
+IDENT_CALL_RE = re.compile(r"(?<![.\w$])([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+DEFAULT_COMBINED_MAX_BYTES = 50 * 1024 * 1024
+STALE_TMP_AGE_S = 300
+
+
+def _match_cleanroom(val: str) -> str | None:
+    low = (val or "").lower()
+    for tok in CLEANROOM_TOKENS:
+        if tok in low:
+            return tok
+    return None
+
+
+def _refuse(reason: str) -> None:
+    sys.stderr.write(f"route-auth-map: refused on clean-room boundary ({reason})\n")
+    raise SystemExit(2)
+
+
+def _check_path_cleanroom(raw_val: str, label: str, split_pathsep: bool = False) -> None:
+    parts = raw_val.split(os.pathsep) if split_pathsep else [raw_val]
+    for part in parts:
+        p = part.strip()
+        if not p:
+            continue
+        hit = _match_cleanroom(p)
+        if hit:
+            _refuse(f"{label} matched {hit!r}")
+        if "/" in p or "\\" in p or p.startswith(".") or os.path.lexists(p):
+            try:
+                rp = str(Path(p).resolve())
+            except OSError:
+                rp = os.path.realpath(p)
+            hit = _match_cleanroom(rp)
+            if hit:
+                _refuse(f"{label}_resolved matched {hit!r}")
+
+
+def _sanitized_git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for k in list(env.keys()):
+        if k in GIT_ENV_STRIP or k.startswith("GIT_"):
+            env.pop(k, None)
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _git_cmd(root: Path, args: list[str]) -> list[str]:
+    return ["git", "-c", "safe.directory=*", "-C", str(root), *args]
+
+
+def _check_git_cleanroom(root: Path) -> None:
+    if not root.is_dir():
+        return
+    has_git = os.path.lexists(root / ".git")
+    git_discovered = False
+    env = _sanitized_git_env()
+    # rev-parse must succeed cleanly whenever .git exists (fail closed otherwise).
+    try:
+        r = subprocess.run(
+            _git_cmd(root, ["rev-parse", "--git-common-dir", "--show-toplevel"]),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if r.returncode == 0:
+            git_discovered = True
+            for ln in r.stdout.splitlines():
+                hit = _match_cleanroom(ln)
+                if hit:
+                    _refuse(f"git:rev-parse matched {hit!r}")
+        elif has_git:
+            _refuse("git:rev-parse failed on git repository")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if has_git:
+            _refuse(f"git:rev-parse error ({type(exc).__name__})")
+    if not has_git and not git_discovered:
+        return
+    for args in (
+        ["config", "--get-regexp", r"^remote\..*\.url$"],
+        ["symbolic-ref", "--short", "-q", "HEAD"],
+    ):
+        try:
+            r = subprocess.run(
+                _git_cmd(root, args),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if r.returncode == 0:
+                for ln in r.stdout.splitlines():
+                    hit = _match_cleanroom(ln)
+                    if hit:
+                        _refuse(f"git:{args[0]} matched {hit!r}")
+            elif r.returncode not in (0, 1):
+                _refuse(f"git:{args[0]} unexpected exit {r.returncode}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _refuse(f"git:{args[0]} error ({type(exc).__name__})")
+
+
+def check_cleanroom(root: Path | None = None, raw_root: str | None = None, extra_paths: list[str] | None = None) -> None:
+    for k, v in os.environ.items():
+        if not v:
+            continue
+        if k.startswith(("GIT_", "TSGO_LSP_")) or k in PATH_ENV_HINT_KEYS or k == "FLYWHEEL_BEAD":
+            _check_path_cleanroom(v, f"env:{k}", split_pathsep=(k == "GIT_ALTERNATE_OBJECT_DIRECTORIES"))
+    if raw_root:
+        _check_path_cleanroom(raw_root, "raw_root")
+    for ep in extra_paths or []:
+        _check_path_cleanroom(ep, "path")
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    if cwd:
+        _check_path_cleanroom(cwd, "cwd")
+    if root is not None:
+        try:
+            rr = str(root.resolve())
+        except OSError:
+            rr = str(root)
+        hit = _match_cleanroom(rr)
+        if hit:
+            _refuse(f"resolved_root matched {hit!r}")
+        _check_git_cleanroom(root)
+
+
+@dataclass(frozen=True, slots=True)
+class _Token:
+    kind: str  # "ID", "NUM", "LIT", "TMPL_HEAD", "TMPL_MID", "TMPL_TAIL", "OP"
+    text: str
+    start: int
+    end: int
+    preceded_by_nl: bool
+
+
+_REGEX_PRECEDING_KEYWORDS = frozenset({
+    "return", "throw", "case", "in", "instanceof", "typeof", "void", "delete",
+    "new", "do", "else", "yield", "await", "of",
+})
+_REGEX_PRECEDING_OPS = frozenset({
+    "=", "(", ",", "[", "!", ":", "&", "|", "?", ";", "{", "}", "~",
+    "+", "-", "*", "/", "%", "^", "<", "=>", "&&", "||", "??",
+    "==", "===", "!=", "!==", "<=", ">=", "+=", "-=", "*=", "/=", "%=",
+    "&=", "|=", "^=", "**", "&&=", "||=", "??=", "**=", "<<", ">>", ">>>",
+    "<<=", ">>=", "...",
+})
+_OPS_3 = frozenset({"===", "!==", "...", "&&=", "||=", "??=", "**=", ">>>", "<<=", ">>="})
+_OPS_2 = frozenset({
+    "=>", "??", "&&", "||", "?.", "==", "!=", "<=", ">=",
+    "++", "--", "**", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>",
+})
+
+
+def _prev_token_allows_regex(prev_tok: _Token | None) -> bool:
+    """Decide from the previous code token whether '/' starts a JS/TS regex literal."""
+    if prev_tok is None:
+        return True
+    if prev_tok.kind == "OP":
+        return prev_tok.text in _REGEX_PRECEDING_OPS
+    if prev_tok.kind == "ID":
+        return prev_tok.text in _REGEX_PRECEDING_KEYWORDS
+    return False
+
+
+def _is_id_start(ch: str) -> bool:
+    return ch.isalpha() or ch in ("_", "$")
+
+
+def _is_id_part(ch: str) -> bool:
+    return ch.isalnum() or ch in ("_", "$")
+
+
+def _lex_ts_region(
+    src: str,
+    start: int,
+    *,
+    strip_comments: bool,
+    mask_strings: bool,
+    collect_tokens: bool,
+    stop_on_rbrace: bool = False,
+) -> tuple[int, str, list[_Token], bool]:
+    """Unified recursive-descent JS/TS lexer shared by top-level and template ${...} regions.
+
+    Returns (next_index, transformed_text, tokens, saw_trailing_nl).
+    Preserves exact character length when strip_comments=False and mask_strings=True.
+    """
+    n = len(src)
+    out: list[str] = []
+    tokens: list[_Token] = []
+    prev_tok: _Token | None = None
+    saw_nl = False
+    brace_depth = 0
+    i = start
+
+    def emit_tok(kind: str, text: str, s: int, e: int) -> None:
+        nonlocal prev_tok, saw_nl
+        if collect_tokens:
+            tok = _Token(kind, text, s, e, saw_nl)
+            tokens.append(tok)
+            prev_tok = tok
+        else:
+            # Maintain lightweight prev_tok for regex vs division even when not collecting tokens.
+            prev_tok = _Token(kind, text, s, e, saw_nl)
+        saw_nl = False
+
+    while i < n:
+        ch = src[i]
+        # Whitespace
+        if ch in " \t\r\n\f\v":
+            if ch == "\n":
+                saw_nl = True
+            out.append(ch)
+            i += 1
+            continue
+        nxt = src[i + 1] if i + 1 < n else ""
+        # Line comment
+        if ch == "/" and nxt == "/":
+            end = src.find("\n", i + 2)
+            seg = src[i:] if end == -1 else src[i:end]
+            if not strip_comments:
+                out.append(seg)
+            i = n if end == -1 else end
+            continue
+        # Block comment
+        if ch == "/" and nxt == "*":
+            end = src.find("*/", i + 2)
+            seg = src[i:] if end == -1 else src[i : end + 2]
+            if strip_comments:
+                nl = seg.count("\n")
+                if nl:
+                    out.append("\n" * nl)
+                    saw_nl = True
+                else:
+                    out.append(" ")
+            else:
+                out.append(seg)
+                if "\n" in seg:
+                    saw_nl = True
+            i = n if end == -1 else end + 2
+            continue
+        # Stop at matching closing '}' for template literal interpolation ${...}
+        if stop_on_rbrace and ch == "}" and brace_depth == 0:
+            return i + 1, "".join(out), tokens, saw_nl
+        # Quoted string literal
+        if ch in ("'", '"'):
+            q = ch
+            j = i + 1
+            while j < n:
+                c = src[j]
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == q:
+                    j += 1
+                    break
+                j += 1
+            seg = src[i:j]
+            if mask_strings:
+                out.extend("\n" if c == "\n" else " " for c in seg)
+            else:
+                out.append(seg)
+            emit_tok("LIT", "", i, j)
+            i = j
+            continue
+        # Template literal (recursively invokes _lex_ts_region for ${...})
+        if ch == "`":
+            tmpl_start = i
+            j = i + 1
+            had_interp = False
+            pending_nl = saw_nl
+            saw_nl = False
+            out.append(" " if mask_strings else "`")
+            while j < n:
+                c = src[j]
+                if c == "\\" and j + 1 < n:
+                    seg = src[j : j + 2]
+                    if mask_strings:
+                        out.extend("\n" if c2 == "\n" else " " for c2 in seg)
+                    else:
+                        out.append(seg)
+                    j += 2
+                    continue
+                if c == "$" and j + 1 < n and src[j + 1] == "{":
+                    kind = "TMPL_MID" if had_interp else "TMPL_HEAD"
+                    had_interp = True
+                    if collect_tokens:
+                        tok = _Token(kind, "", tmpl_start, j + 2, pending_nl)
+                        tokens.append(tok)
+                        prev_tok = tok
+                    out.append("  " if mask_strings else "${")
+                    next_j, inner_out, inner_toks, _ = _lex_ts_region(
+                        src,
+                        j + 2,
+                        strip_comments=strip_comments,
+                        mask_strings=mask_strings,
+                        collect_tokens=collect_tokens,
+                        stop_on_rbrace=True,
+                    )
+                    out.append(inner_out)
+                    if collect_tokens and inner_toks:
+                        tokens.extend(inner_toks)
+                    # Check whether closing '}' was actually encountered
+                    if next_j > j + 2 and src[next_j - 1] == "}":
+                        out.append(" " if mask_strings else "}")
+                    j = next_j
+                    tmpl_start = j
+                    pending_nl = False
+                    continue
+                if c == "`":
+                    out.append(" " if mask_strings else "`")
+                    j += 1
+                    end_kind = "TMPL_TAIL" if had_interp else "LIT"
+                    tok = _Token(end_kind, "", tmpl_start, j, pending_nl)
+                    if collect_tokens:
+                        tokens.append(tok)
+                    prev_tok = tok
+                    saw_nl = False
+                    break
+                if mask_strings:
+                    out.append("\n" if c == "\n" else " ")
+                else:
+                    out.append(c)
+                j += 1
+            else:
+                end_kind = "TMPL_TAIL" if had_interp else "LIT"
+                tok = _Token(end_kind, "", tmpl_start, j, pending_nl)
+                if collect_tokens:
+                    tokens.append(tok)
+                prev_tok = tok
+                saw_nl = False
+            i = j
+            continue
+        # Regex literal (must precede division operator)
+        if ch == "/" and nxt not in ("/", "*") and _prev_token_allows_regex(prev_tok):
+            j = i + 1
+            in_class = False
+            closed = False
+            while j < n:
+                c = src[j]
+                if c == "\n":
+                    break
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]" and in_class:
+                    in_class = False
+                elif c == "/" and not in_class:
+                    j += 1
+                    while j < n and src[j].isalpha():
+                        j += 1
+                    closed = True
+                    break
+                j += 1
+            if closed:
+                seg = src[i:j]
+                if mask_strings:
+                    out.extend(" " for _ in seg)
+                else:
+                    out.append(seg)
+                emit_tok("LIT", "", i, j)
+                i = j
+                continue
+        # Numeric literal (hex/bin/oct/dec/exponent/BigInt)
+        if ch.isdigit() or (ch == "." and nxt.isdigit()):
+            j = i
+            if ch == "0" and nxt in "xXbBoO":
+                j += 2
+                while j < n and (src[j].isalnum() or src[j] == "_"):
+                    j += 1
+            else:
+                while j < n and (src[j].isdigit() or src[j] == "_"):
+                    j += 1
+                if j < n and src[j] == "." and (j + 1 < n and src[j + 1].isdigit()):
+                    j += 1
+                    while j < n and (src[j].isdigit() or src[j] == "_"):
+                        j += 1
+                if j < n and src[j] in "eE":
+                    k = j + 1
+                    if k < n and src[k] in "+-":
+                        k += 1
+                    if k < n and src[k].isdigit():
+                        j = k + 1
+                        while j < n and (src[j].isdigit() or src[j] == "_"):
+                            j += 1
+                if j < n and src[j] == "n":
+                    j += 1
+            seg = src[i:j]
+            out.append(seg)
+            emit_tok("NUM", seg, i, j)
+            i = j
+            continue
+        # Identifier / keyword
+        if _is_id_start(ch):
+            j = i + 1
+            while j < n and _is_id_part(src[j]):
+                j += 1
+            seg = src[i:j]
+            out.append(seg)
+            emit_tok("ID", seg, i, j)
+            i = j
+            continue
+        # Operator / punctuator (longest-first: 3 -> 2 -> 1)
+        tri = src[i : i + 3]
+        if tri in _OPS_3:
+            op = tri
+        else:
+            duo = src[i : i + 2]
+            op = duo if duo in _OPS_2 else ch
+        if op == "{":
+            brace_depth += 1
+        elif op == "}" and brace_depth > 0:
+            brace_depth -= 1
+        out.append(op)
+        emit_tok("OP", op, i, i + len(op))
+        i += len(op)
+
+    return i, "".join(out), tokens, saw_nl
+
+
+def strip_ts_comments(src: str) -> str:
+    """Strip // and /* */ comments while preserving strings, templates, and /regex/ literals."""
+    if "//" not in src and "/*" not in src:
+        return src
+    _, out, _, _ = _lex_ts_region(src, 0, strip_comments=True, mask_strings=False, collect_tokens=False)
+    return out
+
+
+def tokenize_ts_masked(code: str) -> tuple[str, list[_Token], list[int]]:
+    """Single-pass mask + tokenize returning (masked_code, tokens, token_starts)."""
+    _, masked, tokens, _ = _lex_ts_region(code, 0, strip_comments=False, mask_strings=True, collect_tokens=True)
+    return masked, tokens, [t.start for t in tokens]
+
+
+def mask_ts_string_literals(code: str) -> str:
+    """Replace string/template/regex literal contents with spaces (preserving newlines)."""
+    if "'" not in code and '"' not in code and "`" not in code and "/" not in code:
+        return code
+    _, masked, _, _ = _lex_ts_region(code, 0, strip_comments=False, mask_strings=True, collect_tokens=False)
+    return masked
+
+
+def _find_matching_delim(text: str, open_idx: int, open_ch: str, close_ch: str, masked: str | None = None) -> int:
+    # Work on lexer-masked copy of equal length so quotes/backticks inside regex literals
+    # never break brace/paren depth matching.
+    buf = masked if masked is not None else mask_ts_string_literals(text)
+    depth = 0
+    n = len(buf)
+    i = open_idx
+    while i < n:
+        ch = buf[i]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _find_matching_brace(text: str, open_idx: int, masked: str | None = None) -> int:
+    return _find_matching_delim(text, open_idx, "{", "}", masked=masked)
+
+
+def _skip_ws(text: str, idx: int) -> int:
+    n = len(text)
+    while idx < n and text[idx].isspace():
+        idx += 1
+    return idx
+
+
+def _skip_ts_generics(text: str, idx: int) -> int:
+    if idx >= len(text) or text[idx] != "<":
+        return idx
+    depth = 0
+    i = idx
+    n = len(text)
+    in_sq = in_dq = in_bt = False
+    while i < n:
+        ch = text[i]
+        if (in_sq or in_dq or in_bt) and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if in_bt:
+            if ch == "`":
+                in_bt = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        elif ch == "`":
+            in_bt = True
+        elif ch == "<":
+            depth += 1
+        elif ch == ">":
+            # ignore '=>' arrow inside a type or expression
+            if i > 0 and text[i - 1] == "=":
+                i += 1
+                continue
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return idx
+
+
+def _read_regular_nonblock(path: Path) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {path}")
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    finally:
+        os.close(fd)
+
+
+def _top_level_obj_fields(obj: str) -> dict[str, str]:
+    """Return top-level key -> raw value slice from a JS/TS object literal body."""
+    fields: dict[str, str] = {}
+    n = len(obj)
+    masked = mask_ts_string_literals(obj)
+    i = 0
+    while i < n:
+        while i < n and (masked[i].isspace() or masked[i] == ","):
+            i += 1
+        if i >= n:
+            break
+        m = re.match(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*:", masked[i:])
+        if not m:
+            # Skip unexpected token to next top-level comma
+            depth = 0
+            while i < n:
+                c = masked[i]
+                if c in "{([":
+                    depth += 1
+                elif c in "})]":
+                    depth = max(0, depth - 1)
+                elif c == "," and depth == 0:
+                    i += 1
+                    break
+                i += 1
+            continue
+        key = m.group(1)
+        val_start = i + m.end()
+        while val_start < n and obj[val_start].isspace():
+            val_start += 1
+        depth = 0
+        k = val_start
+        while k < n:
+            c = masked[k]
+            if c in "{([":
+                depth += 1
+            elif c in "})]":
+                depth = max(0, depth - 1)
+            elif c == "," and depth == 0:
+                break
+            k += 1
+        fields[key] = obj[val_start:k].strip()
+        i = k + 1
+    return fields
+
+
+def _parse_define_api_route(code: str) -> list[dict]:
+    specs: list[dict] = []
+    if "defineApiRoute" not in code:
+        return specs
+    masked = mask_ts_string_literals(code)
+    for m in DEFINE_ROUTE_IDENT_RE.finditer(masked):
+        pos = _skip_ws(code, m.end())
+        if pos < len(code) and code[pos] == "<":
+            after_gen = _skip_ts_generics(code, pos)
+            if after_gen == pos:
+                continue
+            pos = _skip_ws(code, after_gen)
+        if pos >= len(code) or code[pos] != "(":
+            continue
+        pos = _skip_ws(code, pos + 1)
+        if pos >= len(code) or code[pos] != "{":
+            continue
+        brace_close = _find_matching_brace(code, pos)
+        if brace_close == -1:
+            continue
+        obj = code[pos + 1 : brace_close]
+        top = _top_level_obj_fields(obj)
+        spec: dict = {}
+        for sk in ("auth", "permission", "client"):
+            raw = top.get(sk, "")
+            sm = re.fullmatch(r"['\"]([^'\"]+)['\"]", raw)
+            if sm:
+                spec[sk] = sm.group(1)
+        for flag in ("ownerOnly", "ownerOrCpa", "authenticatedOnly"):
+            raw = top.get(flag, "")
+            if raw == "true":
+                spec[flag] = True
+        for rk in ("rateLimit", "rateBudget"):
+            raw = top.get(rk, "")
+            if not raw:
+                continue
+            if raw == "false":
+                spec[rk] = False
+            elif raw == "true":
+                spec[rk] = True
+            else:
+                sm = re.fullmatch(r"['\"]([^'\"]+)['\"]", raw)
+                spec[rk] = sm.group(1) if sm else raw
+        specs.append(spec)
+    return specs
+
+
+def _guards_from_define_specs(def_specs: list[dict]) -> list[str]:
+    guards: list[str] = []
+    for sp in def_specs:
+        auth_val = sp.get("auth")
+        if auth_val:
+            val_low = str(auth_val).lower()
+            if val_low == "public":
+                guards.append("defineApiRoute:public")
+            elif val_low in DEFINE_SESSION_AUTH_VALUES or val_low in DEFINE_CRON_AUTH_VALUES:
+                guards.append(f"defineApiRoute:auth={val_low}")
+        if sp.get("permission"):
+            guards.append(f"defineApiRoute:{sp['permission']}")
+        if sp.get("ownerOnly"):
+            guards.append("defineApiRoute:ownerOnly")
+        if sp.get("ownerOrCpa"):
+            guards.append("defineApiRoute:ownerOrCpa")
+        if sp.get("authenticatedOnly"):
+            guards.append("defineApiRoute:authenticatedOnly")
+    return list(dict.fromkeys(guards))
+
+
+def _classify_guards(guards: list[str]) -> str:
+    # Provenance tags (delegated:*) are never auth guards.
+    real = [g for g in guards if not g.startswith("delegated:")]
+    if any(g in CRON_OR_TOKEN_GUARDS for g in real):
+        return "cron-or-token"
+    non_public = [g for g in real if g != "defineApiRoute:public"]
+    if non_public:
+        return "session-rbac"
+    if "defineApiRoute:public" in real:
+        return "public-explicit"
+    return "public-or-unclassified"
+
+
+def _scan_direct_guards(raw_code: str) -> tuple[list[str], list[str], list[dict]]:
+    """Return (auth_guards, origin_guards, define_specs) from a code slice."""
+    masked = mask_ts_string_literals(raw_code)
+    guards: list[str] = [m.group(1) for m in AUTH_GUARDS_RE.finditer(masked)]
+    origin_guards: list[str] = [m.group(1) for m in ORIGIN_GUARDS_RE.finditer(masked)]
+    if "requirePermission" in masked:
+        for m in REQ_PERM_RE.finditer(raw_code):
+            if m.group(1) and masked[m.start() : m.start() + 17] == "requirePermission":
+                g = f"requirePermission:{m.group(1)}"
+                if g not in guards:
+                    guards.append(g)
+    if "constructEvent" in masked and STRIPE_WH_RE.search(masked):
+        guards.append("stripe.webhooks.constructEvent")
+    if "getUser" in masked and AUTH_GET_USER_RE.search(masked):
+        guards.append("auth.getUser")
+    def_specs = _parse_define_api_route(raw_code)
+    for g in _guards_from_define_specs(def_specs):
+        if g not in guards:
+            guards.append(g)
+    return list(dict.fromkeys(guards)), list(dict.fromkeys(origin_guards)), def_specs
+
+
+def _skip_return_type_to_body_brace(text: str, after_paren: int, masked: str | None = None) -> int:
+    """From just after ')', skip optional TS return type annotation to find the function body '{'."""
+    buf = masked if masked is not None else mask_ts_string_literals(text)
+    n = len(buf)
+    i = _skip_ws(buf, after_paren)
+    if i >= n:
+        return -1
+    if buf[i] == "{":
+        return i
+    if buf[i] == ":":
+        i += 1
+        depth_p = depth_b = depth_br = depth_ang = 0
+        while i < n:
+            ch = buf[i]
+            if ch == "(":
+                depth_p += 1
+            elif ch == ")":
+                depth_p = max(0, depth_p - 1)
+            elif ch == "[":
+                depth_br += 1
+            elif ch == "]":
+                depth_br = max(0, depth_br - 1)
+            elif ch == "<":
+                depth_ang += 1
+            elif ch == ">":
+                if not (i > 0 and buf[i - 1] == "="):
+                    depth_ang = max(0, depth_ang - 1)
+            elif ch == "{":
+                if depth_p == 0 and depth_br == 0 and depth_ang == 0:
+                    if depth_b == 0:
+                        bc = _find_matching_brace(text, i, masked=buf)
+                        if bc != -1:
+                            nxt = _skip_ws(buf, bc + 1)
+                            if nxt < n and buf[nxt] == "{":
+                                return nxt
+                            if nxt < n and buf[nxt] in ("|", "&"):
+                                i = nxt + 1
+                                continue
+                        return i
+                    depth_b += 1
+                else:
+                    depth_b += 1
+            elif ch == "}":
+                depth_b = max(0, depth_b - 1)
+            i += 1
+    return -1
+
+
+_CONT_END_OPS = frozenset({
+    ",", "=>", "?", ":", "+", "-", "*", "/", "%", "**", "&&", "||", "??",
+    ".", "?.", "=", "+=", "-=", "*=", "/=", "%=", "&&=", "||=", "??=",
+    "==", "===", "!=", "!==", "<", "<=", ">=", "&", "|", "^", "~", "!",
+    "(", "[", "{",
+})
+_CONT_END_KEYWORDS = frozenset({
+    "await", "typeof", "void", "new", "in", "instanceof", "as", "satisfies",
+    "delete", "extends",
+})
+_CONT_START_OPS = frozenset({
+    ".", "?.", "?", ":", "&&", "||", "??", "+", "-", "*", "/", "%", "**",
+    "==", "===", "!=", "!==", "<", "<=", ">", ">=", "|", "&", "^", ")", "]", "}",
+})
+_CONT_START_KEYWORDS = frozenset({"in", "instanceof", "as", "satisfies"})
+
+
+_POSTFIX_BANG_PREV_NOT_EXPR = frozenset({"return", "throw", "yield", "case", "else", "do"})
+
+
+def _is_continuation_end(prev_tok: _Token, prev_prev_tok: _Token | None) -> bool:
+    """Return True if prev_tok continues onto the next line (postfix TS `!` does NOT continue)."""
+    if prev_tok.kind == "OP" and prev_tok.text == "!":
+        if prev_prev_tok is not None:
+            if prev_prev_tok.kind in ("NUM", "LIT", "TMPL_TAIL"):
+                return False
+            if (
+                prev_prev_tok.kind == "ID"
+                and prev_prev_tok.text not in _CONT_END_KEYWORDS
+                and prev_prev_tok.text not in _POSTFIX_BANG_PREV_NOT_EXPR
+            ):
+                return False
+            if prev_prev_tok.kind == "OP" and prev_prev_tok.text in (")", "]", "}"):
+                return False
+        return True
+    return (
+        (prev_tok.kind == "OP" and prev_tok.text in _CONT_END_OPS)
+        or (prev_tok.kind == "ID" and prev_tok.text in _CONT_END_KEYWORDS)
+    )
+
+
+def _scan_expr_end_tokens(tokens: list[_Token], token_starts: list[int], start: int, limit: int) -> int:
+    """Token-aware JS/TS expression boundary scanner honoring balanced delimiters and ASI."""
+    idx = bisect.bisect_left(token_starts, start)
+    depth_p = depth_b = depth_br = 0
+    prev_tok: _Token | None = None
+    prev_prev_tok: _Token | None = None
+    m = len(tokens)
+    while idx < m:
+        tok = tokens[idx]
+        if tok.start >= limit:
+            break
+        if depth_p == 0 and depth_b == 0 and depth_br == 0:
+            if tok.kind == "OP" and tok.text == ";":
+                return min(limit, tok.end)
+            if tok.preceded_by_nl and prev_tok is not None:
+                ends_cont = _is_continuation_end(prev_tok, prev_prev_tok)
+                starts_cont = (
+                    (tok.kind == "OP" and tok.text in _CONT_START_OPS)
+                    or (tok.kind == "ID" and tok.text in _CONT_START_KEYWORDS)
+                )
+                if not ends_cont and not starts_cont:
+                    return min(limit, prev_tok.end)
+        if tok.kind == "OP":
+            t = tok.text
+            if t == "(":
+                depth_p += 1
+            elif t == ")":
+                depth_p = max(0, depth_p - 1)
+            elif t == "{":
+                depth_b += 1
+            elif t == "}":
+                depth_b = max(0, depth_b - 1)
+            elif t == "[":
+                depth_br += 1
+            elif t == "]":
+                depth_br = max(0, depth_br - 1)
+        elif tok.kind == "TMPL_HEAD":
+            depth_b += 1
+        elif tok.kind == "TMPL_TAIL":
+            depth_b = max(0, depth_b - 1)
+        prev_prev_tok = prev_tok
+        prev_tok = tok
+        idx += 1
+    if prev_tok is not None:
+        return min(limit, prev_tok.end)
+    return limit
+_NON_BINDING_KEYWORDS = frozenset({
+    "async", "await", "return", "yield", "throw", "typeof", "void", "new",
+    "delete", "in", "instanceof", "as", "satisfies", "true", "false", "null", "undefined",
+})
+_ARROW_STOP_OPS = frozenset({",", ")", "]", "}", ";"})
+
+
+def _skip_balanced_generic(masked: str, lt_idx: int) -> int:
+    """Given masked[lt_idx] == '<', return index right after matching '>' (handling nested <>(){}[] and '=>')."""
+    n = len(masked)
+    if lt_idx >= n or masked[lt_idx] != "<":
+        return -1
+    d_ang = 1
+    d_p = d_b = d_br = 0
+    i = lt_idx + 1
+    while i < n:
+        ch = masked[i]
+        if ch == "=" and i + 1 < n and masked[i + 1] == ">":
+            i += 2
+            continue
+        if ch == "(":
+            d_p += 1
+        elif ch == ")":
+            d_p = max(0, d_p - 1)
+        elif ch == "{":
+            d_b += 1
+        elif ch == "}":
+            d_b = max(0, d_b - 1)
+        elif ch == "[":
+            d_br += 1
+        elif ch == "]":
+            d_br = max(0, d_br - 1)
+        elif ch == "<" and d_p == 0 and d_b == 0 and d_br == 0:
+            d_ang += 1
+        elif ch == ">" and d_p == 0 and d_b == 0 and d_br == 0:
+            d_ang -= 1
+            if d_ang == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _find_matching_tok(toks: list[_Token], open_idx: int, open_op: str, close_op: str) -> int:
+    depth = 0
+    n = len(toks)
+    i = open_idx
+    while i < n:
+        t = toks[i]
+        if t.kind == "OP":
+            if t.text == open_op:
+                depth += 1
+            elif t.text == close_op:
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+def _skip_tok_type_annotation(toks: list[_Token], start: int, stop_ops: frozenset[str]) -> int:
+    """Skip a TypeScript type annotation starting at ':' up to a top-level stop operator or ';'/'='."""
+    n = len(toks)
+    d_p = d_b = d_br = d_ang = 0
+    i = start
+    while i < n:
+        t = toks[i]
+        if t.kind == "OP":
+            tx = t.text
+            if d_p == 0 and d_b == 0 and d_br == 0 and d_ang == 0 and tx in stop_ops:
+                return i
+            if tx == "(":
+                d_p += 1
+            elif tx == ")":
+                d_p = max(0, d_p - 1)
+            elif tx == "{":
+                d_b += 1
+            elif tx == "}":
+                d_b = max(0, d_b - 1)
+            elif tx == "[":
+                d_br += 1
+            elif tx == "]":
+                d_br = max(0, d_br - 1)
+            elif tx == "<":
+                d_ang += 1
+            elif tx in (">", ">>", ">>>") and d_ang > 0:
+                d_ang = max(0, d_ang - len(tx))
+            elif tx == ">=" and d_ang > 0:
+                d_ang -= 1
+                if d_ang == 0 and d_p == 0 and d_b == 0 and d_br == 0 and "=" in stop_ops:
+                    return i
+            elif tx == ">>=" and d_ang > 0:
+                d_ang = max(0, d_ang - 2)
+                if d_ang == 0 and d_p == 0 and d_b == 0 and d_br == 0 and "=" in stop_ops:
+                    return i
+        elif t.kind == "TMPL_HEAD":
+            d_b += 1
+        elif t.kind == "TMPL_TAIL":
+            d_b = max(0, d_b - 1)
+        i += 1
+    return n
+
+
+def _extract_tok_binding_names(toks: list[_Token], start: int, end: int, *, in_obj: bool = False) -> set[str]:
+    """Extract bound identifier names from a JS/TS parameter list or destructuring pattern."""
+    names: set[str] = set()
+    i = start
+    while i < end:
+        t = toks[i]
+        if t.kind == "OP" and t.text == ",":
+            i += 1
+            continue
+        if t.kind == "OP" and t.text == "...":
+            i += 1
+            continue
+        if t.kind == "OP" and t.text == "{":
+            close = _find_matching_tok(toks, i, "{", "}")
+            if close == -1 or close > end:
+                break
+            names.update(_extract_tok_binding_names(toks, i + 1, close, in_obj=True))
+            i = close + 1
+        elif t.kind == "OP" and t.text == "[":
+            close = _find_matching_tok(toks, i, "[", "]")
+            if close == -1 or close > end:
+                break
+            names.update(_extract_tok_binding_names(toks, i + 1, close, in_obj=False))
+            i = close + 1
+        elif t.kind == "ID":
+            if in_obj and i + 1 < end and toks[i + 1].kind == "OP" and toks[i + 1].text == ":":
+                # `{ origKey: localAlias }` or `{ origKey: { nested } }`
+                i += 2
+                if i < end:
+                    nt = toks[i]
+                    if nt.kind == "OP" and nt.text == "{":
+                        close = _find_matching_tok(toks, i, "{", "}")
+                        if close != -1 and close <= end:
+                            names.update(_extract_tok_binding_names(toks, i + 1, close, in_obj=True))
+                            i = close + 1
+                    elif nt.kind == "OP" and nt.text == "[":
+                        close = _find_matching_tok(toks, i, "[", "]")
+                        if close != -1 and close <= end:
+                            names.update(_extract_tok_binding_names(toks, i + 1, close, in_obj=False))
+                            i = close + 1
+                    elif nt.kind == "ID" and nt.text not in _NON_BINDING_KEYWORDS:
+                        names.add(nt.text)
+                        i += 1
+            else:
+                if t.text not in _NON_BINDING_KEYWORDS:
+                    names.add(t.text)
+                i += 1
+        else:
+            i += 1
+            continue
+        # Skip optional `: Type` annotation or `= default` initializer up to top-level `,`
+        while i < end:
+            cur = toks[i]
+            if cur.kind == "OP" and cur.text == ",":
+                break
+            if cur.kind == "OP" and cur.text in (":", "="):
+                i = _skip_tok_type_annotation(toks, i + 1, frozenset({","}))
+                if i > end:
+                    i = end
+                break
+            if cur.kind == "OP" and cur.text == "?":
+                i += 1
+                continue
+            break
+    return names
+
+
+def _match_paren_arrow(toks: list[_Token], open_idx: int) -> tuple[int, int] | None:
+    """If toks[open_idx] starts a parenthesized arrow param list, return (close_idx, arrow_idx)."""
+    n = len(toks)
+    close_idx = _find_matching_tok(toks, open_idx, "(", ")")
+    if close_idx == -1:
+        return None
+    j = close_idx + 1
+    if j >= n:
+        return None
+    if toks[j].kind == "OP" and toks[j].text == "=>":
+        return close_idx, j
+    if toks[j].kind == "OP" and toks[j].text == ":":
+        k = _skip_tok_type_annotation(toks, j + 1, frozenset({"=>", ";", ",", ")", "]", "}"}))
+        if k < n and toks[k].kind == "OP" and toks[k].text == "=>":
+            return close_idx, k
+    return None
+
+
+def _arrow_expr_scope_end(toks: list[_Token], start_idx: int) -> int:
+    """Return exclusive token index where an expression-bodied arrow's lexical scope ends."""
+    n = len(toks)
+    d_p = d_b = d_br = 0
+    prev_tok: _Token | None = None
+    prev_prev_tok: _Token | None = None
+    i = start_idx
+    while i < n:
+        t = toks[i]
+        if d_p == 0 and d_b == 0 and d_br == 0:
+            if t.kind == "OP" and t.text in _ARROW_STOP_OPS:
+                return i
+            if t.preceded_by_nl and prev_tok is not None:
+                ends_cont = _is_continuation_end(prev_tok, prev_prev_tok)
+                starts_cont = (
+                    (t.kind == "OP" and t.text in _CONT_START_OPS)
+                    or (t.kind == "ID" and t.text in _CONT_START_KEYWORDS)
+                )
+                if not ends_cont and not starts_cont:
+                    return i
+        if t.kind == "OP":
+            tx = t.text
+            if tx == "(":
+                d_p += 1
+            elif tx == ")":
+                d_p = max(0, d_p - 1)
+            elif tx == "{":
+                d_b += 1
+            elif tx == "}":
+                d_b = max(0, d_b - 1)
+            elif tx == "[":
+                d_br += 1
+            elif tx == "]":
+                d_br = max(0, d_br - 1)
+        elif t.kind == "TMPL_HEAD":
+            d_b += 1
+        elif t.kind == "TMPL_TAIL":
+            d_b = max(0, d_b - 1)
+        prev_prev_tok = prev_tok
+        prev_tok = t
+        i += 1
+    return n
+
+
+_VALUE_EXPR_PREV_OPS = frozenset({
+    "=", "(", ",", ":", "=>", "?", "&&", "||", "??", "!", "+", "-", "*", "/", "%", "[",
+    "==", "===", "!=", "!==", "+=", "-=",
+})
+_VALUE_EXPR_PREV_IDS = frozenset({"return", "throw", "yield", "await", "export", "default", "new", "typeof", "void"})
+
+
+def _match_expr_generic_end(toks: list[_Token], lt_idx: int, end: int) -> int:
+    """If toks[lt_idx] starts expression type args (e.g. `new Map<string, number>()`), return index after '>'."""
+    if lt_idx == 0 or lt_idx >= end or toks[lt_idx].kind != "OP" or toks[lt_idx].text != "<":
+        return -1
+    prev_t = toks[lt_idx - 1]
+    if not (prev_t.kind == "ID" or (prev_t.kind == "OP" and prev_t.text in (")", "]", "?."))):
+        return -1
+    d_ang = 1
+    d_p = d_b = d_br = 0
+    i = lt_idx + 1
+    while i < end:
+        t = toks[i]
+        if t.kind == "OP":
+            tx = t.text
+            if d_p == 0 and d_b == 0 and d_br == 0 and tx in (";", "=", "&&", "||", "??", "+=", "-="):
+                return -1
+            if tx == "(":
+                d_p += 1
+            elif tx == ")":
+                d_p = max(0, d_p - 1)
+            elif tx == "{":
+                d_b += 1
+            elif tx == "}":
+                d_b = max(0, d_b - 1)
+            elif tx == "[":
+                d_br += 1
+            elif tx == "]":
+                d_br = max(0, d_br - 1)
+            elif tx == "<" and d_p == 0 and d_b == 0 and d_br == 0:
+                d_ang += 1
+            elif tx in (">", ">>", ">>>") and d_p == 0 and d_b == 0 and d_br == 0:
+                d_ang -= len(tx)
+                if d_ang <= 0:
+                    after = i + 1
+                    while (
+                        after + 1 < end
+                        and toks[after].kind == "OP"
+                        and toks[after].text == "["
+                        and toks[after + 1].kind == "OP"
+                        and toks[after + 1].text == "]"
+                    ):
+                        after += 2
+                    if after < end:
+                        at = toks[after]
+                        if (at.kind == "OP" and at.text in ("(", ",", ";", ")", "}")) or at.kind in ("TMPL_HEAD", "LIT"):
+                            return after
+                    elif after == end:
+                        return after
+                    return -1
+        elif t.kind == "TMPL_HEAD":
+            d_b += 1
+        elif t.kind == "TMPL_TAIL":
+            d_b = max(0, d_b - 1)
+        i += 1
+    return -1
+
+
+def _stmt_end(toks: list[_Token], start: int, end: int, depth: int = 0) -> int:
+    """Return exclusive token index marking the end of one complete JS/TS statement."""
+    if start >= end or depth > 12:
+        return min(start, end)
+    t = toks[start]
+    if t.kind == "OP" and t.text == "{":
+        cidx = _find_matching_tok(toks, start, "{", "}")
+        return (cidx + 1) if cidx != -1 and cidx < end else end
+    if t.kind == "OP" and t.text == ";":
+        return start + 1
+    if t.kind == "ID":
+        kw = t.text
+        if kw == "if":
+            j = start + 1
+            if j < end and toks[j].kind == "OP" and toks[j].text == "(":
+                cp = _find_matching_tok(toks, j, "(", ")")
+                if cp != -1 and cp < end:
+                    then_end = _stmt_end(toks, cp + 1, end, depth + 1)
+                    if then_end < end and toks[then_end].kind == "ID" and toks[then_end].text == "else":
+                        return _stmt_end(toks, then_end + 1, end, depth + 1)
+                    return then_end
+        elif kw in ("for", "while", "with"):
+            j = start + 1
+            if kw == "for" and j < end and toks[j].kind == "ID" and toks[j].text == "await":
+                j += 1
+            if j < end and toks[j].kind == "OP" and toks[j].text == "(":
+                cp = _find_matching_tok(toks, j, "(", ")")
+                if cp != -1 and cp < end:
+                    return _stmt_end(toks, cp + 1, end, depth + 1)
+        elif kw == "do":
+            body_end = _stmt_end(toks, start + 1, end, depth + 1)
+            if body_end < end and toks[body_end].kind == "ID" and toks[body_end].text == "while":
+                j = body_end + 1
+                if j < end and toks[j].kind == "OP" and toks[j].text == "(":
+                    cp = _find_matching_tok(toks, j, "(", ")")
+                    if cp != -1 and cp < end:
+                        after = cp + 1
+                        if after < end and toks[after].kind == "OP" and toks[after].text == ";":
+                            after += 1
+                        return after
+            return body_end
+        elif kw == "try":
+            cur = _stmt_end(toks, start + 1, end, depth + 1)
+            if cur < end and toks[cur].kind == "ID" and toks[cur].text == "catch":
+                j = cur + 1
+                if j < end and toks[j].kind == "OP" and toks[j].text == "(":
+                    cp = _find_matching_tok(toks, j, "(", ")")
+                    if cp != -1 and cp < end:
+                        j = cp + 1
+                cur = _stmt_end(toks, j, end, depth + 1)
+            if cur < end and toks[cur].kind == "ID" and toks[cur].text == "finally":
+                cur = _stmt_end(toks, cur + 1, end, depth + 1)
+            return cur
+        elif kw == "switch":
+            j = start + 1
+            if j < end and toks[j].kind == "OP" and toks[j].text == "(":
+                cp = _find_matching_tok(toks, j, "(", ")")
+                if cp != -1 and cp < end:
+                    return _stmt_end(toks, cp + 1, end, depth + 1)
+    # Simple statement: advance to ';', closing '}' at depth 0, or ASI newline
+    d_p = d_b = d_br = 0
+    prev_tok: _Token | None = None
+    prev_prev_tok: _Token | None = None
+    i = start
+    while i < end:
+        cur = toks[i]
+        if d_p == 0 and d_b == 0 and d_br == 0:
+            if cur.kind == "OP" and cur.text == ";":
+                return i + 1
+            if cur.kind == "OP" and cur.text == "}":
+                return i
+            if cur.preceded_by_nl and prev_tok is not None:
+                ends_cont = _is_continuation_end(prev_tok, prev_prev_tok)
+                starts_cont = (
+                    (cur.kind == "OP" and cur.text in _CONT_START_OPS)
+                    or (cur.kind == "ID" and cur.text in _CONT_START_KEYWORDS)
+                )
+                if not ends_cont and not starts_cont:
+                    return i
+        if cur.kind == "OP":
+            tx = cur.text
+            if tx == "(":
+                d_p += 1
+            elif tx == ")":
+                d_p = max(0, d_p - 1)
+            elif tx == "{":
+                d_b += 1
+            elif tx == "}":
+                d_b = max(0, d_b - 1)
+            elif tx == "[":
+                d_br += 1
+            elif tx == "]":
+                d_br = max(0, d_br - 1)
+        elif cur.kind == "TMPL_HEAD":
+            d_b += 1
+        elif cur.kind == "TMPL_TAIL":
+            d_b = max(0, d_b - 1)
+        prev_prev_tok = prev_tok
+        prev_tok = cur
+        i += 1
+    return end
+
+
+def _skip_initializer_to_delim(toks: list[_Token], start: int, end: int) -> int:
+    """Advance past an initializer expression at depth 0 up to ',', ';', or ASI newline."""
+    d_p = d_b = d_br = 0
+    prev_tok: _Token | None = None
+    prev_prev_tok: _Token | None = None
+    i = start
+    while i < end:
+        t = toks[i]
+        if d_p == 0 and d_b == 0 and d_br == 0:
+            if t.kind == "OP" and t.text in (",", ";", "}"):
+                return i
+            if t.preceded_by_nl and prev_tok is not None:
+                ends_cont = _is_continuation_end(prev_tok, prev_prev_tok)
+                starts_cont = (
+                    (t.kind == "OP" and t.text in _CONT_START_OPS)
+                    or (t.kind == "ID" and t.text in _CONT_START_KEYWORDS)
+                )
+                if not ends_cont and not starts_cont:
+                    return i
+        if d_p == 0 and d_b == 0 and d_br == 0 and t.kind == "OP" and t.text == "<":
+            gen_end = _match_expr_generic_end(toks, i, end)
+            if gen_end != -1:
+                prev_prev_tok = toks[gen_end - 2] if gen_end >= 2 else None
+                prev_tok = toks[gen_end - 1]
+                i = gen_end
+                continue
+        if t.kind == "OP":
+            tx = t.text
+            if tx == "(":
+                d_p += 1
+            elif tx == ")":
+                d_p = max(0, d_p - 1)
+            elif tx == "{":
+                d_b += 1
+            elif tx == "}":
+                d_b = max(0, d_b - 1)
+            elif tx == "[":
+                d_br += 1
+            elif tx == "]":
+                d_br = max(0, d_br - 1)
+        elif t.kind == "TMPL_HEAD":
+            d_b += 1
+        elif t.kind == "TMPL_TAIL":
+            d_b = max(0, d_b - 1)
+        prev_prev_tok = prev_tok
+        prev_tok = t
+        i += 1
+    return end
+
+
+def _collect_block_env_bindings(toks: list[_Token], start: int, end: int) -> set[str]:
+    """Pre-scan depth-0 lexical declarations (const/let/var lists and function declarations) in a block."""
+    names: set[str] = set()
+    d_p = d_b = d_br = 0
+    i = start
+    while i < end:
+        t = toks[i]
+        if d_p == 0 and d_b == 0 and d_br == 0:
+            # Multi-declarator const/let list (var is hoisted to enclosing function scope)
+            if t.kind == "ID" and t.text in ("const", "let"):
+                j = i + 1
+                while j < end:
+                    nt = toks[j]
+                    if nt.kind == "OP" and nt.text == "{":
+                        cidx = _find_matching_tok(toks, j, "{", "}")
+                        if cidx == -1 or cidx >= end:
+                            break
+                        names.update(_extract_tok_binding_names(toks, j + 1, cidx, in_obj=True))
+                        j = cidx + 1
+                    elif nt.kind == "OP" and nt.text == "[":
+                        cidx = _find_matching_tok(toks, j, "[", "]")
+                        if cidx == -1 or cidx >= end:
+                            break
+                        names.update(_extract_tok_binding_names(toks, j + 1, cidx, in_obj=False))
+                        j = cidx + 1
+                    elif nt.kind == "ID" and nt.text not in _NON_BINDING_KEYWORDS:
+                        names.add(nt.text)
+                        j += 1
+                    else:
+                        break
+                    if j < end and toks[j].kind == "OP" and toks[j].text == ":":
+                        j = min(end, _skip_tok_type_annotation(toks, j + 1, frozenset({"=", ",", ";"})))
+                    if j < end and toks[j].kind == "OP" and toks[j].text in ("=", ">=", ">>="):
+                        j = _skip_initializer_to_delim(toks, j + 1, end)
+                    if j < end and toks[j].kind == "OP" and toks[j].text == ",":
+                        j += 1
+                        continue
+                    break
+                i = max(i + 1, j)
+                continue
+            # Function declaration (not expression) at depth 0
+            if t.kind == "ID" and t.text == "function":
+                prev_t = toks[i - 1] if i > start else None
+                is_expr = prev_t is not None and (
+                    (prev_t.kind == "OP" and prev_t.text in _VALUE_EXPR_PREV_OPS)
+                    or (prev_t.kind == "ID" and prev_t.text in _VALUE_EXPR_PREV_IDS)
+                )
+                j = i + 1
+                if j < end and toks[j].kind == "OP" and toks[j].text == "*":
+                    j += 1
+                if not is_expr and j < end and toks[j].kind == "ID" and toks[j].text not in _NON_BINDING_KEYWORDS:
+                    names.add(toks[j].text)
+        if t.kind == "OP":
+            tx = t.text
+            if tx == "(":
+                d_p += 1
+            elif tx == ")":
+                d_p = max(0, d_p - 1)
+            elif tx == "{":
+                d_b += 1
+            elif tx == "}":
+                d_b = max(0, d_b - 1)
+            elif tx == "[":
+                d_br += 1
+            elif tx == "]":
+                d_br = max(0, d_br - 1)
+        elif t.kind == "TMPL_HEAD":
+            d_b += 1
+        elif t.kind == "TMPL_TAIL":
+            d_b = max(0, d_b - 1)
+        i += 1
+    return names
+
+
+def _collect_for_header_bindings(toks: list[_Token], start: int, end: int) -> set[str]:
+    names: set[str] = set()
+    d_p = d_b = d_br = 0
+    i = start
+    while i < end:
+        t = toks[i]
+        if d_p == 0 and d_b == 0 and d_br == 0 and t.kind == "ID" and t.text in ("const", "let"):
+            j = i + 1
+            while j < end:
+                nt = toks[j]
+                if nt.kind == "OP" and nt.text == "{":
+                    cidx = _find_matching_tok(toks, j, "{", "}")
+                    if cidx == -1 or cidx >= end:
+                        break
+                    names.update(_extract_tok_binding_names(toks, j + 1, cidx, in_obj=True))
+                    j = cidx + 1
+                elif nt.kind == "OP" and nt.text == "[":
+                    cidx = _find_matching_tok(toks, j, "[", "]")
+                    if cidx == -1 or cidx >= end:
+                        break
+                    names.update(_extract_tok_binding_names(toks, j + 1, cidx, in_obj=False))
+                    j = cidx + 1
+                elif nt.kind == "ID" and nt.text not in _NON_BINDING_KEYWORDS:
+                    names.add(nt.text)
+                    j += 1
+                else:
+                    break
+                if j < end and toks[j].kind == "OP" and toks[j].text == ":":
+                    j = min(end, _skip_tok_type_annotation(toks, j + 1, frozenset({"=", ",", ";"})))
+                if j < end and toks[j].kind == "OP" and toks[j].text in ("=", ">=", ">>="):
+                    j = _skip_initializer_to_delim(toks, j + 1, end)
+                if j < end and toks[j].kind == "OP" and toks[j].text == ",":
+                    j += 1
+                    continue
+                break
+            i = max(i + 1, j)
+            continue
+        if t.kind == "OP":
+            tx = t.text
+            if tx == "(":
+                d_p += 1
+            elif tx == ")":
+                d_p = max(0, d_p - 1)
+            elif tx == "{":
+                d_b += 1
+            elif tx == "}":
+                d_b = max(0, d_b - 1)
+            elif tx == "[":
+                d_br += 1
+            elif tx == "]":
+                d_br = max(0, d_br - 1)
+        elif t.kind == "TMPL_HEAD":
+            d_b += 1
+        elif t.kind == "TMPL_TAIL":
+            d_b = max(0, d_b - 1)
+        i += 1
+    return names
+
+
+_TYPE_OBJ_PREV_OPS = frozenset({":", "|", "&", "=>", "?"})
+_TYPE_OBJ_PREV_IDS = frozenset({"extends", "is", "asserts", "readonly", "keyof", "infer"})
+
+
+def _find_fn_body_brace(toks: list[_Token], colon_idx: int, end: int) -> int:
+    """Given toks[colon_idx] == ':', skip a TS return type (incl. inline `{...}` types) to the body '{'."""
+    d_p = d_b = d_br = d_ang = 0
+    i = colon_idx + 1
+    while i < end:
+        t = toks[i]
+        if t.kind == "OP":
+            tx = t.text
+            if d_p == 0 and d_b == 0 and d_br == 0 and d_ang == 0:
+                if tx == "{":
+                    prev_t = toks[i - 1] if i > 0 else None
+                    is_type_obj = prev_t is not None and (
+                        (prev_t.kind == "OP" and prev_t.text in _TYPE_OBJ_PREV_OPS)
+                        or (prev_t.kind == "ID" and prev_t.text in _TYPE_OBJ_PREV_IDS)
+                    )
+                    if not is_type_obj:
+                        return i
+                    d_b += 1
+                    i += 1
+                    continue
+                if tx in (";", ")"):
+                    return i
+            if tx == "(":
+                d_p += 1
+            elif tx == ")":
+                d_p = max(0, d_p - 1)
+            elif tx == "{":
+                d_b += 1
+            elif tx == "}":
+                d_b = max(0, d_b - 1)
+            elif tx == "[":
+                d_br += 1
+            elif tx == "]":
+                d_br = max(0, d_br - 1)
+            elif tx == "<":
+                d_ang += 1
+            elif tx in (">", ">>", ">>>") and d_ang > 0:
+                d_ang = max(0, d_ang - len(tx))
+        elif t.kind == "TMPL_HEAD":
+            d_b += 1
+        elif t.kind == "TMPL_TAIL":
+            d_b = max(0, d_b - 1)
+        i += 1
+    return end
+
+
+def _collect_fn_var_bindings(toks: list[_Token], start: int, end: int) -> set[str]:
+    """Collect all `var` bindings owned by a function body, excluding nested functions/arrows."""
+    names: set[str] = set()
+    i = start
+    while i < end:
+        t = toks[i]
+        # Skip nested `function` declarations/expressions (their vars belong to them)
+        if t.kind == "ID" and t.text == "function":
+            j = i + 1
+            if j < end and toks[j].kind == "OP" and toks[j].text == "*":
+                j += 1
+            if j < end and toks[j].kind == "ID":
+                j += 1
+            if j < end and toks[j].kind == "OP" and toks[j].text == "<":
+                j = min(end, _skip_tok_type_annotation(toks, j + 1, frozenset({"("})))
+            if j < end and toks[j].kind == "OP" and toks[j].text == "(":
+                cp = _find_matching_tok(toks, j, "(", ")")
+                if cp != -1 and cp < end:
+                    j = cp + 1
+            if j < end and toks[j].kind == "OP" and toks[j].text == ":":
+                j = _find_fn_body_brace(toks, j, end)
+            if j < end and toks[j].kind == "OP" and toks[j].text == "{":
+                cb = _find_matching_tok(toks, j, "{", "}")
+                if cb != -1 and cb < end:
+                    i = cb + 1
+                    continue
+        # Skip nested arrow functions
+        if t.kind == "OP" and t.text == "=>":
+            after = i + 1
+            if after < end and toks[after].kind == "OP" and toks[after].text == "{":
+                cb = _find_matching_tok(toks, after, "{", "}")
+                if cb != -1 and cb < end:
+                    i = cb + 1
+                    continue
+            else:
+                i = min(end, _arrow_expr_scope_end(toks, after))
+                continue
+        if t.kind == "ID" and t.text == "var":
+            prev_t = toks[i - 1] if i > start else None
+            if not (prev_t is not None and prev_t.kind == "OP" and prev_t.text in (".", "?.")):
+                j = i + 1
+                while j < end:
+                    nt = toks[j]
+                    if nt.kind == "OP" and nt.text == "{":
+                        cidx = _find_matching_tok(toks, j, "{", "}")
+                        if cidx == -1 or cidx >= end:
+                            break
+                        names.update(_extract_tok_binding_names(toks, j + 1, cidx, in_obj=True))
+                        j = cidx + 1
+                    elif nt.kind == "OP" and nt.text == "[":
+                        cidx = _find_matching_tok(toks, j, "[", "]")
+                        if cidx == -1 or cidx >= end:
+                            break
+                        names.update(_extract_tok_binding_names(toks, j + 1, cidx, in_obj=False))
+                        j = cidx + 1
+                    elif nt.kind == "ID" and nt.text not in _NON_BINDING_KEYWORDS:
+                        names.add(nt.text)
+                        j += 1
+                    else:
+                        break
+                    if j < end and toks[j].kind == "OP" and toks[j].text == ":":
+                        j = min(end, _skip_tok_type_annotation(toks, j + 1, frozenset({"=", ",", ";"})))
+                    if j < end and toks[j].kind == "OP" and toks[j].text in ("=", ">=", ">>="):
+                        j = _skip_initializer_to_delim(toks, j + 1, end)
+                    if j < end and toks[j].kind == "OP" and toks[j].text == ",":
+                        j += 1
+                        continue
+                    break
+                i = max(i + 1, j)
+                continue
+        i += 1
+    return names
+
+
+def _collect_free_helper_refs(
+    block_src: str,
+    helper_names: set[str],
+    *,
+    skip_outer_decl: bool = False,
+    exclude_name: str | None = None,
+) -> set[str]:
+    """Resolve free identifier references to `helper_names` using a lexical scope stack over tokens."""
+    if not helper_names:
+        return set()
+    _, toks, _ = tokenize_ts_masked(block_src)
+    n = len(toks)
+    scopes: list[dict] = [{"kind": "root", "names": set()}]
+    pending_params: set[str] = set()
+    pending_fn_body = False
+    free_refs: set[str] = set()
+
+    def is_shadowed(name: str) -> bool:
+        if name == exclude_name:
+            return True
+        return any(name in sc["names"] for sc in scopes)
+
+    def pop_expr_scopes(idx: int) -> None:
+        while len(scopes) > 1 and scopes[-1]["kind"] == "expr" and idx >= scopes[-1]["end_idx"]:
+            scopes.pop()
+
+    i = 0
+    if skip_outer_decl and n > 0:
+        j = 0
+        if toks[j].kind == "ID" and toks[j].text == "export":
+            j += 1
+        if j < n and toks[j].kind == "ID" and toks[j].text == "const":
+            j += 1
+            if j < n and toks[j].kind == "ID":
+                j += 1
+            if j < n and toks[j].kind == "OP" and toks[j].text == ":":
+                j = _skip_tok_type_annotation(toks, j + 1, frozenset({"=", ";"}))
+            if j < n and toks[j].kind == "OP" and toks[j].text in ("=", ">=", ">>="):
+                i = j + 1
+        else:
+            if j < n and toks[j].kind == "ID" and toks[j].text == "async":
+                j += 1
+            if j < n and toks[j].kind == "ID" and toks[j].text == "function":
+                j += 1
+                if j < n and toks[j].kind == "ID":
+                    j += 1
+                if j < n and toks[j].kind == "OP" and toks[j].text == "<":
+                    k = _skip_tok_type_annotation(toks, j + 1, frozenset({"("}))
+                    j = k
+                if j < n and toks[j].kind == "OP" and toks[j].text == "(":
+                    cidx = _find_matching_tok(toks, j, "(", ")")
+                    if cidx != -1:
+                        pending_params.update(_extract_tok_binding_names(toks, j + 1, cidx))
+                        j = cidx + 1
+                if j < n and toks[j].kind == "OP" and toks[j].text == ":":
+                    j = _find_fn_body_brace(toks, j, n)
+                if j < n and toks[j].kind == "OP" and toks[j].text == "{":
+                    pending_fn_body = True
+                    i = j
+
+    scopes[0]["names"].update(_collect_block_env_bindings(toks, i, n))
+    scopes[0]["names"].update(_collect_fn_var_bindings(toks, i, n))
+    while i < n:
+        pop_expr_scopes(i)
+        t = toks[i]
+        # Block / object scope open (with depth-0 declaration pre-scan)
+        if t.kind == "OP" and t.text == "{":
+            close_b = _find_matching_tok(toks, i, "{", "}")
+            env_names = _collect_block_env_bindings(toks, i + 1, close_b) if close_b != -1 else set()
+            if pending_fn_body and close_b != -1:
+                env_names = env_names | _collect_fn_var_bindings(toks, i + 1, close_b)
+            pending_fn_body = False
+            scopes.append({"kind": "block", "names": set(pending_params) | env_names})
+            pending_params.clear()
+            i += 1
+            continue
+        # Block / object scope close
+        if t.kind == "OP" and t.text == "}":
+            if len(scopes) > 1 and scopes[-1]["kind"] == "block":
+                scopes.pop()
+            i += 1
+            continue
+        # for / for await loop header scope (keeps loop bindings out of enclosing block)
+        if t.kind == "ID" and t.text == "for":
+            prev_t = toks[i - 1] if i > 0 else None
+            if not (prev_t is not None and prev_t.kind == "OP" and prev_t.text in (".", "?.")):
+                j = i + 1
+                if j < n and toks[j].kind == "ID" and toks[j].text == "await":
+                    j += 1
+                if j < n and toks[j].kind == "OP" and toks[j].text == "(":
+                    close_p = _find_matching_tok(toks, j, "(", ")")
+                    if close_p != -1:
+                        for_names = _collect_for_header_bindings(toks, j + 1, close_p)
+                        after_p = close_p + 1
+                        if for_names:
+                            body_end = _stmt_end(toks, after_p, n)
+                            scopes.append({"kind": "expr", "end_idx": body_end, "names": for_names})
+                        i = j + 1
+                        continue
+        # Skip type annotations on const / let / var declarators (bindings already pre-scanned per block/for)
+        if t.kind == "ID" and t.text in ("const", "let", "var"):
+            j = i + 1
+            if j < n:
+                nt = toks[j]
+                if nt.kind == "OP" and nt.text == "{":
+                    cidx = _find_matching_tok(toks, j, "{", "}")
+                    if cidx != -1:
+                        j = cidx + 1
+                elif nt.kind == "OP" and nt.text == "[":
+                    cidx = _find_matching_tok(toks, j, "[", "]")
+                    if cidx != -1:
+                        j = cidx + 1
+                elif nt.kind == "ID" and nt.text not in _NON_BINDING_KEYWORDS:
+                    j += 1
+                if j < n and toks[j].kind == "OP" and toks[j].text == ":":
+                    j = _skip_tok_type_annotation(toks, j + 1, frozenset({"=", ";", ","}))
+                if j < n and toks[j].kind == "OP" and toks[j].text in ("=", ">=", ">>="):
+                    i = j + 1
+                    continue
+                i = j
+                continue
+        # Function declaration / expression
+        if t.kind == "ID" and t.text == "function":
+            j = i + 1
+            if j < n and toks[j].kind == "OP" and toks[j].text == "*":
+                j += 1
+            fn_params: set[str] = set()
+            if j < n and toks[j].kind == "ID":
+                fn_params.add(toks[j].text)
+                j += 1
+            if j < n and toks[j].kind == "OP" and toks[j].text == "<":
+                j = _skip_tok_type_annotation(toks, j + 1, frozenset({"("}))
+            if j < n and toks[j].kind == "OP" and toks[j].text == "(":
+                cidx = _find_matching_tok(toks, j, "(", ")")
+                if cidx != -1:
+                    fn_params.update(_extract_tok_binding_names(toks, j + 1, cidx))
+                    j = cidx + 1
+            if j < n and toks[j].kind == "OP" and toks[j].text == ":":
+                j = _find_fn_body_brace(toks, j, n)
+            if j < n and toks[j].kind == "OP" and toks[j].text == "{":
+                pending_params.update(fn_params)
+                pending_fn_body = True
+                i = j
+                continue
+            i += 1
+            continue
+        # catch (err) binding (skip member access like promise.catch(...))
+        if t.kind == "ID" and t.text == "catch":
+            prev_t = toks[i - 1] if i > 0 else None
+            if prev_t is not None and prev_t.kind == "OP" and prev_t.text in (".", "?."):
+                i += 1
+                continue
+            if i + 1 < n and toks[i + 1].kind == "OP" and toks[i + 1].text == "(":
+                cidx = _find_matching_tok(toks, i + 1, "(", ")")
+                if cidx != -1:
+                    pending_params.update(_extract_tok_binding_names(toks, i + 2, cidx))
+                    i = cidx + 1
+                    continue
+            i += 1
+            continue
+        # Single-identifier arrow: `x => ...`
+        if (
+            t.kind == "ID"
+            and t.text not in _NON_BINDING_KEYWORDS
+            and i + 1 < n
+            and toks[i + 1].kind == "OP"
+            and toks[i + 1].text == "=>"
+        ):
+            arrow_params = {t.text}
+            after_arrow = i + 2
+            if after_arrow < n and toks[after_arrow].kind == "OP" and toks[after_arrow].text == "{":
+                pending_params.update(arrow_params)
+                pending_fn_body = True
+                i = after_arrow
+                continue
+            end_idx = _arrow_expr_scope_end(toks, after_arrow)
+            scopes.append({"kind": "expr", "end_idx": end_idx, "names": arrow_params})
+            i = after_arrow
+            continue
+        # Parenthesized arrow: `(a, b: T) => ...`
+        if t.kind == "OP" and t.text == "(":
+            matched = _match_paren_arrow(toks, i)
+            if matched is not None:
+                cidx, aidx = matched
+                arrow_params = _extract_tok_binding_names(toks, i + 1, cidx)
+                after_arrow = aidx + 1
+                if after_arrow < n and toks[after_arrow].kind == "OP" and toks[after_arrow].text == "{":
+                    pending_params.update(arrow_params)
+                    pending_fn_body = True
+                    i = after_arrow
+                    continue
+                end_idx = _arrow_expr_scope_end(toks, after_arrow)
+                scopes.append({"kind": "expr", "end_idx": end_idx, "names": arrow_params})
+                i = after_arrow
+                continue
+            i += 1
+            continue
+        # Identifier reference
+        if t.kind == "ID":
+            prev_t = toks[i - 1] if i > 0 else None
+            next_t = toks[i + 1] if i + 1 < n else None
+            is_prop = prev_t is not None and prev_t.kind == "OP" and prev_t.text in (".", "?.")
+            is_obj_key = (
+                next_t is not None
+                and next_t.kind == "OP"
+                and next_t.text == ":"
+                and (prev_t is None or (prev_t.kind == "OP" and prev_t.text in ("{", ",")))
+            )
+            if not is_prop and not is_obj_key and t.text in helper_names and not is_shadowed(t.text):
+                free_refs.add(t.text)
+        i += 1
+    return free_refs
+
+
+def _extract_named_export_bindings(code: str) -> dict[str, str]:
+    """Map exported HTTP method -> local identifier for `export { read as GET, DELETE }`."""
+    bindings: dict[str, str] = {}
+    for m in EXPORT_BRACE_RE.finditer(code):
+        # Skip `export { ... } from '...'` re-exports (handled by _extract_delegations)
+        after = _skip_ws(code, m.end())
+        if code[after : after + 4] == "from":
+            continue
+        for item in m.group(1).split(","):
+            tok = item.strip()
+            if not tok or tok.startswith("type "):
+                continue
+            if " as " in tok:
+                local_name, exp_name = [x.strip() for x in tok.split(" as ", 1)]
+            else:
+                local_name = exp_name = tok
+            if exp_name in HTTP_METHODS:
+                bindings[exp_name] = local_name
+    return bindings
+
+
+def _extract_local_helpers(
+    body_code: str,
+    masked_body: str | None = None,
+    tokens: list[_Token] | None = None,
+    token_starts: list[int] | None = None,
+) -> dict[str, str]:
+    """Extract top-level local function bodies for transitive guard propagation and named exports."""
+    helpers: dict[str, str] = {}
+    if masked_body is None or tokens is None or token_starts is None:
+        masked, tokens, token_starts = tokenize_ts_masked(body_code)
+    else:
+        masked = masked_body
+    for rx in (LOCAL_FN_RE, LOCAL_CONST_FN_RE):
+        for m in rx.finditer(masked):
+            name = m.group(1)
+            if rx is LOCAL_FN_RE:
+                pclose = _find_matching_delim(body_code, m.end() - 1, "(", ")", masked=masked)
+                if pclose == -1:
+                    continue
+                bopen = _skip_return_type_to_body_brace(body_code, pclose + 1, masked=masked)
+                if bopen == -1 or bopen - pclose > 500:
+                    continue
+                bclose = _find_matching_brace(body_code, bopen, masked=masked)
+                if bclose == -1:
+                    continue
+                helpers[name] = body_code[m.start() : bclose + 1]
+            else:
+                ws = _skip_ws(body_code, m.end())
+                if ws < len(body_code) and masked[ws] == "{":
+                    bclose = _find_matching_brace(body_code, ws, masked=masked)
+                    if bclose == -1:
+                        continue
+                    helpers[name] = body_code[m.start() : bclose + 1]
+                else:
+                    end = _scan_expr_end_tokens(tokens, token_starts, ws, len(body_code))
+                    helpers[name] = body_code[m.start() : end]
+    for m in LOCAL_CONST_WRAP_HEAD_RE.finditer(masked):
+        name = m.group(1)
+        if name in helpers:
+            continue
+        pos = _skip_ws(masked, m.end())
+        if pos < len(masked) and masked[pos] == "<":
+            after_gen = _skip_balanced_generic(masked, pos)
+            if after_gen == -1:
+                continue
+            pos = _skip_ws(masked, after_gen)
+        if pos < len(masked) and masked[pos] == "(":
+            pclose = _find_matching_delim(body_code, pos, "(", ")", masked=masked)
+            if pclose != -1:
+                helpers[name] = body_code[m.start() : pclose + 1]
+    return helpers
+
+
+def _extract_handler_blocks(
+    body_code: str,
+    export_bindings: dict[str, str],
+    helpers: dict[str, str],
+    masked_body: str | None = None,
+    tokens: list[_Token] | None = None,
+    token_starts: list[int] | None = None,
+) -> dict[str, str]:
+    """Slice each exported HTTP method declaration in a route file (regex-safe)."""
+    blocks: dict[str, str] = {}
+    if masked_body is None or tokens is None or token_starts is None:
+        masked, tokens, token_starts = tokenize_ts_masked(body_code)
+    else:
+        masked = masked_body
+    matches = list(EXPORT_METHOD_RE.finditer(masked))
+    for i, m in enumerate(matches):
+        method = m.group(1) or m.group(2)
+        start = m.start()
+        next_start = matches[i + 1].start() if i + 1 < len(matches) else len(body_code)
+        if m.group(1):
+            popen = masked.find("(", m.end() - 1)
+            if popen != -1 and popen < next_start:
+                pclose = _find_matching_delim(body_code, popen, "(", ")", masked=masked)
+                if pclose != -1:
+                    bopen = _skip_return_type_to_body_brace(body_code, pclose + 1, masked=masked)
+                    if bopen != -1 and bopen < next_start:
+                        bclose = _find_matching_brace(body_code, bopen, masked=masked)
+                        if bclose != -1:
+                            blocks[method] = body_code[start : bclose + 1]
+                            continue
+        else:
+            rhs = _skip_ws(body_code, m.end())
+            if rhs < next_start:
+                end = _scan_expr_end_tokens(tokens, token_starts, rhs, next_start)
+                blocks[method] = body_code[start:end]
+                continue
+        blocks[method] = body_code[start:next_start]
+    # Named export bindings: `export { read as GET, remove as DELETE }`
+    for method, local_name in export_bindings.items():
+        if method not in blocks and local_name in helpers:
+            blocks[method] = helpers[local_name]
+    return blocks
+
+
+def _resolve_relative_route(rel_file: str, spec: str) -> str | None:
+    base_dir = Path(rel_file).parent
+    spec_clean = re.sub(r"\.[cm]?[jt]sx?$", "", spec)
+    norm = os.path.normpath((base_dir / spec_clean).as_posix()).replace("\\", "/")
+    if norm.startswith("..") or "/.." in norm:
+        return None
+    return norm
+
+
+def _extract_delegations(rel: str, code: str, methods: list[str]) -> dict[str, tuple[str, str]]:
+    """Map exported method -> (target_route_stem, target_method) for re-exported route aliases."""
+    aliases: dict[str, tuple[str, str]] = {}
+    imp_matches = list(IMPORT_ROUTE_ALIAS_RE.finditer(code))
+    exp_matches = list(EXPORT_REEXPORT_ROUTE_RE.finditer(code))
+    masked_code: str | None = None
+    if imp_matches or exp_matches:
+        masked_code = mask_ts_string_literals(code)
+    for m in imp_matches:
+        if masked_code is not None and masked_code[m.start() : m.start() + 6] != "import":
+            continue
+        target = _resolve_relative_route(rel, m.group(2))
+        if not target:
+            continue
+        for item in m.group(1).split(","):
+            tok = item.strip()
+            if not tok or tok.startswith("type "):
+                continue
+            if " as " in tok:
+                orig, local = [x.strip() for x in tok.split(" as ", 1)]
+            else:
+                orig = local = tok
+            if orig in HTTP_METHODS:
+                aliases[local] = (target, orig)
+    delegations: dict[str, tuple[str, str]] = {}
+    for m in exp_matches:
+        if masked_code is not None and masked_code[m.start() : m.start() + 6] != "export":
+            continue
+        target = _resolve_relative_route(rel, m.group(2))
+        if not target:
+            continue
+        for item in m.group(1).split(","):
+            tok = item.strip()
+            if not tok or tok.startswith("type "):
+                continue
+            if " as " in tok:
+                orig, exp_name = [x.strip() for x in tok.split(" as ", 1)]
+            else:
+                orig = exp_name = tok
+            if exp_name in HTTP_METHODS and orig in HTTP_METHODS:
+                delegations[exp_name] = (target, orig)
+    # Match `export const POST = reconPOST;`
+    for method in methods:
+        if method in delegations:
+            continue
+        dm_src = masked_code if masked_code is not None else code
+        dm = re.search(rf"\bexport\s+const\s+{method}\s*(?::[^=\n]+)?=\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:;|$)", dm_src, re.M)
+        if dm and dm.group(1) in aliases:
+            delegations[method] = aliases[dm.group(1)]
+    return delegations
+
+
+def _route_url_from_rel(rel: str) -> str:
+    p = rel.replace("\\", "/")
+    idx = p.find("/api/")
+    if idx == -1:
+        return p
+    sub = p[idx:]
+    sub = re.sub(r"/route\.(ts|tsx|js|jsx|mjs|cjs)$", "", sub)
+    parts = [seg for seg in sub.split("/") if seg and not (seg.startswith("(") and seg.endswith(")"))]
+    return "/" + "/".join(parts)
+
+
+def _extract_exports(code: str) -> list[str]:
+    names: set[str] = set()
+    for m in EXPORT_FN_RE.finditer(code):
+        names.add(m.group(1))
+    for m in EXPORT_CONST_RE.finditer(code):
+        names.add(m.group(1))
+    for m in EXPORT_BRACE_RE.finditer(code):
+        for item in m.group(1).split(","):
+            tok = item.strip()
+            if not tok or tok.startswith("type "):
+                continue
+            if " as " in tok:
+                names.add(tok.split(" as ", 1)[1].strip())
+            else:
+                names.add(tok)
+    return sorted(names)
+
+
+def analyze_file(rel: str, src: str, is_api_route: bool) -> dict | None:
+    if not is_api_route and "use server" not in src:
+        return None
+    code = strip_ts_comments(src)
+    is_server_action = (not is_api_route) and bool(USE_SERVER_RE.match(code))
+    if not is_api_route and not is_server_action:
+        return None
+    body_code = IMPORT_STMT_RE.sub("", code) if "import" in code else code
+    masked_body, body_tokens, body_token_starts = tokenize_ts_masked(body_code)
+    exports = _extract_exports(masked_body)
+    methods = [m for m in HTTP_METHODS if m in exports] if is_api_route else []
+    export_bindings = _extract_named_export_bindings(masked_body) if is_api_route else {}
+    delegations = _extract_delegations(rel, code, methods) if is_api_route else {}
+    if delegations:
+        delegations = {m: (t, tm) for m, (t, tm) in delegations.items() if not _match_cleanroom(t)}
+
+    guards, origin_guards, def_specs = _scan_direct_guards(body_code)
+
+    method_auth: dict[str, dict] = {}
+    has_unguarded_method = False
+    unguarded_methods: list[str] = []
+    if is_api_route and methods:
+        helpers = _extract_local_helpers(
+            body_code, masked_body=masked_body, tokens=body_tokens, token_starts=body_token_starts
+        )
+        helper_name_set = set(helpers.keys())
+        helper_guards: dict[str, list[str]] = {}
+        helper_refs: dict[str, set[str]] = {}
+        for hname, hbody in helpers.items():
+            hg, _, _ = _scan_direct_guards(hbody)
+            helper_guards[hname] = hg
+            helper_refs[hname] = _collect_free_helper_refs(
+                hbody, helper_name_set, skip_outer_decl=True, exclude_name=hname
+            )
+        # Propagate local helper -> local helper guards (bounded depth 4)
+        for _ in range(4):
+            changed = False
+            for hname in helpers:
+                cur = list(helper_guards[hname])
+                for callee in helper_refs[hname]:
+                    for cg in helper_guards.get(callee, ()):
+                        if cg not in cur:
+                            cur.append(cg)
+                            changed = True
+                helper_guards[hname] = cur
+            if not changed:
+                break
+
+        blocks = _extract_handler_blocks(
+            body_code,
+            export_bindings,
+            helpers,
+            masked_body=masked_body,
+            tokens=body_tokens,
+            token_starts=body_token_starts,
+        )
+        for method in methods:
+            if method in delegations:
+                mg: list[str] = []
+                mc = "delegated"
+            elif method in blocks:
+                mg, _, _ = _scan_direct_guards(blocks[method])
+                for callee in _collect_free_helper_refs(blocks[method], helper_name_set, skip_outer_decl=True):
+                    for cg in helper_guards.get(callee, ()):
+                        if cg not in mg:
+                            mg.append(cg)
+                mg = list(dict.fromkeys(mg))
+                mc = _classify_guards(mg)
+            else:
+                mg = []
+                mc = "public-or-unclassified"
+            method_auth[method] = {"auth_class": mc, "auth_guards": mg}
+
+        resolved_non_delegated = [m for m in methods if method_auth[m]["auth_class"] != "delegated"]
+        if len(resolved_non_delegated) >= 2:
+            unguarded_methods = [m for m in resolved_non_delegated if method_auth[m]["auth_class"] == "public-or-unclassified"]
+            if unguarded_methods and len(unguarded_methods) < len(resolved_non_delegated):
+                has_unguarded_method = True
+
+    db_clients: list[str] = [m.group(1) for m in SESSION_CLIENTS_RE.finditer(masked_body)]
+    sr_hits = [m.group(1) for m in SERVICE_ROLE_CLIENTS_RE.finditer(masked_body)]
+    for sp in def_specs:
+        client_kind = sp.get("client", "session")
+        if client_kind == "session" and "createClientTyped" not in db_clients:
+            db_clients.append("createClientTyped(via defineApiRoute)")
+        elif client_kind in ("admin", "service", "service_role", "service-role"):
+            sr_hits.append(f"defineApiRoute:client={client_kind}")
+    uses_service_role = bool(sr_hits)
+    db_clients.extend(sr_hits)
+
+    rate_limited = bool(RATE_LIMIT_CALL_RE.search(masked_body)) or any(
+        sp.get("rateLimit") not in (None, False, "false")
+        or sp.get("rateBudget") not in (None, False, "false")
+        for sp in def_specs
+    )
+    # Match .rpc('name') and .from('name') only where .rpc/.from itself is outside strings/comments
+    rpcs = sorted({
+        m.group(1)
+        for m in RPC_CALL_RE.finditer(body_code)
+        if masked_body[m.start() : m.start() + 4] == ".rpc"
+    })
+    tables = sorted({
+        m.group(1)
+        for m in FROM_CALL_RE.finditer(body_code)
+        if masked_body[m.start() : m.start() + 5] == ".from"
+    })
+
+    if is_api_route and method_auth:
+        classes = {method_auth[m]["auth_class"] for m in methods}
+        if "cron-or-token" in classes:
+            auth_class = "cron-or-token"
+        elif "session-rbac" in classes:
+            auth_class = "session-rbac"
+        elif "public-explicit" in classes:
+            auth_class = "public-explicit"
+        else:
+            auth_class = "public-or-unclassified"
+    else:
+        auth_class = _classify_guards(guards)
+
+    rec: dict = {
+        "kind": "api-route" if is_api_route else "server-action",
+        "route": _route_url_from_rel(rel) if is_api_route else f"action:{rel}",
+        "file": rel,
+        "methods": methods,
+        "exported_actions": [] if is_api_route else exports,
+        "auth_class": auth_class,
+        "auth_guards": guards,
+        "origin_guards": origin_guards,
+        "define_api_route": def_specs,
+        "method_auth": method_auth,
+        "has_unguarded_method": has_unguarded_method,
+        "unguarded_methods": unguarded_methods,
+        "rate_limited": rate_limited,
+        "db_clients": list(dict.fromkeys(db_clients)),
+        "uses_service_role": uses_service_role,
+        "rpcs": rpcs,
+        "tables": tables,
+    }
+    if delegations:
+        rec["_delegations"] = {m: [t, tm] for m, (t, tm) in delegations.items()}
+        rec["delegates_to"] = sorted({t for t, _ in delegations.values()})
+    return rec
+
+
+def _resolve_delegations(entries: list[dict]) -> None:
+    """Resolve re-exported route aliases (e.g. eye/snap -> eye/recon) across entries.
+
+    Never copies sibling-method guards from target and never stores `delegated:*`
+    provenance inside `auth_guards`, so unguarded or cyclic delegates stay
+    `public-or-unclassified`.
+    """
+    by_stem: dict[str, dict] = {}
+    for e in entries:
+        if e["kind"] != "api-route":
+            continue
+        stem = re.sub(r"\.[cm]?[jt]sx?$", "", e["file"])
+        by_stem[stem] = e
+
+    for _ in range(5):
+        changed = False
+        for e in entries:
+            delegs = e.get("_delegations")
+            if not delegs:
+                continue
+            provenance: list[str] = list(e.get("delegated_from", []))
+            for method, (target_stem, target_method) in delegs.items():
+                prov_tag = f"{target_stem}:{target_method}"
+                if prov_tag not in provenance:
+                    provenance.append(prov_tag)
+                tgt = by_stem.get(target_stem)
+                if not tgt:
+                    continue
+                tgt_ma = tgt.get("method_auth", {}).get(target_method)
+                if tgt_ma and tgt_ma["auth_class"] != "delegated":
+                    real_guards = [g for g in tgt_ma["auth_guards"] if not g.startswith("delegated:")]
+                    new_cls = _classify_guards(real_guards)
+                    cur_ma = e["method_auth"].get(method)
+                    if not cur_ma or cur_ma["auth_class"] != new_cls or cur_ma["auth_guards"] != real_guards:
+                        e["method_auth"][method] = {"auth_class": new_cls, "auth_guards": real_guards}
+                        changed = True
+                    for g in real_guards:
+                        if g not in e["auth_guards"]:
+                            e["auth_guards"].append(g)
+                            changed = True
+                if tgt.get("uses_service_role") and not e["uses_service_role"]:
+                    e["uses_service_role"] = True
+                    changed = True
+            if provenance:
+                e["delegated_from"] = provenance
+            methods = e["methods"]
+            if methods and e.get("method_auth"):
+                # Unresolved cycles or missing targets count as public-or-unclassified
+                classes = {
+                    ("public-or-unclassified" if e["method_auth"].get(m, {}).get("auth_class") == "delegated"
+                     else e["method_auth"].get(m, {}).get("auth_class", "public-or-unclassified"))
+                    for m in methods
+                }
+                if "cron-or-token" in classes:
+                    new_agg = "cron-or-token"
+                elif "session-rbac" in classes:
+                    new_agg = "session-rbac"
+                elif "public-explicit" in classes:
+                    new_agg = "public-explicit"
+                else:
+                    new_agg = "public-or-unclassified"
+                if new_agg != e["auth_class"]:
+                    e["auth_class"] = new_agg
+                    changed = True
+                um = [
+                    m for m in methods
+                    if e["method_auth"].get(m, {}).get("auth_class", "public-or-unclassified") in ("public-or-unclassified", "delegated")
+                ]
+                hum = bool(len(methods) >= 2 and um and len(um) < len(methods))
+                if um != e["unguarded_methods"] or hum != e["has_unguarded_method"]:
+                    e["unguarded_methods"] = um
+                    e["has_unguarded_method"] = hum
+                    changed = True
+        if not changed:
+            break
+    # Finalize any still-unresolved cyclic delegations as public-or-unclassified
+    for e in entries:
+        e.pop("_delegations", None)
+        if e.get("method_auth"):
+            for m, info in list(e["method_auth"].items()):
+                if info.get("auth_class") == "delegated":
+                    e["method_auth"][m] = {"auth_class": "public-or-unclassified", "auth_guards": []}
+            if e["auth_class"] == "delegated":
+                e["auth_class"] = "public-or-unclassified"
+
+
+def _candidate_cache_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        _check_path_cleanroom(xdg, "env:XDG_RUNTIME_DIR")
+        xdg_p = Path(xdg)
+        if xdg_p.is_symlink():
+            _check_path_cleanroom(os.readlink(xdg_p), "env:XDG_RUNTIME_DIR_link")
+        else:
+            d = xdg_p / "route-auth-map"
+            hit = _match_cleanroom(str(d))
+            if hit:
+                _refuse(f"cache_dir matched {hit!r}")
+            dirs.append(d)
+    tmp_fallback = Path(f"/tmp/route-auth-map-{os.getuid()}")
+    hit = _match_cleanroom(str(tmp_fallback))
+    if hit:
+        _refuse(f"cache_dir matched {hit!r}")
+    if tmp_fallback not in dirs:
+        dirs.append(tmp_fallback)
+    return dirs
+
+
+def _cache_limits() -> tuple[int, int, int]:
+    def _env_int(name: str, default: int, minimum: int) -> int:
+        try:
+            return max(minimum, int(os.environ.get(name, str(default))))
+        except ValueError:
+            return default
+    return (
+        _env_int("ROUTE_AUTH_MAP_CACHE_TTL_S", 7200, 0),
+        _env_int("ROUTE_AUTH_MAP_CACHE_MAX_FILES", 8, 1),
+        _env_int("ROUTE_AUTH_MAP_CACHE_MAX_BYTES", DEFAULT_COMBINED_MAX_BYTES, 1),
+    )
+
+
+def _evict_cache_dir(
+    dfd: int,
+    keep_name: str | None,
+    ttl_s: int,
+    max_files: int,
+    max_bytes: int,
+) -> tuple[int, int]:
+    """Bounded TTL + count + byte-cap LRU eviction plus stale .*.tmp reaping.
+
+    Returns (removed_count, remaining_bytes).
+    """
+    removed = 0
+    remaining_bytes = 0
+    try:
+        now_s = time.time()
+        keep_bytes = 0
+        entries: list[tuple[float, str, int]] = []
+        with os.scandir(dfd) as it:
+            for ent in it:
+                if ent.name.startswith(".") and ent.name.endswith(".tmp"):
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode) and (now_s - st.st_mtime) > STALE_TMP_AGE_S:
+                            os.unlink(ent.name, dir_fd=dfd)
+                            removed += 1
+                    except OSError:
+                        pass
+                    continue
+                if not ent.name.endswith(".json"):
+                    continue
+                try:
+                    st = ent.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                except OSError:
+                    continue
+                if keep_name is not None and ent.name == keep_name:
+                    keep_bytes += st.st_size
+                    continue
+                if ttl_s > 0 and (now_s - st.st_mtime) > ttl_s:
+                    try:
+                        os.unlink(ent.name, dir_fd=dfd)
+                        removed += 1
+                    except OSError:
+                        # Keep failed TTL deletion in byte accounting so cap stays honest.
+                        entries.append((st.st_mtime, ent.name, st.st_size))
+                else:
+                    entries.append((st.st_mtime, ent.name, st.st_size))
+        allowed_files = max(0, max_files - (1 if keep_name is not None else 0))
+        total_bytes = keep_bytes + sum(sz for _, _, sz in entries)
+        entries.sort(key=lambda x: x[0])
+        while entries and (len(entries) > allowed_files or total_bytes > max_bytes):
+            _, old_name, old_sz = entries.pop(0)
+            try:
+                os.unlink(old_name, dir_fd=dfd)
+                total_bytes -= old_sz
+                removed += 1
+            except OSError:
+                continue
+        remaining_bytes = total_bytes
+    except OSError:
+        pass
+    return removed, remaining_bytes
+
+
+def _cache_dir() -> Path | None:
+    dirs = _candidate_cache_dirs()
+    return dirs[0] if dirs else None
+
+
+def _open_verified_dir(cdir: Path, create: bool) -> int | None:
+    if cdir.is_symlink():
+        try:
+            _check_path_cleanroom(os.readlink(cdir), "cache_dir_link")
+        except OSError:
+            pass
+        return None
+    if create:
+        try:
+            cdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError:
+            return None
+    if not os.path.lexists(cdir) or cdir.is_symlink():
+        return None
+    try:
+        fd = os.open(str(cdir), os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid():
+            os.close(fd)
+            return None
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            if not create:
+                os.close(fd)
+                return None
+            os.fchmod(fd, 0o700)
+            st = os.fstat(fd)
+            if st.st_uid != os.getuid() or (stat.S_IMODE(st.st_mode) & 0o077):
+                os.close(fd)
+                return None
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _open_private_cache_dir(create: bool) -> int | None:
+    cdir = _cache_dir()
+    if cdir is None:
+        return None
+    return _open_verified_dir(cdir, create=create)
+
+
+def _git_head(root: Path) -> str:
+    try:
+        r = subprocess.run(
+            _git_cmd(root, ["rev-parse", "--short=12", "HEAD"]),
+            env=_sanitized_git_env(),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _cache_key(root: Path) -> str:
+    return hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16] + ".json"
+
+
+def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list[dict]]:
+    candidates: list[tuple[str, Path, bool]] = []
+    read_errors: list[dict] = []
+    root_res = root.resolve()
+    bases: list[Path] = []
+    for name in ("src", "app"):
+        b = root_res / name
+        if not os.path.lexists(b):
+            continue
+        try:
+            st = os.lstat(b)
+        except OSError as exc:
+            read_errors.append({"file": name, "error": str(exc)})
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                tgt = os.readlink(b)
+                _check_path_cleanroom(tgt, f"search_root_link:{name}")
+                _check_path_cleanroom(str(b.resolve()), f"search_root_resolved:{name}")
+            except OSError as exc:
+                read_errors.append({"file": name, "error": str(exc)})
+                continue
+            read_errors.append({"file": name, "error": "refusing symlinked search root"})
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            read_errors.append({"file": name, "error": "non-directory search root"})
+            continue
+        try:
+            b_res = b.resolve()
+        except OSError as exc:
+            read_errors.append({"file": name, "error": str(exc)})
+            continue
+        if b_res != root_res and not str(b_res).startswith(str(root_res) + os.sep):
+            read_errors.append({"file": name, "error": "search root escapes repository"})
+            continue
+        bases.append(b)
+    if not bases:
+        return [], read_errors
+
+    seen: set[str] = set()
+    for base in bases:
+        for dirpath, dirnames, filenames in os.walk(
+            base,
+            followlinks=False,
+            onerror=lambda e: read_errors.append({"file": str(getattr(e, "filename", "")), "error": str(e)}),
+        ):
+            dp = Path(dirpath)
+            pruned: list[str] = []
+            for dn in sorted(dirnames):
+                sub = dp / dn
+                try:
+                    dst = os.lstat(sub)
+                except OSError as exc:
+                    if dn not in PRUNE_DIRS:
+                        read_errors.append({"file": sub.relative_to(root_res).as_posix(), "error": str(exc)})
+                    continue
+                if stat.S_ISLNK(dst.st_mode):
+                    rel_d = sub.relative_to(root_res).as_posix()
+                    try:
+                        tgt = os.readlink(sub)
+                        _check_path_cleanroom(tgt, f"symlink_dir:{rel_d}")
+                        _check_path_cleanroom(str(sub.resolve()), f"symlink_dir_resolved:{rel_d}")
+                    except OSError as exc:
+                        if dn not in PRUNE_DIRS:
+                            read_errors.append({"file": rel_d, "error": str(exc)})
+                        continue
+                    if dn not in PRUNE_DIRS:
+                        read_errors.append({"file": rel_d, "error": "skipped symlink directory"})
+                    continue
+                if dn in PRUNE_DIRS:
+                    continue
+                rel_d = sub.relative_to(root_res).as_posix()
+                if _match_cleanroom(rel_d):
+                    continue
+                pruned.append(dn)
+            dirnames[:] = pruned
+            for fn in sorted(filenames):
+                is_candidate_code = fn.endswith(CODE_EXTS) and not TEST_FILE_RE.search(fn)
+                fp = dp / fn
+                rel = fp.relative_to(root_res).as_posix()
+                if not is_candidate_code:
+                    try:
+                        fst_nc = os.lstat(fp)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(fst_nc.st_mode):
+                        try:
+                            tgt = os.readlink(fp)
+                            _check_path_cleanroom(tgt, f"symlink_file:{rel}")
+                            _check_path_cleanroom(str(fp.resolve()), f"symlink_file_resolved:{rel}")
+                        except OSError:
+                            pass
+                    continue
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                try:
+                    fst = os.lstat(fp)
+                except OSError as exc:
+                    read_errors.append({"file": rel, "error": str(exc)})
+                    continue
+                if stat.S_ISLNK(fst.st_mode):
+                    try:
+                        tgt = os.readlink(fp)
+                        _check_path_cleanroom(tgt, f"symlink_file:{rel}")
+                        _check_path_cleanroom(str(fp.resolve()), f"symlink_file_resolved:{rel}")
+                    except OSError as exc:
+                        read_errors.append({"file": rel, "error": str(exc)})
+                        continue
+                    read_errors.append({"file": rel, "error": "skipped symlink file"})
+                    continue
+                if _match_cleanroom(rel):
+                    continue
+                is_api = (rel.startswith("src/app/api/") or rel.startswith("app/api/")) and bool(ROUTE_FILE_RE.fullmatch(fn))
+                candidates.append((rel, fp, is_api))
+    return candidates, read_errors
+
+
+def _fingerprint(root: Path, git_head: str, candidates: list[tuple[str, Path, bool]]) -> tuple[str, list[dict]]:
+    h = hashlib.sha256()
+    h.update(f"v{CACHE_VERSION}|{git_head}\n".encode("utf-8"))
+    errs: list[dict] = []
+    for rel, fp, is_api in candidates:
+        try:
+            st = os.lstat(fp)
+            if not stat.S_ISREG(st.st_mode):
+                errs.append({"file": rel, "error": "non-regular entry"})
+                continue
+            readable = 1 if os.access(fp, os.R_OK) else 0
+            h.update(
+                f"{rel}|{int(is_api)}|{st.st_mtime_ns}|{st.st_ctime_ns}|{st.st_size}|{stat.S_IMODE(st.st_mode)}|{st.st_uid}|{st.st_gid}|{readable}\n".encode("utf-8")
+            )
+        except OSError as exc:
+            errs.append({"file": rel, "error": str(exc)})
+    return h.hexdigest(), errs
+
+
+def _is_valid_cache_obj(cached: object, root_res: Path, fp: str) -> bool:
+    if not isinstance(cached, dict):
+        return False
+    if (
+        cached.get("version") != CACHE_VERSION
+        or cached.get("root") != str(root_res)
+        or not isinstance(cached.get("git_head"), str)
+        or cached.get("fingerprint") != fp
+        or cached.get("incomplete") is not False
+        or not isinstance(cached.get("entries"), list)
+        or not isinstance(cached.get("read_errors"), list)
+        or not isinstance(cached.get("build_ms"), (int, float))
+    ):
+        return False
+    for k in REQUIRED_INT_KEYS:
+        if type(cached.get(k)) is not int:
+            return False
+    for entry in cached["entries"]:
+        if not isinstance(entry, dict) or not all(k in entry for k in REQUIRED_ENTRY_KEYS):
+            return False
+        for sk in ("kind", "route", "file", "auth_class"):
+            if not isinstance(entry[sk], str):
+                return False
+        for bk in ("rate_limited", "uses_service_role"):
+            if type(entry[bk]) is not bool:
+                return False
+        for lk in ("methods", "exported_actions", "auth_guards", "rpcs", "tables"):
+            val = entry[lk]
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                return False
+        if "db_clients" in entry:
+            dbc = entry["db_clients"]
+            if not isinstance(dbc, list) or not all(isinstance(x, str) for x in dbc):
+                return False
+        if "define_api_route" in entry:
+            dar = entry["define_api_route"]
+            if not isinstance(dar, list) or not all(isinstance(x, dict) for x in dar):
+                return False
+        if "origin_guards" in entry:
+            og = entry["origin_guards"]
+            if not isinstance(og, list) or not all(isinstance(x, str) for x in og):
+                return False
+        if "method_auth" in entry and not isinstance(entry["method_auth"], dict):
+            return False
+        if "has_unguarded_method" in entry and type(entry["has_unguarded_method"]) is not bool:
+            return False
+        if "unguarded_methods" in entry:
+            um = entry["unguarded_methods"]
+            if not isinstance(um, list) or not all(isinstance(x, str) for x in um):
+                return False
+    return True
+
+
+def _load_or_build(root: Path, force_rebuild: bool = False, no_cache: bool = False) -> tuple[dict, bool]:
+    t0 = time.monotonic()
+    root_res = root.resolve()
+    git_head = _git_head(root_res)
+    candidates, disc_errors = _discover_candidates(root_res)
+    fp, fp_errors = _fingerprint(root_res, git_head, candidates)
+    ck = _cache_key(root_res)
+
+    if not no_cache and not force_rebuild and not disc_errors and not fp_errors:
+        cfd = _open_private_cache_dir(create=False)
+        if cfd is not None:
+            try:
+                raw_fd = os.open(
+                    ck,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                    dir_fd=cfd,
+                )
+                try:
+                    st = os.fstat(raw_fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                        cached = None
+                    else:
+                        with os.fdopen(raw_fd, "r", encoding="utf-8") as fh:
+                            raw_fd = -1
+                            cached = json.loads(fh.read())
+                except Exception:
+                    cached = None
+                finally:
+                    if raw_fd >= 0:
+                        os.close(raw_fd)
+                if _is_valid_cache_obj(cached, root_res, fp):
+                    try:
+                        os.utime(ck, dir_fd=cfd, follow_symlinks=False)
+                    except OSError:
+                        pass
+                    return cached, True  # type: ignore[return-value]
+            except OSError:
+                pass
+            finally:
+                os.close(cfd)
+
+    entries: list[dict] = []
+    read_errors: list[dict] = list(disc_errors) + list(fp_errors)
+    for rel, fp_path, is_api in candidates:
+        try:
+            src = _read_regular_nonblock(fp_path)
+        except OSError as exc:
+            read_errors.append({"file": rel, "error": str(exc)})
+            continue
+        rec = analyze_file(rel, src, is_api_route=is_api)
+        if rec is not None:
+            entries.append(rec)
+
+    _resolve_delegations(entries)
+    entries.sort(key=lambda r: (0 if r["kind"] == "api-route" else 1, r["route"], r["file"]))
+    incomplete = bool(read_errors)
+    build_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    idx = {
+        "ok": True,
+        "version": CACHE_VERSION,
+        "root": str(root_res),
+        "git_head": git_head,
+        "fingerprint": fp,
+        "incomplete": incomplete,
+        "read_errors": read_errors,
+        "api_route_count": sum(1 for e in entries if e["kind"] == "api-route"),
+        "server_action_count": sum(1 for e in entries if e["kind"] == "server-action"),
+        "service_role_count": sum(1 for e in entries if e["uses_service_role"]),
+        "unclassified_count": sum(1 for e in entries if e["auth_class"] == "public-or-unclassified"),
+        "unguarded_method_count": sum(1 for e in entries if e.get("has_unguarded_method")),
+        "public_explicit_count": sum(1 for e in entries if e["auth_class"] == "public-explicit"),
+        "session_rbac_count": sum(1 for e in entries if e["auth_class"] == "session-rbac"),
+        "cron_or_token_count": sum(1 for e in entries if e["auth_class"] == "cron-or-token"),
+        "build_ms": build_ms,
+        "entries": entries,
+    }
+    if not no_cache and not incomplete:
+        payload_bytes = json.dumps(idx).encode("utf-8")
+        ttl_s, max_files, max_bytes = _cache_limits()
+        cfd = _open_private_cache_dir(create=True) if len(payload_bytes) <= max_bytes else None
+        if cfd is not None:
+            tmp_name = f".{ck}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                tfd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                    dir_fd=cfd,
+                )
+                try:
+                    with os.fdopen(tfd, "wb") as fh:
+                        tfd = -1
+                        fh.write(payload_bytes)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                except Exception:
+                    if tfd >= 0:
+                        os.close(tfd)
+                    try:
+                        os.unlink(tmp_name, dir_fd=cfd)
+                    except OSError:
+                        pass
+                    raise
+                os.replace(tmp_name, ck, src_dir_fd=cfd, dst_dir_fd=cfd)
+                _, active_bytes = _evict_cache_dir(cfd, keep_name=ck, ttl_s=ttl_s, max_files=max_files, max_bytes=max_bytes)
+                active_st = os.fstat(cfd)
+                active_id = (active_st.st_dev, active_st.st_ino)
+                remaining_budget = max(0, max_bytes - active_bytes)
+                for other_d in _candidate_cache_dirs():
+                    odfd = _open_verified_dir(other_d, create=False)
+                    if odfd is None:
+                        continue
+                    try:
+                        other_st = os.fstat(odfd)
+                        if (other_st.st_dev, other_st.st_ino) == active_id:
+                            continue
+                        _, other_bytes = _evict_cache_dir(
+                            odfd,
+                            keep_name=None,
+                            ttl_s=ttl_s,
+                            max_files=max_files,
+                            max_bytes=remaining_budget,
+                        )
+                        remaining_budget = max(0, remaining_budget - other_bytes)
+                    finally:
+                        os.close(odfd)
+            except OSError:
+                try:
+                    os.unlink(tmp_name, dir_fd=cfd)
+                except OSError:
+                    pass
+            finally:
+                os.close(cfd)
+    return idx, False
+
+
+def _fmt_entry(e: dict) -> str:
+    m = ",".join(e["methods"]) if e["methods"] else f"actions:{len(e['exported_actions'])}"
+    sr = " [SERVICE_ROLE]" if e["uses_service_role"] else ""
+    rl = " [RL]" if e["rate_limited"] else ""
+    um = f" [UNGUARDED:{','.join(e['unguarded_methods'])}]" if e.get("has_unguarded_method") else ""
+    guards = ",".join(e["auth_guards"][:4]) or "none"
+    rpcs = ",".join(e["rpcs"][:4])
+    tbls = ",".join(e["tables"][:4])
+    extras = []
+    if rpcs:
+        extras.append(f"rpcs={rpcs}")
+    if tbls:
+        extras.append(f"tables={tbls}")
+    ext_s = (" | " + " ".join(extras)) if extras else ""
+    return f"  [{e['auth_class']}]{sr}{rl}{um} {e['route']} ({m}) guards={guards} ({e['file']}){ext_s}"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Stateless Next.js route/action -> auth/client -> RPC/table map (v2)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("route", "rpc", "table"):
+        sp = sub.add_parser(name)
+        sp.add_argument("target")
+        sp.add_argument("--root", default=os.environ.get("TSGO_LSP_ROOT") or os.getcwd())
+        sp.add_argument("--json", action="store_true")
+        sp.add_argument("--no-cache", action="store_true")
+    sa = sub.add_parser("audit")
+    sa.add_argument("--unclassified", action="store_true")
+    sa.add_argument("--service-role", action="store_true")
+    sa.add_argument("--cron", action="store_true")
+    sa.add_argument("--root", default=os.environ.get("TSGO_LSP_ROOT") or os.getcwd())
+    sa.add_argument("--json", action="store_true")
+    sa.add_argument("--no-cache", action="store_true")
+    for name in ("status", "rebuild"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--root", default=os.environ.get("TSGO_LSP_ROOT") or os.getcwd())
+        sp.add_argument("--json", action="store_true")
+        sp.add_argument("--no-cache", action="store_true")
+    args = ap.parse_args()
+
+    no_cache = bool(args.no_cache or os.environ.get("ROUTE_AUTH_MAP_NO_CACHE") == "1")
+    raw_root = args.root
+    check_cleanroom(raw_root=raw_root)
+    root = Path(raw_root)
+    check_cleanroom(root=root, raw_root=raw_root)
+    if not root.is_dir():
+        sys.stderr.write(f"route-auth-map: root not found: {raw_root}\n")
+        return 1
+
+    idx, cache_hit = _load_or_build(root, force_rebuild=(args.cmd == "rebuild"), no_cache=no_cache)
+
+    if args.cmd in ("status", "rebuild"):
+        summary = {
+            "ok": True,
+            "version": CACHE_VERSION,
+            "root": idx["root"],
+            "git_head": idx["git_head"],
+            "cache_hit": cache_hit,
+            "incomplete": idx["incomplete"],
+            "read_errors": idx["read_errors"],
+            "api_route_count": idx["api_route_count"],
+            "server_action_count": idx["server_action_count"],
+            "service_role_count": idx["service_role_count"],
+            "unclassified_count": idx["unclassified_count"],
+            "unguarded_method_count": idx.get("unguarded_method_count", 0),
+            "public_explicit_count": idx.get("public_explicit_count", 0),
+            "session_rbac_count": idx.get("session_rbac_count", 0),
+            "cron_or_token_count": idx["cron_or_token_count"],
+            "build_ms": idx["build_ms"],
+        }
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        else:
+            print(
+                f"route-auth-map v{CACHE_VERSION} {idx['root']} (cache_hit={cache_hit}, incomplete={idx['incomplete']}, "
+                f"routes={idx['api_route_count']}, actions={idx['server_action_count']}, "
+                f"service_role={idx['service_role_count']}, session={idx.get('session_rbac_count', 0)}, "
+                f"cron={idx['cron_or_token_count']}, public_explicit={idx.get('public_explicit_count', 0)}, "
+                f"unclassified={idx['unclassified_count']}, unguarded_methods={idx.get('unguarded_method_count', 0)}, "
+                f"build_ms={idx['build_ms']})"
+            )
+        return 0
+
+    entries = idx["entries"]
+    if args.cmd == "route":
+        q = args.target.lower()
+        hits = [e for e in entries if q in e["route"].lower() or q in e["file"].lower()]
+    elif args.cmd == "rpc":
+        q = args.target.lower()
+        hits = [e for e in entries if any(r.lower() == q for r in e["rpcs"])]
+    elif args.cmd == "table":
+        q = args.target.lower()
+        hits = [e for e in entries if any(t.lower() == q for t in e["tables"])]
+    else:
+        hits = list(entries)
+        if args.unclassified:
+            hits = [e for e in hits if e["auth_class"] == "public-or-unclassified" or e.get("has_unguarded_method")]
+        if args.service_role:
+            hits = [e for e in hits if e["uses_service_role"]]
+        if args.cron:
+            hits = [e for e in hits if e["auth_class"] == "cron-or-token"]
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "version": CACHE_VERSION,
+                    "cache_hit": cache_hit,
+                    "incomplete": idx["incomplete"],
+                    "read_errors": idx["read_errors"],
+                    "count": len(hits),
+                    "items": hits,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print(f"Matches: {len(hits)} (cache_hit={cache_hit}, incomplete={idx['incomplete']})")
+    for e in hits[:40]:
+        print(_fmt_entry(e))
+    if len(hits) > 40:
+        print(f"  ... ({len(hits) - 40} more)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

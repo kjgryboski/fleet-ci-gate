@@ -5,16 +5,19 @@ FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809
 
 LABEL org.opencontainers.image.source="https://github.com/kjgryboski/fleet-ci-gate"
 
-RUN apk add --no-cache git chromium nss freetype harfbuzz ca-certificates ttf-freefont \
+RUN apk add --no-cache git python3 py3-markdown-it-py ripgrep chromium nss freetype harfbuzz ca-certificates ttf-freefont \
+ && git config --system safe.directory '*' \
  && corepack enable \
  && corepack prepare pnpm@12.30.1 --activate
 
 ENV CHROME_PATH=/usr/bin/chromium-browser \
     PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser \
     PUPPETEER_SKIP_DOWNLOAD=true \
-    PATH="/opt/fleet-ci-tools/node_modules/.bin:${PATH}"
+    PATH="/opt/fleet-ci-tools/bin:/opt/fleet-ci-tools/node_modules/.bin:${PATH}"
 
 WORKDIR /opt/fleet-ci-tools
+COPY bin/ /opt/fleet-ci-tools/bin/
+RUN chmod 0755 /opt/fleet-ci-tools/bin/*
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile --ignore-scripts \
  && chown -R node:node /opt/fleet-ci-tools
