@@ -26,3 +26,7 @@ jobs:
           node-version: "24.22.2"
       - name: Run admission gate and provenance verifier unit tests
         run: node --test deps-admission-gate.test.mjs npm-provenance-audit.test.mjs
+      - name: Install Python CommonMark parser for fleet-repo-map tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-markdown-it ripgrep
+      - name: Run fleet-ci-tools Python analyzer unit tests
+        run: python3 -m unittest discover -s fleet-ci-tools/tests -v
