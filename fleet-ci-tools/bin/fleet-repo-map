@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Deterministic, polyglot, zero-daemon repository map generator & manifest link verifier.
+"""Exit codes: 0=OK, 1=stale/missing map or broken manifest/index, 2=clean-room/invalid arg, 3=git operational error.
+
+Deterministic, polyglot, zero-daemon repository map generator & manifest link verifier.
 
 Uses `markdown-it-py` (CommonMark) for `docs/INDEX.md` local-link verification (fails closed if absent).
 
@@ -39,7 +41,7 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -497,10 +499,10 @@ def _walk_repo_files(
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             sys.stderr.write(f"fleet-repo-map: git ls-files failed ({type(exc).__name__})\n")
-            raise SystemExit(1)
+            raise SystemExit(3)
         if r.returncode != 0:
             sys.stderr.write(f"fleet-repo-map: git ls-files exited {r.returncode}\n")
-            raise SystemExit(1)
+            raise SystemExit(3)
         seen_tracked: set[str] = set()
         skip_worktree: set[str] = set()
         for raw in r.stdout.split(b"\x00"):
