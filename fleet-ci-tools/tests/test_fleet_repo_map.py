@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import gzip
+import importlib.machinery
+import importlib.util
 import json
 import time
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,7 +32,7 @@ class TestFleetRepoMap(unittest.TestCase):
     def test_version(self):
         r = self._run("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.4.0")
+        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.4.1")
 
     def test_cleanroom_exit_2(self):
         for tok in ("ledgercheck", "lcui", "fliff-kalshi-tracker"):
@@ -775,10 +779,10 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
             text=True,
         )
 
-    def test_version_is_1_0_1(self) -> None:
+    def test_version_exit_code(self) -> None:
         r = self._run("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("2.4.0", r.stdout)
+        self.assertIn("2.4.1", r.stdout)
 
     def test_git_ls_files_error_exits_3(self) -> None:
         import shutil, stat
@@ -2413,7 +2417,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
             self.assertIn("public.invoices", di["impacted_tables"])
             self.assertIn("security_definer_rpc", di["risk_flags"])
             self.assertIn("src/lib/billing/service.test.ts", di["affected_tests"])
-            self.assertIn("hz npx vitest run", di["hz_test_command"])
+            self.assertIn("hz --time 2m 'npx vitest run", di["hz_test_command"])
             r_bf = self._run("brief", "src/lib/billing/service.ts", "--root", str(root), "--no-cache", "--max-tokens", "600", env=env)
             self.assertEqual(r_bf.returncode, 0, r_bf.stderr)
             self.assertIn("# Brief: `demo-v22`", r_bf.stdout)
@@ -4769,6 +4773,452 @@ class MapsV24TopHalfAndSubcommandsTests(unittest.TestCase):
             env_cap = {"XDG_RUNTIME_DIR": str(xdg), "FLEET_REPO_MAP_STATE_DIR": str(state_dir), "FLEET_REPO_MAP_MAX_FILE_BYTES": "65536"}
             g_cap = json.loads(self._run_cli(["graph", "--root", str(root), "--live", "--json"], env_extra=env_cap).stdout)
             self.assertFalse(g_cap.get("hydrated_from_ci", False))
+
+
+class MapsV241Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("frm_v241", str(TOOL_PATH))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cls.mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.mod)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.root = self.tmp / "repo"
+        self.root.mkdir()
+        self.env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(("GIT_", "TSGO_LSP_", "ROUTE_AUTH_MAP_", "SQL_RPC_MAP_", "FLEET_REPO_MAP_"))
+            and k != "FLYWHEEL_BEAD"
+        }
+        self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", XDG_RUNTIME_DIR=str(self.tmp))
+
+    def _write(self, rel, contents=""):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents, encoding="utf-8")
+        return path
+
+    def _git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root, env=self.env, text=True).strip()
+
+    def _commit(self):
+        self._git("add", ".")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "fixture")
+        return self._git("rev-parse", "HEAD")
+
+    def _cli(self, *args, stdin=None, rc=0):
+        p = subprocess.run(
+            [sys.executable, str(TOOL_PATH), *args, "--root", str(self.root)],
+            cwd=self.tmp, env=self.env, input=stdin, capture_output=True, timeout=20,
+        )
+        self.assertEqual(p.returncode, rc, (args, p.stderr, p.stdout[:200]))
+        if rc:
+            self.assertEqual(p.stdout, b"")
+            self.assertNotIn(b"Traceback", p.stderr)
+            if rc == 2:
+                self.assertIn(b"refused", p.stderr.lower())
+        return p.stdout.decode()
+
+    def test_files_from_nul_lines_stdin_and_empty_diff(self):
+        paths = self.tmp / "changed paths"
+        for delim, source in ((b"\0", str(paths)), (b"\r\n", "-"), (b"\n", "changed paths"), (b"\0", "-")):
+            names = ["src/a b,test.test.ts", "lib/test_missing.py"]
+            if delim == b"\0":
+                names.append("dir/file\nname.test.js")
+            raw = delim.join(os.fsencode("././" + name) for name in names) + delim
+            paths.write_bytes(raw)
+            for cmd in ("diff-impact", "tests-for", "pack"):
+                with self.subTest(cmd=cmd, source=source, delim=delim):
+                    out = json.loads(self._cli(
+                        cmd, "--files-from", source, "--no-worktree-status", "--no-cache", "--json",
+                        stdin=raw if source == "-" else None,
+                    ))
+                    self.assertEqual(out["affected_tests"], sorted(names))
+                    if cmd != "tests-for":
+                        diff = out.get("diff_impact", out)
+                        self.assertEqual([f["file"] for f in diff["changed_files"]], names)
+        # An empty git diff is a valid list with zero records, never a request to run git.
+        empty = self._cli("--files-from", "-", "diff-impact", "--json", stdin=b"")
+        self.assertEqual(json.loads(empty)["changed_count"], 0)
+        single = self._cli("diff-impact", "--files-from=-", "--json", stdin=b"./deleted.ts")
+        self.assertEqual(json.loads(single)["changed_files"][0]["file"], "deleted.ts")
+
+    def test_files_from_rejects_bad_records_and_cleanroom_before_output(self):
+        for raw in (b"\n", b"\x00", b"a\0\0b\0", b"a\n\n", b".", b"./", b"../escape", b"a/../b",
+                    b"./C:/bad", b"a\\..\\b", b"/abs", b"//network/path", b"a//b"):
+            with self.subTest(raw=raw):
+                self._cli("diff-impact", "--files-from", "-", "--json", stdin=raw, rc=2)
+        paths = self.tmp / "input.z"
+        for token in self.mod.CLEANROOM_TOKENS:
+            raw = f"ok.ts\0dir/{token.upper()}-x.ts\0".encode()
+            paths.write_bytes(raw)
+            for cmd in ("diff-impact", "tests-for", "pack"):
+                self._cli(cmd, "--files-from", str(paths), "--no-worktree-status", "--json", rc=2)
+                self._cli(cmd, "--files-from", "-", "--json", stdin=raw.replace(b"\0", b"\n"), rc=2)
+                self._cli(cmd, "--files-from", str(self.tmp / f"list-{token}"), "--json", rc=2)
+
+    def test_files_from_refuses_symlinks_nonregular_and_unreadable_inputs(self):
+        token = next(iter(self.mod.CLEANROOM_TOKENS))
+        (self.tmp / "list").write_bytes(b"src/file.ts\0")
+        (self.tmp / "link").symlink_to("list")
+        (self.tmp / "bad-link").symlink_to(f"absent/{token}/list")
+        (self.tmp / "loop").symlink_to("loop")
+        (self.tmp / "dir-link").symlink_to(self.tmp, target_is_directory=True)
+        os.mkfifo(self.tmp / "fifo")
+        for name in ("link", "bad-link", "loop", "dir-link/list", "missing", "fifo", "repo", "repo/../list"):
+            with self.subTest(name=name):
+                self._cli("tests-for", "--files-from", name, "--cmd", rc=2)
+        if os.geteuid() != 0:
+            (self.tmp / "list").chmod(0)
+            self._cli("pack", "--files-from", "list", "--json", rc=2)
+        (self.root / "test_symlink.py").symlink_to(f"absent/{token}")
+        self._cli("diff-impact", "--files-from", "-", "--json", stdin=b"test_symlink.py", rc=2)
+
+    def _history(self):
+        self._git("init", "-q", "-b", "main")
+        old = self._write("before.txt", "common line\n" * 50)
+        base = self._commit()
+        self._git("branch", "base", base)
+        new = old.rename(self.root / "after.txt")
+        with new.open("a") as f:
+            f.write("added\n")
+        self._commit()
+        return base
+
+    def test_blobless_rename_and_shallow_diff_use_only_available_objects(self):
+        base = self._history()
+        self._git("config", "uploadpack.allowFilter", "true")
+        origin = self.root.as_uri()
+        blobless = self.tmp / "blobless"
+        shallow = self.tmp / "shallow"
+        self._git("clone", "-q", "--filter=blob:none", "--no-checkout", origin, str(blobless))
+        self._git("clone", "-q", "--depth=1", "--no-single-branch", origin, str(shallow))
+        self.root = blobless
+        # Disable access to the promisor even though it is just a local fixture.
+        self._git("remote", "set-url", "origin", (self.tmp / "offline").as_uri())
+        missing = self._git("rev-list", "--objects", "--all", "--missing=print")
+        self.assertIn("?", missing)
+        for checkout in (blobless, shallow):
+            self.root = checkout
+            out = self._cli("diff-impact", "--base", base, "--no-worktree-status", "--no-cache", "--json")
+            self.assertEqual([x["file"] for x in json.loads(out)["changed_files"]], ["after.txt", "before.txt"])
+            if self.root == blobless:
+                self.assertEqual(self._git("rev-list", "--objects", "--all", "--missing=print"), missing)
+            else:
+                self.assertEqual(self._git("rev-parse", "--is-shallow-repository"), "true")
+
+    def test_diff_fallback_diagnostics_and_failures(self):
+        from unittest.mock import patch
+        (self.root / ".git").mkdir()
+        for diagnostic in (b"fatal: no merge base", b"fatal: Invalid symmetric difference expression base...HEAD",
+                           b"fatal: shallow history"):
+            with self.subTest(diagnostic=diagnostic):
+                failed = subprocess.CompletedProcess([], 128, b"partial\0", diagnostic)
+                succeeded = subprocess.CompletedProcess([], 0, b"ok.ts\0", b"")
+                with patch.object(self.mod.subprocess, "run", side_effect=[failed, succeeded]) as run:
+                    result = self.mod._git_changed_files(self.root, "base", include_worktree_status=False)
+                self.assertEqual(result, (["ok.ts"], None))
+                self.assertEqual([c.args[0][-5:] for c in run.call_args_list], [
+                    ["diff", "--no-renames", "--name-only", "-z", rev]
+                    for rev in ("base...HEAD", "base..HEAD")
+                ])
+        with patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess(
+            [], 128, b"", b"fatal: missing object"
+        )) as run:
+            changed, err = self.mod._git_changed_files(self.root, "base")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(changed, [])
+        self.assertIn("missing object", err)
+
+    def test_git_paths_refuse_cleanroom_including_worktree_rename_source(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        (self.root / ".git").mkdir()
+        forbidden = next(iter(self.mod.CLEANROOM_TOKENS)).upper().encode() + b"/entry.ts\0"
+        for outputs in ([forbidden], [b"", b"?? " + forbidden], [b"", b"R  ok.ts\0" + forbidden]):
+            stdout, stderr = StringIO(), StringIO()
+            results = [subprocess.CompletedProcess([], 0, raw, b"") for raw in outputs]
+            with patch.object(self.mod.subprocess, "run", side_effect=results), redirect_stderr(stderr), redirect_stdout(stdout):
+                with self.assertRaises(SystemExit) as exc:
+                    self.mod._git_changed_files(self.root)
+            self.assertEqual(exc.exception.code, 2)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("refused", stderr.getvalue())
+
+    def test_patch_compatible_hydration_and_no_status_bypass(self):
+        self._git("init", "-q", "-b", "main")
+        self._write("test_one.py")
+        head = self._commit()
+        state = self.tmp / "state"
+        ci = state / "ci-cache"
+        ci.mkdir(parents=True, mode=0o700)
+        self.env["FLEET_REPO_MAP_STATE_DIR"] = str(state)
+        graph = json.loads(self._cli("graph", "--no-cache"))
+        self.assertEqual(graph["tool_version"], "2.4.1")
+        graph["tool_version"] = "2.4.0"
+        cached = ci / f"repo-{head[:12]}.json.gz"
+        cached.write_bytes(gzip.compress(json.dumps(graph).encode()))
+        cached.chmod(0o600)
+        live = json.loads(self._cli("graph", "--live"))
+        self.assertTrue(live["hydrated_from_ci"])
+        self.assertEqual(live["tool_version"], "2.4.0")
+        fresh = json.loads(self._cli("tests-for", "--files-from", "-", "--no-worktree-status", "--json",
+                                     stdin=b"test_one.py\0"))
+        self.assertFalse(fresh["cache_hit"])
+        self.assertEqual(fresh["tool_version"], "2.4.1")
+
+    def test_no_worktree_status_covers_diff_and_graph_cache_and_preserves_exit_3(self):
+        base = self._history()
+        self._write("untracked.py")
+        native = shutil.which("git")
+        log_path = self.tmp / "git.log"
+        shim = self.tmp / "git"
+        shim.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG_PATH"\n'
+            'if [ "$FAIL_BOTH" = yes ]; then\n'
+            '  case "$*" in *" diff "*) echo "fatal: no merge base" >&2; exit 128;; esac\n'
+            'fi\n'
+            f'exec {shlex.quote(native)} "$@"\n'
+        )
+        shim.chmod(0o755)
+        self.env.update(PATH=f"{self.tmp}:{self.env['PATH']}", LOG_PATH=str(log_path))
+        for cmd in ("diff-impact", "tests-for", "pack"):
+            extra = ["--diff"] if cmd == "pack" else []
+            for source in (["--base", base, *extra], ["--files-from", "-"], ["--files", "after.txt"]):
+                self._cli(cmd, *source, "--no-worktree-status", "--json", stdin=b"after.txt\n")
+        self.assertNotIn(" status ", log_path.read_text())
+        default = json.loads(self._cli("diff-impact", "--base", base, "--no-cache", "--json"))
+        self.assertIn("untracked.py", [x["file"] for x in default["changed_files"]])
+        self.assertIn(" status --porcelain=v1 -z -uall", log_path.read_text())
+        self.env["FAIL_BOTH"] = "yes"
+        for cmd in ("diff-impact", "tests-for", "pack"):
+            extra = ["--diff"] if cmd == "pack" else []
+            self._cli(cmd, *extra, "--base", base, "--no-worktree-status", "--json", rc=3)
+        self.assertEqual(log_path.read_text().count(f" {base}..HEAD\n"), 3)
+
+    def test_large_diff_caps_only_public_preview_and_pack_uses_last_route(self):
+        routes = [
+            {"file": f"routes/{i:03}.ts", "route": f"/api/r{i}", "kind": "api-route"}
+            for i in range(87)
+        ]
+        routes[-1].update(route="/api/payments", via_rpc="public.last()")
+        tests = [f"tests/{i:03}.test.ts" for i in range(len(routes))]
+        files = {r["file"]: {"tested_by": [t]} for r, t in zip(routes, tests)}
+        files["shared.ts"] = {"imported_by": list(files)}
+        graph = {
+            "repo": "large", "stacks": ["nextjs"],
+            "nodes": {"files": files, "routes": routes, "sql_tables": {}, "sql_rpcs": {}},
+        }
+        changed = ["shared.ts"]
+        preview = self.mod._query_diff_impact(graph, changed)
+        self.assertEqual(preview["affected_test_count"], len(tests))
+        self.assertEqual(preview["affected_tests"], tests[:60])
+        self.assertEqual(len(preview["impacted_routes"]), 80)
+        self.assertIs(preview["affected_tests_truncated"], True)
+        self.assertIs(preview["impacted_routes_truncated"], True)
+        small = self.mod._query_diff_impact(graph, changed, max_routes=2, max_tests=0)
+        self.assertEqual(len(small["impacted_routes"]), 2)
+        self.assertEqual(small["affected_tests"], [])
+        exact = self.mod._query_diff_impact(graph, changed, max_routes=len(routes), max_tests=len(tests))
+        self.assertIs(exact["affected_tests_truncated"], False)
+        self.assertIs(exact["impacted_routes_truncated"], False)
+        selected = self.mod._query_tests_for(graph, diff_files=changed)
+        pack, md = self.mod._build_pack(graph, [], diff_files=changed, budget_tokens=200)
+        self.assertEqual(selected["affected_tests"], tests)
+        for result in (selected, pack):
+            self.assertEqual(result["affected_test_count"], len(tests))
+            self.assertEqual(result["by_runner"]["vitest"], tests)
+            self.assertEqual(result["hz_command"], preview["hz_test_command"])
+        self.assertEqual(pack["diff_impact"], exact)
+        self.assertEqual(pack["diff_impact"]["via_rpc_api_routes"][-1]["via_rpc"], "public.last()")
+        self.assertIn("money", pack["protected_labels"])
+        self.assertIn("**Routes:** `87`", md)
+        self.assertLessEqual(len(md), 800)
+
+    def test_mixed_runners_use_nearest_module_and_one_quoted_command_across_queries(self):
+        self._git("init", "-q", "-b", "main")
+        self._write("package.json", '{"dependencies":{"next":"15"},"scripts":{"test":"vitest run"}}')
+        self._write("api/go.mod", "module example.org/api\n")
+        self._write("api/ext/go.mod", "module example.org/ext\n")
+        self._write("other mod/go.mod", "module example.org/other\n")
+        self._write("web/ai-capacity/package.json", '{"scripts":{"test":"node scripts/run-tests.mjs"}}')
+        self._write("web/ai-capacity/widget/package.json", '{"scripts":{"test":"node --test"}}')
+        self._write("apps/tools/package.json", '{"scripts":{"test":"vitest run"}}')
+        base = self._commit()
+        self._write("src/user's widget.test.ts", "import { test } from 'vitest';\n")
+        self._write("src/main.test.js", "import { test } from 'vitest';\n")
+        self._write("scripts/recovery.test.mjs", "import test from 'node:test';\n" + " " * 10000)
+        self._write("scripts/tools.test.cjs", "const test = require('node:test');\n")
+        self._write("scripts/verify.test.js", 'import { test } from "node:test";\n')
+        self._write("api/internal/foo/util_test.go", "package foo\n")
+        self._write("api/internal/foo/util2_test.go", "package foo\n")
+        self._write("api/ext/bar/pkg_test.go", "package bar\n")
+        self._write("other mod/root_test.go", "package other\n")
+        self._write("web/ai-capacity/custom.test.js")
+        self._write("web/ai-capacity/widget/tests/check.test.mjs")
+        self._write("apps/tools/src/sub.test.ts")
+        self._write("unit/test_feature.py")
+        self._commit()
+        args = ["--base", base, "--no-cache"]
+        diff = json.loads(self._cli("diff-impact", *args, "--json"))
+        brief = json.loads(self._cli("brief", "--diff", *args, "--json"))
+        pack = json.loads(self._cli("pack", "--diff", *args, "--json"))
+        tf = json.loads(self._cli("tests-for", *args, "--json"))
+        hz = self._cli("tests-for", *args, "--cmd").strip()
+        for command in (diff["hz_test_command"], brief["diff_impact"]["hz_test_command"],
+                        pack["hz_command"], tf["hz_command"]):
+            self.assertEqual(command, hz)
+        groups = tf["by_runner"]
+        self.assertEqual(groups, pack["by_runner"])
+        self.assertEqual(groups["vitest"], ["apps/tools/src/sub.test.ts", "src/main.test.js", "src/user's widget.test.ts"])
+        self.assertEqual(groups["node_test"], [
+            "scripts/recovery.test.mjs", "scripts/tools.test.cjs", "scripts/verify.test.js",
+            "web/ai-capacity/widget/tests/check.test.mjs",
+        ])
+        self.assertEqual(groups["npm_test"], ["web/ai-capacity/custom.test.js"])
+        self.assertEqual(len(groups["go_test"]), 4)
+        argv = shlex.split(hz)
+        self.assertEqual(argv[:3], ["hz", "--time", "2m"])
+        self.assertEqual(len(argv), 4)
+        shell = argv[3]
+        subprocess.run(["bash", "-n", "-c", shell], check=True)
+        self.assertIn(shlex.join(["npx", "vitest", "run", "src/main.test.js", "src/user's widget.test.ts"]), shell)
+        self.assertIn("node --test scripts/recovery.test.mjs scripts/tools.test.cjs scripts/verify.test.js", shell)
+        self.assertIn("(cd api && go test ./internal/foo)", shell)
+        self.assertIn("(cd api/ext && go test ./bar)", shell)
+        self.assertIn("(cd 'other mod' && go test .)", shell)
+        self.assertNotIn("go test ./api", shell)
+        self.assertIn("(cd web/ai-capacity && npm test)", shell)
+        self.assertIn("(cd web/ai-capacity/widget && node --test tests/check.test.mjs)", shell)
+        self.assertIn("(cd apps/tools && npx vitest run src/sub.test.ts)", shell)
+        self.assertIn("python3 -m unittest unit/test_feature.py", shell)
+
+    def test_node_detection_is_bounded_and_staged_runner_uses_the_index(self):
+        from unittest.mock import patch
+        self._git("init", "-q", "-b", "main")
+        self._write("package.json", '{"dependencies":{"next":"15"}}')
+        self._commit()
+        rel = "large.test.mjs"
+        test = self._write(rel, "import 'node:test';\n" + " " * 9000)
+        self._git("add", rel)
+        test.write_text(" " * 8192 + "import 'node:test';")
+        with patch.object(self.mod.os, "read", wraps=os.read) as read:
+            groups, _ = self.mod._group_tests_by_runner([rel], ["nextjs"], self.root)
+        self.assertEqual(groups, {"vitest": [rel]})
+        self.assertLessEqual(sum(c.args[1] for c in read.call_args_list), 8192)
+        staged = self._cli("tests-for", "--staged", "--cmd")
+        self.assertEqual(shlex.split(staged)[-1], f"node --test {rel}")
+
+    def test_snapshot_pruning_in_walk_index_graph_and_standalone_stack_detection(self):
+        archived = [
+            "readiness-20261028/site/repo/next.config.mjs", "readiness-123456/next.config.js",
+            "evidence/READINESS-1234567-final/src/app/api/old/route.ts", "delivery-12/next.config.ts",
+            "web/Delivery-7_old/package.json", "internal/delivery-123-signed/test_cache.py",
+            "web/Delivery-7_old/app/api/copied/route.ts", "src/app/api/readiness-20261028/route.ts",
+        ]
+        kept = [
+            "src/app/api/release-readiness/route.ts", "src/app/api/readiness/route.ts",
+            "src/app/api/delivery/route.ts", "readiness-12345/short.py", "readiness-123456789/long.py",
+            "readiness-123456x/normal.ts", "delivery-stats/index.ts", "delivery-12b/main.ts",
+            "release-readiness-20261028/app.ts", "docs/delivery-12",
+        ]
+        for rel in archived + kept:
+            self._write(rel, '{"dependencies":{"next":"15"}}' if rel.endswith("package.json") else "")
+        self.assertEqual(self.mod._detect_stacks(self.root, archived + kept), ["generic"])
+        for use_git in (False, True):
+            if use_git:
+                self._git("init", "-q", "-b", "main")
+                self._commit()
+            tracked, materialized, counts, used_git, _, _ = self.mod._walk_repo_files(self.root)
+            self.assertEqual(used_git, use_git)
+            self.assertEqual(tracked, sorted(kept))
+            self.assertEqual(materialized, tracked)
+            self.assertEqual(sum(counts.values()), len(kept))
+            graph = json.loads(self._cli("graph", "--no-cache", "--json"))
+            self.assertEqual(graph["stacks"], ["generic"])
+            self.assertEqual(graph["stats"]["tracked_files"], len(kept))
+            self.assertFalse(set(archived).intersection(graph["nodes"]["files"]))
+            self.assertEqual({r["route"] for r in graph["nodes"]["routes"]}, {
+                "/api/release-readiness", "/api/readiness", "/api/delivery",
+            })
+        self._write("next.config.js")
+        self.assertEqual(self.mod._detect_stacks(self.root, archived + ["next.config.js"]), ["nextjs"])
+
+    def test_reusable_workflow_host_diff_and_exit_policy(self):
+        import yaml
+        workflow = TOOL_PATH.parents[2] / ".github/workflows/reusable-repo-map-check.yml"
+        data = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(data["on"]["workflow_call"]["inputs"]["enforce_mode"]["default"], "observe")
+        steps = data["jobs"]["repo-map-pr-check"]["steps"]
+        step, = [s for s in steps if "diff-impact" in s.get("name", "")]
+        self.assertEqual(step["shell"], "bash")
+        script = step["run"]
+        subprocess.run(["bash", "-n", "-c", script], check=True)
+        self.assertIn('git diff --no-renames --name-only -z "$MERGE_BASE" HEAD', script)
+        self.assertIn('git diff --no-renames --name-only -z "$BASE_REF..HEAD"', script)
+        self.assertIn('"$GITHUB_WORKSPACE:/workspace:ro"', script)
+        self.assertIn("diff-impact --files-from /out/changed-files.z --no-worktree-status --no-cache", script)
+        self.assertNotIn("diff-impact --base", script)
+        base = self._history()
+        self._write("name\nwith space.txt")
+        self._commit()
+        # Diverge the base so the merge-base and tip-to-tip lists differ.
+        self._git("switch", "-q", "base")
+        self._write("only-on-base.txt")
+        tip = self._commit()
+        self._git("switch", "-q", "main")
+        shallow = self.tmp / "shallow"
+        self._git("clone", "-q", "--depth=1", "--no-single-branch", self.root.as_uri(), str(shallow))
+        docker = self.tmp / "docker"
+        docker.write_text(
+            '#!/bin/bash\ncase "$*" in\n'
+            '  *" diff-impact "*) echo "impact" > "$RUNNER_TEMP/fleet-pr-impact/diff-impact.md"; exit "$DI_RC";;\n'
+            '  *) exit "$CHECK_RC";;\nesac\n'
+        )
+        docker.chmod(0o755)
+        summary = self.tmp / "summary"
+        changes = self.tmp / "fleet-pr-impact/changed-files.z"
+
+        def run(cwd, sha=tip, check=0, impact=0, mode="observe", rc=0):
+            summary.write_text("")
+            env = dict(
+                self.env, BASE_SHA=sha, CHECK_RC=str(check), DI_RC=str(impact), ENFORCE_MODE=mode,
+                TOOLS_IMAGE="fixture", MAP_MODE="structural", MAP_TARGET="docs/map.md",
+                PATH=f"{self.tmp}:{self.env['PATH']}", RUNNER_TEMP=str(self.tmp),
+                GITHUB_STEP_SUMMARY=str(summary), GITHUB_WORKSPACE=str(cwd),
+            )
+            p = subprocess.run(["bash", "-c", script], cwd=cwd, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(p.returncode, rc, (p.stdout, p.stderr))
+            return p.stdout
+
+        run(self.root)
+        expected = b"after.txt\0before.txt\0name\nwith space.txt\0"
+        self.assertEqual(changes.read_bytes(), expected)
+        self.assertEqual(summary.read_text(), "impact\n")
+        run(shallow)
+        self.assertEqual(changes.read_bytes(), expected + b"only-on-base.txt\0")
+        for bad in (base[:39], "A" * 40, base + ";", "HEAD"):
+            run(self.root, sha=bad, rc=2)
+        run(self.root, check=2, rc=2)
+        run(self.root, check=3, rc=3)
+        run(self.root, impact=2, rc=2)
+        self.assertIn("::warning::", run(self.root, impact=3))
+        self.assertEqual(summary.read_text(), "")
+        self.assertIn("::warning::", run(self.root, sha="0" * 40))
+        self.assertEqual(summary.read_text(), "")
+        self.assertIn("::warning::", run(self.root, check=1))
+        run(self.root, check=1, mode="enforce", rc=1)
+        self.assertEqual(summary.read_text(), "impact\n")
+        shim = self.tmp / "git"
+        shim.write_text('#!/bin/sh\nif [ "$1" = merge-base ]; then exit 2; fi\nexit 0\n')
+        shim.chmod(0o755)
+        run(self.root, rc=2)
+        self.assertEqual(summary.read_text(), "")
 
 
 if __name__ == "__main__":

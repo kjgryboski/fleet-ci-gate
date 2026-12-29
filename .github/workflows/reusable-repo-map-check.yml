@@ -108,18 +108,28 @@ jobs:
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             BASE_REF="HEAD~1"
           fi
-          if [ -n "$BASE_REF" ] && git rev-parse --verify "$BASE_REF" >/dev/null 2>&1; then
-            set +e
-            docker run --rm --user "$(id -u):$(id -g)" \
-              -v "$GITHUB_WORKSPACE:/workspace:ro" \
-              -v "$RUNNER_TEMP/fleet-pr-impact:/out:rw" \
-              -w /workspace \
-              "$TOOLS_IMAGE" \
-              "fleet-repo-map diff-impact --base $BASE_REF --no-cache --markdown > /out/diff-impact.md"
-            di_rc=$?
-            set -e
+          if [ -n "$BASE_REF" ]; then
+            # Keep Git history operations on the host. Rename detection can fetch missing blobs.
+            changed_files="$RUNNER_TEMP/fleet-pr-impact/changed-files.z"
+            di_rc=0
+            MERGE_BASE="$(git merge-base "$BASE_REF" HEAD)" || di_rc=$?
+            if [ "$di_rc" -eq 0 ]; then
+              git diff --no-renames --name-only -z "$MERGE_BASE" HEAD > "$changed_files" || di_rc=$?
+            elif [ "$di_rc" -eq 1 ]; then
+              # Shallow checkouts can have both tips without their common ancestor.
+              di_rc=0
+              git diff --no-renames --name-only -z "$BASE_REF..HEAD" > "$changed_files" || di_rc=$?
+            fi
+            if [ "$di_rc" -eq 0 ]; then
+              docker run --rm --user "$(id -u):$(id -g)" \
+                -v "$GITHUB_WORKSPACE:/workspace:ro" \
+                -v "$RUNNER_TEMP/fleet-pr-impact:/out:rw" \
+                -w /workspace \
+                "$TOOLS_IMAGE" \
+                "fleet-repo-map diff-impact --files-from /out/changed-files.z --no-worktree-status --no-cache --markdown > /out/diff-impact.md" || di_rc=$?
+            fi
             if [ "$di_rc" -eq 2 ]; then
-              echo "::error::fleet-repo-map diff-impact refused repository (rc=2)" >&2
+              echo "::error::fleet-repo-map diff-impact refused input or failed validation (rc=2)" >&2
               exit 2
             elif [ "$di_rc" -ne 0 ]; then
               echo "::warning::fleet-repo-map diff-impact exited ${di_rc}; continuing without summary"
