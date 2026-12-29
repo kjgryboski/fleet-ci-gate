@@ -1,6 +1,7 @@
 """End-to-end checks that exercise the packaged mapping commands together."""
 from __future__ import annotations
 
+import gzip
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,57 @@ class MapCliTests(unittest.TestCase):
         obj = json.loads(p.stdout)
         self.assertFalse(obj.get("incomplete"), obj.get("errors") or obj.get("read_errors"))
         return obj
+
+    def test_golden_maps_and_queries_are_byte_stable(self):
+        files = {
+            "README.md": "# Workspace\n",
+            "package.json": '{"name":"@example/workspace","dependencies":{"next":"15","@supabase/supabase-js":"2"}}\n',
+            "app/api/feed/route.ts": 'export function GET() { requireUser(); return db.rpc("read_feed"); }\n',
+            "supabase/migrations/001.sql": (
+                "CREATE TABLE public.items(id int);\n"
+                "CREATE FUNCTION public.read_feed() RETURNS SETOF int LANGUAGE sql AS $$ SELECT id FROM public.items; $$;\n"
+            ),
+        }
+        for rel, text in files.items():
+            path = self.root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        self.commit()
+        tool = "fleet-repo-map"
+        graph = self.read_json(tool, "graph", "--no-cache")
+        parser = graph["stats"]["ts_parser"]
+        self.assertIn(parser, ("typescript-ast", "regex-fallback"))
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        self.assertEqual(graph["git_head"], head)
+        cache = self.base / "state/ci-cache"
+        cache.mkdir(mode=0o700, parents=True)
+        artifact = cache / f"workspace-{head[:12]}.json.gz"
+        artifact.write_bytes(gzip.compress(json.dumps(graph).encode()))
+        artifact.chmod(0o600)
+
+        structural = ("--mode", "structural", "--no-cache")
+        self.assertTrue(self.read_json(tool, *structural, "--write")["ok"])
+        cases = {
+            "REPO-MAP.md": (*structural, "--stdout"),
+            "diff-impact.md": ("diff-impact", "--files", "supabase/migrations/001.sql", "--no-cache", "--markdown"),
+            "health.json": ("health", "--no-cache", "--json"),
+            "fleet-graph.json": ("fleet-graph", "--json"),
+        }
+        for name, args in cases.items():
+            expected = (Path(__file__).parent / "golden" / name).read_text(encoding="utf-8")
+            expected = expected.replace("<head>", head[:12]).replace("<parser>", parser)
+            for seed in ("0", "11"):
+                with self.subTest(output=name, seed=seed):
+                    self.env["PYTHONHASHSEED"] = seed
+                    result = self.cli(tool, *args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+                    self.assertEqual(result.stdout.decode("utf-8"), expected)
+        first = self.cli(tool, *structural, "--check", "--json")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(json.loads(first.stdout)["ok"])
+        second = self.cli(tool, *structural, "--check", "--json")
+        self.assertEqual((second.returncode, second.stdout, second.stderr), (0, first.stdout, b""))
 
     def test_sql_commands_reject_missing_and_non_directory_roots(self):
         (self.root / "README.md").write_text("# Workspace\n")
