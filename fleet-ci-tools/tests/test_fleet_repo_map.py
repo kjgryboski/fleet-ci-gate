@@ -28,7 +28,7 @@ class TestFleetRepoMap(unittest.TestCase):
     def test_version(self):
         r = self._run("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.2.0")
+        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.3.0")
 
     def test_cleanroom_exit_2(self):
         for tok in ("ledgercheck", "lcui", "fliff-kalshi-tracker"):
@@ -736,7 +736,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
     def test_version_is_1_0_1(self) -> None:
         r = self._run("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("2.2.0", r.stdout)
+        self.assertIn("2.3.0", r.stdout)
 
     def test_git_ls_files_error_exits_3(self) -> None:
         import shutil, stat
@@ -3480,7 +3480,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
             sha_vc = "a" * 40
             sha_vd = "b" * 40
             g_vc = {
-                "schema_version": 1, "tool_version": "2.2.0", "repo": "vault-core", "git_head": sha_vc,
+                "schema_version": 1, "tool_version": "2.3.0", "repo": "vault-core", "git_head": sha_vc,
                 "incomplete": False, "stacks": ["typescript"], "stats": {"indexed_code_files": 1},
                 "nodes": {
                     "files": {"src/crypto.ts": {"kind": "lib", "lang": "ts", "exports": ["seal", "open"]}},
@@ -3488,7 +3488,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
                 },
             }
             g_vd = {
-                "schema_version": 1, "tool_version": "2.2.0", "repo": "vaultdash", "git_head": sha_vd,
+                "schema_version": 1, "tool_version": "2.3.0", "repo": "vaultdash", "git_head": sha_vd,
                 "incomplete": False, "stacks": ["nextjs"], "stats": {"indexed_code_files": 1},
                 "nodes": {
                     "files": {"src/lib/enc.ts": {"kind": "lib", "lang": "ts", "external_pkg_imports": ["@kj/vault-core/crypto"]}},
@@ -3509,7 +3509,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
             # 5. P2 #3: Sparse CI artifact rejected by `_validate_ci_graph_obj`!
             sha_sp = "c" * 40
             g_sp = {
-                "schema_version": 1, "tool_version": "2.2.0", "repo": "bookclub", "git_head": sha_sp,
+                "schema_version": 1, "tool_version": "2.3.0", "repo": "bookclub", "git_head": sha_sp,
                 "incomplete": False, "sparse": {"sparse_checkout": True}, "stacks": ["nextjs"],
                 "stats": {"indexed_code_files": 1},
                 "nodes": {"files": {}, "routes": [], "sql_rpcs": {}, "sql_tables": {}, "workflows": [], "context_manifest_routes": []},
@@ -3657,7 +3657,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
             sha_vc = "d" * 40
             sha_vd = "e" * 40
             g_vc = {
-                "schema_version": 1, "tool_version": "2.2.0", "repo": "vault-core", "git_head": sha_vc,
+                "schema_version": 1, "tool_version": "2.3.0", "repo": "vault-core", "git_head": sha_vc,
                 "incomplete": False, "stacks": ["typescript"], "stats": {"indexed_code_files": 1},
                 "nodes": {
                     "files": {"src/crypto/index.ts": {"kind": "lib", "lang": "ts", "exports": ["seal"]}},
@@ -3665,7 +3665,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
                 },
             }
             g_vd = {
-                "schema_version": 1, "tool_version": "2.2.0", "repo": "vaultdash", "git_head": sha_vd,
+                "schema_version": 1, "tool_version": "2.3.0", "repo": "vaultdash", "git_head": sha_vd,
                 "incomplete": False, "stacks": ["nextjs"], "stats": {"indexed_code_files": 1},
                 "nodes": {
                     "files": {"src/lib/enc.ts": {"kind": "lib", "lang": "ts", "external_pkg_imports": ["@kj/vault-core/crypto"]}},
@@ -3719,6 +3719,394 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
                     self.assertEqual(res["repo"], "ops-steward")
                     self.assertEqual(res["sha"], sha)
 
+
+
+class MapsV23PrecisionLineageAndHealthTests(unittest.TestCase):
+    def _run_cli(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(TOOL_PATH), *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def _init_git(self, root: Path) -> None:
+        subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+
+    def _commit_all(self, root: Path, msg: str = "init") -> None:
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", msg], check=True)
+
+    def test_v23_symbol_level_barrel_precision_and_star_reexport(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-barrel"
+            (root / "supabase/migrations").mkdir(parents=True)
+            (root / "src/lib/sub").mkdir(parents=True)
+            (root / "src/app/api/a").mkdir(parents=True)
+            (root / "src/app/api/b").mkdir(parents=True)
+            (root / "src/app/api/ns").mkdir(parents=True)
+            (root / "package.json").write_text('{"name":"demo-barrel","dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}')
+            (root / "supabase/migrations/20260101000001_init.sql").write_text(
+                "CREATE TABLE public.tbl_alpha (id uuid primary key);\n"
+                "CREATE TABLE public.tbl_beta (id uuid primary key);\n"
+            )
+            (root / "src/lib/sub/queries.ts").write_text(
+                'export function queryAlpha(sb: any) { return sb.from("tbl_alpha").select("*"); }\n'
+                'export function queryBeta(sb: any) { return sb.from("tbl_beta").select("*"); }\n'
+            )
+            (root / "src/lib/barrel.ts").write_text('export * from "./sub/queries";\n')
+            (root / "src/app/api/a/route.ts").write_text(
+                'import { queryAlpha } from "../../../lib/barrel";\n'
+                'import { getAuthContext } from "../../../lib/auth";\n'
+                'export async function GET() { await getAuthContext(); return queryAlpha({}); }\n'
+            )
+            (root / "src/app/api/b/route.ts").write_text(
+                'import { queryBeta } from "../../../lib/barrel";\n'
+                'import { getAuthContext } from "../../../lib/auth";\n'
+                'export async function GET() { await getAuthContext(); return queryBeta({}); }\n'
+            )
+            (root / "src/app/api/ns/route.ts").write_text(
+                'import * as allQ from "../../../lib/barrel";\n'
+                'import { getAuthContext } from "../../../lib/auth";\n'
+                'export async function GET() { await getAuthContext(); return allQ.queryAlpha({}); }\n'
+            )
+            (root / "src/lib/auth.ts").write_text("export async function getAuthContext() { return {}; }\n")
+            self._init_git(root)
+            self._commit_all(root)
+            r = self._run_cli(["graph", "--root", str(root), "--no-cache"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            g = json.loads(r.stdout)
+            if g["stats"]["ts_parser"] != "typescript-ast":
+                self.skipTest("typescript-ast not installed in test env")
+            alpha_routes = {c["route"] for c in g["nodes"]["sql_tables"]["public.tbl_alpha"].get("transitive_route_callers", [])}
+            beta_routes = {c["route"] for c in g["nodes"]["sql_tables"]["public.tbl_beta"].get("transitive_route_callers", [])}
+            self.assertIn("/api/a", alpha_routes)
+            self.assertNotIn("/api/b", alpha_routes)
+            self.assertIn("/api/ns", alpha_routes)
+            self.assertIn("/api/b", beta_routes)
+            self.assertNotIn("/api/a", beta_routes)
+            self.assertIn("/api/ns", beta_routes)
+
+    def test_v23_drizzle_schema_def_exclusion_and_db_bootstrap_barrier(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-turso"
+            (root / "src/db").mkdir(parents=True)
+            (root / "src/app/api/only-foo").mkdir(parents=True)
+            (root / "package.json").write_text('{"name":"demo-turso","dependencies":{"next":"15.0.0","drizzle-orm":"0.40.0","@libsql/client":"0.14.0"}}')
+            (root / "src/db/schema.ts").write_text(
+                'import { sqliteTable, text } from "drizzle-orm/sqlite-core";\n'
+                'export const fooItems = sqliteTable("foo_items", { id: text("id") });\n'
+                'export const barItems = sqliteTable("bar_items", { id: text("id") });\n'
+            )
+            (root / "src/db/index.ts").write_text(
+                'import { drizzle } from "drizzle-orm/libsql";\n'
+                'import * as schema from "./schema";\n'
+                'export const db = drizzle({} as any, { schema });\n'
+            )
+            (root / "src/app/api/only-foo/route.ts").write_text(
+                'import { db } from "../../../db/index";\n'
+                'import { fooItems } from "../../../db/schema";\n'
+                'export async function GET() { return db.select().from(fooItems); }\n'
+            )
+            self._init_git(root)
+            self._commit_all(root)
+            r = self._run_cli(["graph", "--root", str(root), "--no-cache"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            g = json.loads(r.stdout)
+            bar_t = g["nodes"]["sql_tables"]["sqlite.bar_items"]
+            self.assertEqual(bar_t.get("service_files", []), [])
+            self.assertEqual(bar_t.get("route_callers", []), [])
+            self.assertEqual(bar_t.get("transitive_route_callers", []), [])
+            foo_t = g["nodes"]["sql_tables"]["sqlite.foo_items"]
+            self.assertEqual([c["route"] for c in foo_t.get("route_callers", [])], ["/api/only-foo"])
+
+    def test_v23_sql_to_sql_lineage_rpc_view_fk_trigger_blast_radius(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-sqllineage"
+            (root / "supabase/migrations").mkdir(parents=True)
+            (root / "src/app/api/submit").mkdir(parents=True)
+            (root / "src/lib").mkdir(parents=True)
+            (root / "package.json").write_text('{"name":"demo-sqllineage","dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}')
+            (root / "supabase/migrations/20260101000001_schema.sql").write_text(
+                "CREATE SCHEMA private;\n"
+                "CREATE TABLE private.secret_ledger (id uuid primary key);\n"
+                "CREATE TABLE public.parent_items (id uuid primary key);\n"
+                "CREATE TABLE public.child_items (id uuid primary key, parent_id uuid REFERENCES public.parent_items(id));\n"
+                "CREATE VIEW public.active_ledger AS SELECT id FROM private.secret_ledger;\n"
+                "CREATE OR REPLACE FUNCTION private.write_ledger() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$\n"
+                "BEGIN\n"
+                "  WITH tmp AS (SELECT 1) INSERT INTO private.secret_ledger (id) VALUES (gen_random_uuid());\n"
+                "  RETURN NEW;\n"
+                "END;\n"
+                "$$;\n"
+                "CREATE OR REPLACE FUNCTION public.submit_entry() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$\n"
+                "BEGIN\n"
+                "  PERFORM private.write_ledger();\n"
+                "END;\n"
+                "$$;\n"
+                "CREATE TRIGGER trg_parent_audit AFTER INSERT ON public.parent_items FOR EACH ROW EXECUTE FUNCTION private.write_ledger();\n"
+            )
+            (root / "src/app/api/submit/route.ts").write_text(
+                'import { getAuthContext } from "../../../lib/auth";\n'
+                'export async function POST() {\n'
+                '  const { supabase } = await getAuthContext();\n'
+                '  return supabase.rpc("submit_entry");\n'
+                '}\n'
+            )
+            (root / "src/lib/auth.ts").write_text("export async function getAuthContext() { return { supabase: {} as any }; }\n")
+            self._init_git(root)
+            self._commit_all(root)
+
+            r_br = self._run_cli(["blast-radius", "private.secret_ledger", "--root", str(root), "--no-cache", "--json"])
+            self.assertEqual(r_br.returncode, 0, r_br.stderr)
+            br = json.loads(r_br.stdout)
+            self.assertTrue(br["ok"])
+            self.assertEqual([x["route"] for x in br["via_rpc_api_routes"]], ["/api/submit"])
+            self.assertIn("private.write_ledger()", br["tables"]["private.secret_ledger"]["referenced_by_rpcs"])
+            self.assertIn("public.active_ledger", br["tables"]["private.secret_ledger"]["referenced_by_views"])
+
+            r_p = self._run_cli(["blast-radius", "public.parent_items", "--root", str(root), "--no-cache", "--json"])
+            self.assertEqual(r_p.returncode, 0, r_p.stderr)
+            brp = json.loads(r_p.stdout)
+            self.assertIn("public.child_items", brp["tables"]["public.parent_items"]["referenced_by_fks"])
+            self.assertIn("private.secret_ledger", brp["tables"]["public.parent_items"]["trigger_touches_tables"])
+
+    def test_v23_swift_sqlite_const_design_catalog_health_and_step_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-swift-design"
+            (root / "App").mkdir(parents=True)
+            (root / "pieces/a-card").mkdir(parents=True)
+            (root / "App/Main.swift").write_text("import SwiftUI\nstruct RootApp { let m = AppModel() }\n")
+            (root / "App/Model.swift").write_text("import Foundation\nfinal class AppModel {}\n")
+            (root / "designs.json").write_text(json.dumps([
+                {"id": "a-card", "name": "A Card", "kind": "chart", "where": [{"app": "VaultDash"}]}
+            ]))
+            (root / "pieces/a-card/piece.json").write_text('{"id":"a-card"}')
+            self._init_git(root)
+            self._commit_all(root)
+
+            r_g = self._run_cli(["graph", "--root", str(root), "--no-cache"])
+            self.assertEqual(r_g.returncode, 0, r_g.stderr)
+            g = json.loads(r_g.stdout)
+            self.assertIn("App/Model.swift", g["nodes"]["files"]["App/Main.swift"]["imports"])
+            self.assertEqual(g["design_catalog"]["total_designs"], 1)
+            self.assertEqual(g["design_catalog"]["by_app"]["VaultDash"], 1)
+
+            r_h = self._run_cli(["health", "--root", str(root), "--no-cache", "--json"])
+            self.assertEqual(r_h.returncode, 0, r_h.stderr)
+            h = json.loads(r_h.stdout)
+            self.assertTrue(h["ok"])
+            self.assertIn("auth", h)
+            self.assertIn("tests", h)
+            self.assertIn("cycles", h)
+            self.assertIn("sql", h)
+
+            sum_file = Path(td) / "summary.md"
+            r_di = self._run_cli([
+                "diff-impact", "--root", str(root), "--files", "App/Main.swift",
+                "--no-cache", "--markdown", "--step-summary", str(sum_file),
+            ])
+            self.assertEqual(r_di.returncode, 0, r_di.stderr)
+            self.assertIn("### Repo Map Diff Impact", r_di.stdout)
+            self.assertIn("### Repo Map Diff Impact", sum_file.read_text(encoding="utf-8"))
+
+            sym_sum = Path(td) / "sym-summary.md"
+            sym_sum.symlink_to(sum_file)
+            r_sym = self._run_cli([
+                "diff-impact", "--root", str(root), "--files", "App/Main.swift",
+                "--no-cache", "--step-summary", str(sym_sum),
+            ])
+            self.assertEqual(r_sym.returncode, 2, r_sym.stderr)
+
+
+    def test_v23_r1_review_regressions_all_blocking_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-r2"
+            (root / "supabase/migrations").mkdir(parents=True)
+            (root / "src/lib").mkdir(parents=True)
+            (root / "src/lib/http").mkdir(parents=True)
+            (root / "src/lib/cron").mkdir(parents=True)
+            (root / "src/__fixtures__").mkdir(parents=True)
+            (root / "src/app/api/orders-pub").mkdir(parents=True)
+            (root / "src/app/api/orders-arch").mkdir(parents=True)
+            (root / "src/app/api/webhook-dar").mkdir(parents=True)
+            (root / "src/app/api/dual-path").mkdir(parents=True)
+            (root / "src/app/api/fwd-rpc").mkdir(parents=True)
+            (root / "src/app/api/sqlite-route").mkdir(parents=True)
+            (root / "src/db").mkdir(parents=True)
+            (root / "web/subapp/app/api/ping").mkdir(parents=True)
+            (root / "package.json").write_text(
+                '{"name":"demo-r2","dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0","drizzle-orm":"0.40.0"}}'
+            )
+
+            # Quoted FK identifiers (Astra B9) + statement-scoped CTE (Astra B8) + non-trigger helper RPC + forward chain (Astra B7)
+            (root / "supabase/migrations/20260101000001_schema.sql").write_text(
+                'CREATE SCHEMA archive;\n'
+                'CREATE SCHEMA private;\n'
+                'CREATE TABLE "public"."orders" (id uuid primary key);\n'
+                'CREATE TABLE "archive"."orders" (id uuid primary key);\n'
+                'CREATE TABLE "public"."order_lines" (id uuid primary key, oid uuid REFERENCES "public"."orders"("id"));\n'
+                'CREATE TABLE public.cron_queue (id uuid primary key);\n'
+                'CREATE TABLE public.vault_sessions (id uuid primary key);\n'
+                'CREATE TABLE private.audit_entries (id uuid primary key);\n'
+                'CREATE TABLE public.cte_target (id uuid primary key);\n'
+                'CREATE OR REPLACE FUNCTION private.helper_audit() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$\n'
+                'BEGIN\n'
+                '  WITH cte_target AS (SELECT 1) SELECT * FROM cte_target;\n'
+                '  UPDATE cte_target SET id = id;\n'
+                '  INSERT INTO private.audit_entries (id) VALUES (gen_random_uuid());\n'
+                'END;\n'
+                '$$;\n'
+                'CREATE OR REPLACE FUNCTION public.entry_rpc() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$\n'
+                'BEGIN\n'
+                '  PERFORM private.helper_audit();\n'
+                'END;\n'
+                '$$;\n'
+            )
+            # Qualified schema isolation (Astra B3): two exports in same file querying public.orders vs archive.orders
+            (root / "src/lib/orders-queries.ts").write_text(
+                'export function readPublicOrders(sb: any) { return sb.schema("public").from("orders").select("*"); }\n'
+                'export function readArchiveOrders(sb: any) { const adb = sb.schema("archive"); return adb.from("orders").select("*"); }\n'
+            )
+            # Fixture files MUST be excluded from production service_files (Astra B6)
+            (root / "src/lib/orders.fixture.ts").write_text(
+                'export function fakeOrders(sb: any) { return sb.from("orders").select("*"); }\n'
+            )
+            (root / "src/__fixtures__/orders.ts").write_text(
+                'export function fakeOrders2(sb: any) { return sb.from("orders").select("*"); }\n'
+            )
+            # Production file ending in `tests` (`contests.ts`) MUST NOT be classified as a test (Opus B3)
+            (root / "src/lib/contests.ts").write_text(
+                'export function runContest() { return 42; }\n'
+            )
+            (root / "src/lib/auth.ts").write_text("export async function getAuthContext() { return { supabase: {} as any }; }\n")
+            (root / "src/lib/cron/task-runner.ts").write_text(
+                'export async function runScopedQueueTask(sb: any) { return sb.from("cron_queue").select("*"); }\n'
+            )
+            (root / "src/lib/vault-auth.ts").write_text(
+                'export async function getVaultAuth(sb: any) { return sb.from("vault_sessions").select("*"); }\n'
+            )
+            (root / "src/lib/sessions-service.ts").write_text(
+                'export async function readVaultSessionsDirectly(sb: any) { return sb.from("vault_sessions").select("*"); }\n'
+            )
+            (root / "src/lib/http/define-api-route.ts").write_text(
+                'import { runScopedQueueTask } from "../cron/task-runner";\n'
+                'import { getVaultAuth } from "../vault-auth";\n'
+                'export function defineApiRoute(opts: any, handler: any) {\n'
+                '  return async (req: any) => {\n'
+                '    if (opts.queueTask) await runScopedQueueTask({});\n'
+                '    if (opts.vaultAuth) await getVaultAuth({});\n'
+                '    return handler(req);\n'
+                '  };\n'
+                '}\n'
+            )
+            # Routes testing qualified schema isolation
+            (root / "src/app/api/orders-pub/route.ts").write_text(
+                'import { readPublicOrders } from "../../../lib/orders-queries";\n'
+                'import { getAuthContext } from "../../../lib/auth";\n'
+                'export async function GET() { await getAuthContext(); return readPublicOrders({}); }\n'
+            )
+            (root / "src/app/api/orders-arch/route.ts").write_text(
+                'import { readArchiveOrders } from "../../../lib/orders-queries";\n'
+                'import { getAuthContext } from "../../../lib/auth";\n'
+                'export async function GET() { await getAuthContext(); return readArchiveOrders({}); }\n'
+            )
+            # Webhook defineApiRoute without queueTask MUST NOT inherit cron_queue (Astra B2)
+            (root / "src/app/api/webhook-dar/route.ts").write_text(
+                'import { defineApiRoute } from "../../../lib/http/define-api-route";\n'
+                'export const POST = defineApiRoute({ auth: "webhook" }, async () => Response.json({}));\n'
+            )
+            # Dual-path route: defineApiRoute (no vaultAuth) + direct sessions-service MUST KEEP vault_sessions (Opus B4)
+            (root / "src/app/api/dual-path/route.ts").write_text(
+                'import { defineApiRoute } from "../../../lib/http/define-api-route";\n'
+                'import { readVaultSessionsDirectly } from "../../../lib/sessions-service";\n'
+                'export const GET = defineApiRoute({ auth: "user" }, async () => readVaultSessionsDirectly({}));\n'
+            )
+            # Forward RPC chain test (Astra B7)
+            (root / "src/app/api/fwd-rpc/route.ts").write_text(
+                'import { getAuthContext } from "../../../lib/auth";\n'
+                'export async function POST() { const { supabase } = await getAuthContext(); return supabase.rpc("entry_rpc"); }\n'
+            )
+            # Drizzle import alias + direct route tbl() & const *_TABLE (Astra B10)
+            (root / "src/db/schema.ts").write_text(
+                'import { sqliteTable, text } from "drizzle-orm/sqlite-core";\n'
+                'export const aliasTable = sqliteTable("alias_table", { id: text("id") });\n'
+                'export const routeTbl = sqliteTable("route_tbl", { id: text("id") });\n'
+                'export const constTbl = sqliteTable("const_tbl", { id: text("id") });\n'
+            )
+            (root / "src/lib/alias-svc.ts").write_text(
+                'import { aliasTable as aliasedItems } from "../db/schema";\n'
+                'export function listAliased(db: any) { return db.select().from(aliasedItems); }\n'
+            )
+            (root / "src/app/api/sqlite-route/route.ts").write_text(
+                'import { getAuthContext } from "../../../lib/auth";\n'
+                'const MY_CONST_TABLE = "const_tbl";\n'
+                'export async function GET(db: any, tbl: any) {\n'
+                '  await getAuthContext();\n'
+                '  db.prepare(`SELECT * FROM ${tbl("route_tbl")}`);\n'
+                '  return db.prepare(`SELECT * FROM ${MY_CONST_TABLE}`);\n'
+                '}\n'
+            )
+            (root / "web/subapp/app/api/ping/route.ts").write_text(
+                'export async function GET() { return Response.json({ ok: true }); }\n'
+            )
+            self._init_git(root)
+            self._commit_all(root)
+
+            r = self._run_cli(["graph", "--root", str(root), "--no-cache"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            g = json.loads(r.stdout)
+            if g["stats"]["ts_parser"] != "typescript-ast":
+                self.skipTest("typescript-ast required")
+
+            # Opus B3: contests.ts is NOT a test
+            self.assertNotEqual(g["nodes"]["files"]["src/lib/contests.ts"]["kind"], "test")
+            # Astra B6: fixtures excluded from service_files
+            pub_svcs = set(g["nodes"]["sql_tables"]["public.orders"].get("service_files", []))
+            self.assertNotIn("src/lib/orders.fixture.ts", pub_svcs)
+            self.assertNotIn("src/__fixtures__/orders.ts", pub_svcs)
+            # Astra B3: qualified schema isolation
+            pub_rts = {c["route"] for c in g["nodes"]["sql_tables"]["public.orders"].get("transitive_route_callers", [])}
+            arch_rts = {c["route"] for c in g["nodes"]["sql_tables"]["archive.orders"].get("transitive_route_callers", [])}
+            self.assertIn("/api/orders-pub", pub_rts)
+            self.assertNotIn("/api/orders-arch", pub_rts)
+            self.assertIn("/api/orders-arch", arch_rts)
+            self.assertNotIn("/api/orders-pub", arch_rts)
+            # Astra B2: webhook defineApiRoute without queueTask excluded from cron_queue
+            cq_rts = {c["route"] for c in g["nodes"]["sql_tables"]["public.cron_queue"].get("transitive_route_callers", [])}
+            self.assertNotIn("/api/webhook-dar", cq_rts)
+            # Opus B4: dual-path route MUST keep vault_sessions via sessions-service (no visited_states poisoning!)
+            vs_rts = {c["route"] for c in g["nodes"]["sql_tables"]["public.vault_sessions"].get("transitive_route_callers", [])}
+            self.assertIn("/api/dual-path", vs_rts)
+            # Astra B8: statement-scoped CTE preserves second-statement `UPDATE cte_target`
+            self.assertIn("private.helper_audit()", g["nodes"]["sql_tables"]["public.cte_target"].get("referenced_by_rpcs", []))
+            # Astra B9: quoted FK `REFERENCES "public"."orders"("id")` captured
+            self.assertIn("public.orders", g["nodes"]["sql_tables"]["public.order_lines"].get("foreign_keys", []))
+            # Astra B10: Drizzle import alias in service + direct route tbl() & const *_TABLE
+            self.assertIn("src/lib/alias-svc.ts", g["nodes"]["sql_tables"]["sqlite.alias_table"].get("service_files", []))
+            self.assertEqual([c["route"] for c in g["nodes"]["sql_tables"]["sqlite.route_tbl"].get("route_callers", [])], ["/api/sqlite-route"])
+            self.assertEqual([c["route"] for c in g["nodes"]["sql_tables"]["sqlite.const_tbl"].get("route_callers", [])], ["/api/sqlite-route"])
+            # Astra B7: diff-impact expands forward RPC chain from route-only change
+            r_di = self._run_cli(["diff-impact", "--root", str(root), "--files", "src/app/api/fwd-rpc/route.ts", "--no-cache", "--json"])
+            self.assertEqual(r_di.returncode, 0, r_di.stderr)
+            di = json.loads(r_di.stdout)
+            self.assertIn("private.helper_audit()", di["impacted_rpcs"])
+            self.assertIn("private.audit_entries", di["impacted_tables"])
+            # Astra B1: warm live cache invalidated when clean-room symlink appears under web/subapp!
+            with tempfile.TemporaryDirectory() as cdir:
+                env_live = {**os.environ, "XDG_RUNTIME_DIR": cdir}
+                r_warm = subprocess.run([sys.executable, str(TOOL_PATH), "graph", "--root", str(root), "--live"], env=env_live, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r_warm.returncode, 0, r_warm.stderr)
+                (root / "web/subapp/app/api/bad-link").symlink_to("/nonexistent/ledgercheck/secret")
+                r_cr = subprocess.run([sys.executable, str(TOOL_PATH), "graph", "--root", str(root), "--live"], env=env_live, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r_cr.returncode, 2, f"warm cache failed to refuse new cleanroom symlink under web/: {r_cr.stderr}")
+
+            # Opus B5: reusable-repo-map-check.yml fails closed on rc>1 and rc==2 from diff-impact
+            wf_txt = (TOOL_PATH.resolve().parent.parent.parent / ".github/workflows/reusable-repo-map-check.yml").read_text(encoding="utf-8")
+            self.assertIn('[ "$check_rc" -gt 1 ]', wf_txt)
+            self.assertIn('[ "$di_rc" -eq 2 ]', wf_txt)
 
 if __name__ == "__main__":
     unittest.main()

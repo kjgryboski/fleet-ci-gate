@@ -1,0 +1,138 @@
+name: Reusable Automated Repo Map PR Check & Diff Impact
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: Repo-relative map file to verify (e.g. docs/generated/REPO-MAP.md)
+        type: string
+        required: false
+        default: 'docs/generated/REPO-MAP.md'
+      mode:
+        description: Map check mode ('structural' or 'full')
+        type: string
+        required: false
+        default: 'structural'
+      enforce_mode:
+        description: Gate behavior ('observe' logs drift warnings without failing; 'enforce' blocks PR on drift)
+        type: string
+        required: false
+        default: 'observe'
+      tools_image:
+        description: Immutable SHA-pinned ghcr.io/kjgryboski/fleet-ci-gate-tools@sha256:... image
+        type: string
+        required: true
+      runner:
+        description: Runner label (must have Docker access)
+        type: string
+        required: false
+        default: 'ubuntu-24.04'
+
+permissions:
+  contents: read
+
+jobs:
+  repo-map-pr-check:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Validate workflow inputs
+        env:
+          TOOLS_IMAGE: ${{ inputs.tools_image }}
+          MAP_MODE: ${{ inputs.mode }}
+          ENFORCE_MODE: ${{ inputs.enforce_mode }}
+          MAP_TARGET: ${{ inputs.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$TOOLS_IMAGE" =~ ^ghcr\.io/kjgryboski/fleet-ci-gate-tools@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::tools_image must pin ghcr.io/kjgryboski/fleet-ci-gate-tools@sha256:<64hex>" >&2
+            exit 2
+          fi
+          if [ "$MAP_MODE" != "structural" ] && [ "$MAP_MODE" != "full" ]; then
+            echo "::error::mode must be structural or full" >&2
+            exit 2
+          fi
+          if [ "$ENFORCE_MODE" != "observe" ] && [ "$ENFORCE_MODE" != "enforce" ]; then
+            echo "::error::enforce_mode must be observe or enforce" >&2
+            exit 2
+          fi
+          if ! [[ "$MAP_TARGET" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] || [[ "$MAP_TARGET" == *".."* ]] || [[ "$MAP_TARGET" == /* ]]; then
+            echo "::error::invalid relative target path" >&2
+            exit 2
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check structural repo map and emit PR diff-impact summary
+        env:
+          TOOLS_IMAGE: ${{ inputs.tools_image }}
+          MAP_MODE: ${{ inputs.mode }}
+          ENFORCE_MODE: ${{ inputs.enforce_mode }}
+          MAP_TARGET: ${{ inputs.target }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fleet-pr-impact"
+          set +e
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" \
+            -w /workspace \
+            "$TOOLS_IMAGE" \
+            "fleet-repo-map --mode $MAP_MODE --check --no-cache --target $MAP_TARGET"
+          check_rc=$?
+          set -e
+          # Exit 2 (clean-room refusal / invalid target) and >1 (git/runtime/docker errors) MUST ALWAYS FAIL CLOSED.
+          if [ "$check_rc" -gt 1 ]; then
+            echo "::error::fleet-repo-map failed with operational/policy exit code ${check_rc} (not map drift)" >&2
+            exit "$check_rc"
+          fi
+
+          # Always emit PR diff-impact summary BEFORE returning drift failure so reviewers see full impact.
+          BASE_REF=""
+          if [ -n "${BASE_SHA:-}" ]; then
+            if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::invalid BASE_SHA format" >&2
+              exit 2
+            fi
+            BASE_REF="$BASE_SHA"
+          elif git rev-parse --verify origin/main >/dev/null 2>&1; then
+            BASE_REF="origin/main"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_REF="HEAD~1"
+          fi
+          if [ -n "$BASE_REF" ] && git rev-parse --verify "$BASE_REF" >/dev/null 2>&1; then
+            set +e
+            docker run --rm --user "$(id -u):$(id -g)" \
+              -v "$GITHUB_WORKSPACE:/workspace:ro" \
+              -v "$RUNNER_TEMP/fleet-pr-impact:/out:rw" \
+              -w /workspace \
+              "$TOOLS_IMAGE" \
+              "fleet-repo-map diff-impact --base $BASE_REF --no-cache --markdown > /out/diff-impact.md"
+            di_rc=$?
+            set -e
+            if [ "$di_rc" -eq 2 ]; then
+              echo "::error::fleet-repo-map diff-impact refused repository (rc=2)" >&2
+              exit 2
+            elif [ "$di_rc" -ne 0 ]; then
+              echo "::warning::fleet-repo-map diff-impact exited ${di_rc}; continuing without summary"
+            elif [ -s "$RUNNER_TEMP/fleet-pr-impact/diff-impact.md" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              cat "$RUNNER_TEMP/fleet-pr-impact/diff-impact.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [ "$check_rc" -eq 1 ]; then
+            if [ "$ENFORCE_MODE" = "enforce" ]; then
+              echo "::error::Automated repo map drift detected ($MAP_TARGET)" >&2
+              exit 1
+            else
+              echo "::warning::Automated repo map drift detected ($MAP_TARGET, observe mode)"
+            fi
+          fi

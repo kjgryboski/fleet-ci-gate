@@ -260,7 +260,7 @@ export async function POST(req: Request) {
             cfiles = list((xdg / "route-auth-map").glob("*.json"))
             self.assertEqual(len(cfiles), 1)
             payload = json.loads(cfiles[0].read_text(encoding="utf-8"))
-            self.assertEqual(payload["version"], 5)
+            self.assertEqual(payload["version"], 6)
             # Overwrite with stale v2 payload containing excluded delegation target
             payload["version"] = 2
             payload["entries"][0]["delegates_to"] = ["src/app/api/ledgercheck-sync/route"]
@@ -272,7 +272,7 @@ export async function POST(req: Request) {
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertNotIn("ledgercheck", r2.stdout.lower())
             rebuilt = json.loads(cfiles[0].read_text(encoding="utf-8"))
-            self.assertEqual(rebuilt["version"], 5)
+            self.assertEqual(rebuilt["version"], 6)
 
     def test_sql_rpc_map_benign_excluded_dir_symlink_keeps_complete_under_strict(self):
         with tempfile.TemporaryDirectory() as td:
@@ -359,6 +359,13 @@ export async function POST(req: Request) {
                 {"SQL_RPC_MAP_STRICT_CONTAINMENT": "1"},
             )
             self.assertEqual(r_st_strict.returncode, 2, r_st_strict.stderr)
+
+
+    def test_v23_health_subcommand_refuses_cleanroom(self) -> None:
+        r_lc = _run(FRM, ["health", "--root", "/tmp/ledgercheck", "--no-cache"])
+        self.assertEqual(r_lc.returncode, 2, r_lc.stderr)
+        r_fk = _run(FRM, ["health", "--root", "/tmp/fliff-kalshi-tracker", "--no-cache"])
+        self.assertEqual(r_fk.returncode, 2, r_fk.stderr)
 
 if __name__ == "__main__":
     unittest.main()

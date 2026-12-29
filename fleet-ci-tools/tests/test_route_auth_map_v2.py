@@ -1830,5 +1830,127 @@ export async function GET(req: Request) {
             self.assertEqual(rc_cr.returncode, 2, f"route-auth-map failed to refuse cleanroom git CWD with external --root: {rc_cr.stderr}")
 
 
+
+    def test_v23_multi_app_subapp_discovery_and_v6_auth_precision(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-monorepo"
+            (root / "web/ai-capacity/app/api/owner/status").mkdir(parents=True)
+            (root / "web/ai-capacity/app/api/connector/sync").mkdir(parents=True)
+            (root / "src/app/api/vault/audit").mkdir(parents=True)
+            (root / "src/app/api/recon/export").mkdir(parents=True)
+            (root / "src/app/api/webhook/hmac").mkdir(parents=True)
+            (root / "src/app/api/frozen").mkdir(parents=True)
+            (root / "src/app/api/unguarded-bug").mkdir(parents=True)
+
+            (root / "web/ai-capacity/app/api/owner/status/route.ts").write_text(
+                'import { requireOwner } from "../../../../lib/security";\n'
+                'export async function GET(req: Request) { await requireOwner(req); return Response.json({}); }\n'
+            )
+            (root / "web/ai-capacity/app/api/connector/sync/route.ts").write_text(
+                'import { verifyConnectorRequest } from "../../../../lib/security";\n'
+                'export async function POST(req: Request) { await verifyConnectorRequest(req); return Response.json({}); }\n'
+            )
+            (root / "src/app/api/vault/audit/route.ts").write_text(
+                'import { defineApiRoute } from "@/lib/http/define-api-route";\n'
+                'export const GET = defineApiRoute({ tag: "vault/audit", vaultAuth: "unlocked" }, async () => Response.json({}));\n'
+            )
+            (root / "src/app/api/recon/export/route.ts").write_text(
+                'export async function GET(req: Request) {\n'
+                '  if (!reconExportTokenMatches(req.headers.get("authorization"))) return new Response(null, { status: 401 });\n'
+                '  return Response.json({});\n'
+                '}\n'
+            )
+            (root / "src/app/api/webhook/hmac/route.ts").write_text(
+                'import { createHmac, timingSafeEqual } from "crypto";\n'
+                'export async function POST(req: Request) {\n'
+                '  const h = createHmac("sha256", process.env.WEBHOOK_SECRET || "").update("").digest();\n'
+                '  if (!timingSafeEqual(h, h)) return new Response(null, { status: 401 });\n'
+                '  return Response.json({});\n'
+                '}\n'
+            )
+            (root / "src/app/api/frozen/route.ts").write_text(
+                '// audit-coverage: exempt frozen endpoint\n'
+                'export async function GET() { return new Response(null, { status: 409 }); }\n'
+            )
+            (root / "src/app/api/unguarded-bug/route.ts").write_text(
+                'export async function POST(req: Request) { return Response.json({ deleted: true }); }\n'
+            )
+            r = subprocess.run(
+                [sys.executable, str(TOOL_PATH), "audit", "--root", str(root), "--no-cache", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            by_f = {x["file"]: x for x in json.loads(r.stdout)["items"]}
+            self.assertEqual(by_f["web/ai-capacity/app/api/owner/status/route.ts"]["auth_class"], "session-rbac")
+            self.assertEqual(by_f["web/ai-capacity/app/api/owner/status/route.ts"]["app_prefix"], "web/ai-capacity")
+            self.assertEqual(by_f["web/ai-capacity/app/api/connector/sync/route.ts"]["auth_class"], "cron-or-token")
+            self.assertEqual(by_f["src/app/api/vault/audit/route.ts"]["auth_class"], "session-rbac")
+            self.assertEqual(by_f["src/app/api/recon/export/route.ts"]["auth_class"], "cron-or-token")
+            self.assertEqual(by_f["src/app/api/webhook/hmac/route.ts"]["auth_class"], "cron-or-token")
+            self.assertEqual(by_f["src/app/api/frozen/route.ts"]["auth_class"], "public-explicit")
+            self.assertEqual(by_f["src/app/api/unguarded-bug/route.ts"]["auth_class"], "public-or-unclassified")
+
+
+    def test_v23_r1_review_regressions_vaultauth_monorepo_sibs_methods_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-ram-r2"
+            (root / "src/app/api/vault-none").mkdir(parents=True)
+            (root / "src/app/api/vault-pub-override").mkdir(parents=True)
+            (root / "src/app/api/health").mkdir(parents=True)
+            (root / "src/app/(public)").mkdir(parents=True)
+            (root / "apps/admin/src/app/api/jobs").mkdir(parents=True)
+
+            # Opus B1: vaultAuth: "none" MUST NOT classify as session-rbac, nor override auth: "public"
+            (root / "src/app/api/vault-none/route.ts").write_text(
+                'import { defineApiRoute } from "@/lib/http/define-api-route";\n'
+                'export const GET = defineApiRoute({ vaultAuth: "none" }, async () => Response.json({}));\n'
+            )
+            (root / "src/app/api/vault-pub-override/route.ts").write_text(
+                'import { defineApiRoute } from "@/lib/http/define-api-route";\n'
+                'export const GET = defineApiRoute({ auth: "public", vaultAuth: "none" }, async () => Response.json({}));\n'
+            )
+            # Astra B5: unguarded DELETE on /api/health MUST NOT become public-explicit
+            (root / "src/app/api/health/route.ts").write_text(
+                'export async function DELETE() { return Response.json({ wiped: true }); }\n'
+            )
+            # Astra B5: unguarded mutation action under /(public)/ with rateLimit MUST NOT become public-explicit
+            (root / "src/app/(public)/mutate.ts").write_text(
+                '"use server";\n'
+                'export async function deleteEverything(req: any) { await rateLimit(req); return true; }\n'
+            )
+            # Astra B4: multi-app delegated sibling under apps/admin/src/app/api/jobs/
+            (root / "apps/admin/src/app/api/jobs/handlers.ts").write_text(
+                'export async function GET(req: Request) { await requireAdmin(req); return Response.json({}); }\n'
+            )
+            (root / "apps/admin/src/app/api/jobs/route.ts").write_text(
+                'export { GET } from "./handlers";\n'
+            )
+            r = subprocess.run(
+                [sys.executable, str(TOOL_PATH), "audit", "--root", str(root), "--no-cache", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            by_f = {x["file"]: x for x in json.loads(r.stdout)["items"]}
+            self.assertEqual(by_f["src/app/api/vault-none/route.ts"]["auth_class"], "public-or-unclassified")
+            self.assertEqual(by_f["src/app/api/vault-pub-override/route.ts"]["auth_class"], "public-explicit")
+            self.assertEqual(by_f["src/app/api/health/route.ts"]["auth_class"], "public-or-unclassified")
+            self.assertEqual(by_f["src/app/(public)/mutate.ts"]["auth_class"], "public-or-unclassified")
+            self.assertEqual(by_f["apps/admin/src/app/api/jobs/route.ts"]["auth_class"], "session-rbac")
+
+            # Opus B2: clean-room symlink at web/node_modules or web/evil MUST exit 2 BEFORE PRUNE_DIRS skip!
+            (root / "web").mkdir()
+            (root / "web/node_modules").symlink_to("/nonexistent/ledgercheck/pkg")
+            r_cr = subprocess.run(
+                [sys.executable, str(TOOL_PATH), "audit", "--root", str(root), "--no-cache", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r_cr.returncode, 2, f"failed to refuse cleanroom symlink under web/node_modules: {r_cr.stderr}")
+
 if __name__ == "__main__":
     unittest.main()

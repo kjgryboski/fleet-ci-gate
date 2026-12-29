@@ -34,7 +34,7 @@ import sys
 import time
 from pathlib import Path
 
-CACHE_VERSION = 10
+CACHE_VERSION = 11
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 GIT_ENV_STRIP = (
     "GIT_DIR",
@@ -144,6 +144,208 @@ TRIGGER_ALTER_RE = re.compile(
     rf"\bALTER\s+TRIGGER\s+(?P<trig>{IDENT_RE})\s+ON\s+(?:(?P<schema>{IDENT_RE})\s*\.\s*)?(?P<table>{IDENT_RE})\s+RENAME\s+TO\s+(?P<new>{IDENT_RE}){END_BOUND}",
     re.IGNORECASE,
 )
+VIEW_CREATE_RE = re.compile(
+    rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?P<mat>MATERIALIZED\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?P<schema>{IDENT_RE})\s*\.\s*)?(?P<name>{IDENT_RE})(?:\s*\([^)]*\))?\s+(?:WITH\s*\([^)]*\)\s+)?AS\s+(?P<body>[^;]+);",
+    re.IGNORECASE | re.DOTALL,
+)
+VIEW_DROP_RE = re.compile(
+    rf"\bDROP\s+(?P<mat>MATERIALIZED\s+)?VIEW\s+(?:IF\s+EXISTS\s+)?(?:(?P<schema>{IDENT_RE})\s*\.\s*)?(?P<name>{IDENT_RE}){END_BOUND}",
+    re.IGNORECASE,
+)
+FK_REF_RE = re.compile(
+    rf"\bREFERENCES\s+(?:(?P<schema>{IDENT_RE})\s*\.\s*)?(?P<table>{IDENT_RE}){END_BOUND}",
+    re.IGNORECASE,
+)
+SQL_BODY_TBL_RE = re.compile(
+    rf"\b(?:FROM|JOIN|INTO|UPDATE|TRUNCATE(?:\s+TABLE)?|LOCK(?:\s+TABLE)?)\s+(?:ONLY\s+)?(?:(?P<schema>{IDENT_RE})\s*\.\s*)?(?P<table>{IDENT_RE})",
+    re.IGNORECASE,
+)
+SQL_BODY_CALL_RE = re.compile(
+    rf"(?<![A-Za-z0-9_$.])(?:(?P<schema>{IDENT_RE})\s*\.\s*)?(?P<name>{IDENT_RE})\s*\(",
+)
+SQL_CTE_START_RE = re.compile(r"\bWITH\s+(?:RECURSIVE\s+)?", re.IGNORECASE)
+SQL_CTE_NAME_RE = re.compile(rf"\s*(?P<cte>{IDENT_RE})\s*(?:\([^)]*\))?\s+AS\s+(?:(?:NOT\s+)?MATERIALIZED\s+)?\(", re.IGNORECASE | re.DOTALL)
+SQL_LINEAGE_STOPWORDS = frozenset({
+    "select", "where", "set", "values", "lateral", "unnest", "generate_series", "json_array_elements",
+    "jsonb_array_elements", "json_each", "jsonb_each", "json_each_text", "jsonb_each_text",
+    "jsonb_to_recordset", "json_to_recordset", "regexp_split_to_table", "string_to_table",
+    "only", "new", "old", "excluded", "dual", "information_schema", "pg_catalog", "pg_temp",
+    "current_timestamp", "current_date", "current_user", "session_user", "table", "row",
+    "strict", "not", "null", "true", "false", "case", "when", "then", "else", "end",
+    "and", "or", "in", "exists", "any", "all", "some", "coalesce", "nullif", "cast",
+    "count", "sum", "avg", "min", "max", "array", "array_agg", "string_agg", "json_build_object",
+    "jsonb_build_object", "json_agg", "jsonb_agg", "now", "lower", "upper", "trim", "btrim",
+    "ltrim", "rtrim", "substring", "replace", "regexp_replace", "split_part", "concat",
+    "format", "left", "right", "length", "char_length", "octet_length", "extract", "date_trunc",
+    "to_char", "to_timestamp", "to_date", "to_json", "to_jsonb", "greatest", "least", "abs",
+    "round", "floor", "ceil", "ceiling", "mod", "power", "sqrt", "md5", "encode", "decode",
+    "digest", "gen_random_uuid", "uuid_generate_v4", "pg_advisory_xact_lock", "pg_try_advisory_xact_lock",
+    "raise", "perform", "return", "execute", "insert", "update", "delete", "create", "alter", "drop",
+    "if", "elsif", "elseif", "while", "for", "loop", "begin", "declare", "exception", "found",
+})
+
+
+def _strip_sql_body_comments(sql: str) -> str:
+    """Strip -- and /* */ comments inside a function/view SQL body while preserving single-quoted strings."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            i += 1
+            while i < n:
+                c2 = sql[i]
+                out.append(c2)
+                i += 1
+                if c2 == "'":
+                    if i < n and sql[i] == "'":
+                        out.append(sql[i])
+                        i += 1
+                    else:
+                        break
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            while i < n and sql[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_fn_body_sql(header_full: str) -> str:
+    """Extract raw SQL/PLpgSQL body text from CREATE FUNCTION ... AS $tag$...$tag$ or AS '...'."""
+    m_dq = re.search(r"\bAS\s+(\$[A-Za-z_0-9]*\$)(.*?)\1", header_full, re.IGNORECASE | re.DOTALL)
+    if m_dq:
+        return m_dq.group(2)
+    m_sq = re.search(r"\bAS\s+(?:E)?'((?:[^']|'')*)'", header_full, re.IGNORECASE | re.DOTALL)
+    if m_sq:
+        return m_sq.group(1).replace("''", "'")
+    m_ba = re.search(r"\bBEGIN\s+ATOMIC\b(.*?)\bEND\b", header_full, re.IGNORECASE | re.DOTALL)
+    if m_ba:
+        return m_ba.group(1)
+    return ""
+
+
+def _extract_cte_visibility(clean_sql: str) -> dict[str, int]:
+    """Return {cte_name: min_visible_char_pos} inside a single SQL statement.
+    For non-recursive CTEs, a CTE alias is only visible AFTER its own closing `)`, so
+    `WITH orders AS (SELECT * FROM orders) SELECT * FROM orders` still sees the underlying table `orders`.
+    For `WITH RECURSIVE`, the alias is visible starting from its own opening `(`."""
+    vis: dict[str, int] = {}
+    n = len(clean_sql)
+    for wm in SQL_CTE_START_RE.finditer(clean_sql):
+        is_rec = "recursive" in wm.group(0).lower()
+        pos = wm.end()
+        while pos < n:
+            cm = SQL_CTE_NAME_RE.match(clean_sql, pos)
+            if not cm:
+                break
+            cte_nm = norm_ident(cm.group("cte"))
+            open_p = cm.end() - 1
+            close_p = find_matching_paren(clean_sql, open_p)
+            if close_p == -1:
+                break
+            if cte_nm:
+                start_vis = open_p if is_rec else (close_p + 1)
+                if cte_nm not in vis or start_vis < vis[cte_nm]:
+                    vis[cte_nm] = start_vis
+            pos = close_p + 1
+            while pos < n and clean_sql[pos].isspace():
+                pos += 1
+            if pos < n and clean_sql[pos] == ",":
+                pos += 1
+            else:
+                break
+    return vis
+
+
+def _extract_sql_lineage_refs(body_sql: str) -> tuple[list[list[str]], list[list[str]]]:
+    """Extract raw [schema_or_empty, name] table refs and function call refs from a SQL body."""
+    if not body_sql or not body_sql.strip():
+        return [], []
+    clean = _strip_sql_body_comments(body_sql)
+    # Blank out single-quoted string literals so SQL keywords inside error strings/messages don't pollute refs
+    masked_chars: list[str] = []
+    i = 0
+    n = len(clean)
+    while i < n:
+        ch = clean[i]
+        if ch == "'":
+            masked_chars.append(" ")
+            i += 1
+            while i < n:
+                c2 = clean[i]
+                masked_chars.append("\n" if c2 == "\n" else " ")
+                i += 1
+                if c2 == "'":
+                    if i < n and clean[i] == "'":
+                        masked_chars.append(" ")
+                        i += 1
+                    else:
+                        break
+            continue
+        masked_chars.append(ch)
+        i += 1
+    code = "".join(masked_chars)
+    tbl_refs: list[list[str]] = []
+    tbl_seen: set[tuple[str, str]] = set()
+    # Scope CTE names strictly per semicolon-delimited SQL statement so a CTE alias in statement 1
+    # never suppresses an independent unqualified table reference in statement 2.
+    for stmt in code.split(";"):
+        if not stmt.strip():
+            continue
+        stmt_cte_vis = _extract_cte_visibility(stmt)
+        for m in SQL_BODY_TBL_RE.finditer(stmt):
+            verb = m.group(0).lstrip().split()[0].lower()
+            sch = norm_ident(m.group("schema"))
+            tname = norm_ident(m.group("table"))
+            if not tname or tname in SQL_LINEAGE_STOPWORDS:
+                continue
+            if not sch and tname in stmt_cte_vis and m.start() >= stmt_cte_vis[tname]:
+                continue
+            if sch in ("pg_catalog", "information_schema", "pg_temp"):
+                continue
+            if verb == "into":
+                pre = stmt[max(0, m.start() - 32) : m.start()].upper()
+                if not re.search(r"\bINSERT\s+$", pre):
+                    continue
+            pair = (sch, tname)
+            if pair not in tbl_seen:
+                tbl_seen.add(pair)
+                tbl_refs.append([sch, tname])
+
+    rpc_refs: list[list[str]] = []
+    rpc_seen: set[tuple[str, str]] = set()
+    for m in SQL_BODY_CALL_RE.finditer(code):
+        sch = norm_ident(m.group("schema"))
+        fname = norm_ident(m.group("name"))
+        if not fname or fname in SQL_LINEAGE_STOPWORDS:
+            continue
+        if sch in ("pg_catalog", "information_schema", "pg_temp"):
+            continue
+        pair = (sch, fname)
+        if pair not in rpc_seen:
+            rpc_seen.add(pair)
+            rpc_refs.append([sch, fname])
+
+    return tbl_refs, rpc_refs
 SQL_CONSTRAINT_STARTS = {"constraint", "primary", "unique", "foreign", "check", "exclude", "like"}
 POLICY_FOR_RE = re.compile(r"\bFOR\s+(ALL|SELECT|INSERT|UPDATE|DELETE)\b", re.IGNORECASE)
 POLICY_TO_RE = re.compile(r"\bTO\s+(.+?)(?=\s+(?:USING|WITH\s+CHECK)\b|;|$)", re.IGNORECASE | re.DOTALL)
@@ -1419,6 +1621,7 @@ def build_index(root: Path) -> tuple[dict, float]:
 
     functions: dict[str, dict] = {}
     tables: dict[str, dict] = {}
+    views: dict[str, dict] = {}
     read_errors: list[dict] = list(disc_errors)
     seen_err_files = {e["file"] for e in read_errors}
     for de in disc_errors:
@@ -1467,9 +1670,28 @@ def build_index(root: Path) -> tuple[dict, float]:
                 "policy_history": [],
                 "triggers": {},
                 "trigger_history": [],
+                "foreign_keys": [],
                 "sql_files": [],
             }
             tables[key] = rec
+        return rec
+
+    def ensure_view(schema: str, name: str) -> dict:
+        key = tbl_key(schema, name)
+        rec = views.get(key)
+        if rec is None:
+            rec = {
+                "key": key,
+                "schema": schema,
+                "name": name,
+                "materialized": False,
+                "dropped": False,
+                "file": "",
+                "line": 0,
+                "raw_ref_tables": [],
+                "sql_files": [],
+            }
+            views[key] = rec
         return rec
 
     def add_unique_file(rec: dict, rel: str) -> None:
@@ -1503,6 +1725,8 @@ def build_index(root: Path) -> tuple[dict, float]:
             (TRIGGER_DROP_RE, "trig_drop"),
             (TRIGGER_ALTER_RE, "trig_alter"),
             (TRIGGER_CREATE_RE, "trig_create"),
+            (VIEW_DROP_RE, "view_drop"),
+            (VIEW_CREATE_RE, "view_create"),
         ):
             for m in regex.finditer(masked):
                 events.append((m.start(), kind, m))
@@ -1558,6 +1782,8 @@ def build_index(root: Path) -> tuple[dict, float]:
                 else:
                     sec = "default"
                 sp_val = _extract_search_path(header_full, header_masked)
+                body_sql = _extract_fn_body_sql(header_full)
+                raw_ref_tables, raw_ref_rpcs = _extract_sql_lineage_refs(body_sql)
                 rec = ensure_func(schema, name, sig)
                 if is_cond:
                     rec["has_conditional_ddl"] = True
@@ -1575,6 +1801,8 @@ def build_index(root: Path) -> tuple[dict, float]:
                                 "returns": ret_type,
                                 "security": sec,
                                 "search_path": sp_val,
+                                "raw_ref_tables": raw_ref_tables,
+                                "raw_ref_rpcs": raw_ref_rpcs,
                                 "conditional": True,
                             }
                         )
@@ -1592,6 +1820,8 @@ def build_index(root: Path) -> tuple[dict, float]:
                         "returns": ret_type,
                         "security": sec,
                         "search_path": sp_val,
+                        "raw_ref_tables": raw_ref_tables,
+                        "raw_ref_rpcs": raw_ref_rpcs,
                         "conditional": False,
                     }
                 )
@@ -1754,6 +1984,7 @@ def build_index(root: Path) -> tuple[dict, float]:
                     rec["columns"] = {}
                     rec["policies"] = {}
                     rec["triggers"] = {}
+                    rec["foreign_keys"] = []
                     rec["rls_enabled"] = None
                     rec["rls_forced"] = None
                     rec["rls_uncertain"] = False
@@ -1762,8 +1993,14 @@ def build_index(root: Path) -> tuple[dict, float]:
                     rec["created_in"] = f"{rel}:{line}"
                 elif rec["created_in"] is None:
                     rec["created_in"] = f"{rel}:{line}"
-                for col in parse_create_table_columns(full[open_p + 1 : close_p]):
+                tbl_body_full = full[open_p + 1 : close_p]
+                for col in parse_create_table_columns(tbl_body_full):
                     rec["columns"][col["name"]] = {"type": col["type"], "file": rel, "line": line}
+                tbl_body_masked = masked[open_p + 1 : close_p]
+                for fkm in FK_REF_RE.finditer(tbl_body_masked):
+                    fk_pair = [norm_ident(fkm.group("schema")) or schema, norm_ident(fkm.group("table"))]
+                    if fk_pair[1] and fk_pair not in rec["foreign_keys"]:
+                        rec["foreign_keys"].append(fk_pair)
                 add_unique_file(rec, rel)
 
             elif kind == "tbl_drop":
@@ -1782,6 +2019,7 @@ def build_index(root: Path) -> tuple[dict, float]:
                         rec["columns"] = {}
                         rec["policies"] = {}
                         rec["triggers"] = {}
+                        rec["foreign_keys"] = []
                         rec["rls_enabled"] = None
                         rec["rls_forced"] = None
                         rec["rls_uncertain"] = False
@@ -1794,6 +2032,12 @@ def build_index(root: Path) -> tuple[dict, float]:
                 rest_full = full[m.start("rest") : m.end("rest")]
                 rec = ensure_table(schema, name)
                 touched = False
+                rest_masked = masked[m.start("rest") : m.end("rest")]
+                for fkm in FK_REF_RE.finditer(rest_masked):
+                    fk_pair = [norm_ident(fkm.group("schema")) or schema, norm_ident(fkm.group("table"))]
+                    if fk_pair[1] and fk_pair not in rec["foreign_keys"]:
+                        rec["foreign_keys"].append(fk_pair)
+                        touched = True
                 for part in split_top_level_commas(rest_full):
                     mrls = ANCHORED_RLS_RE.match(part)
                     if mrls:
@@ -2021,6 +2265,28 @@ def build_index(root: Path) -> tuple[dict, float]:
                 rec["trigger_history"].append({"op": "CREATE", "name": tr_key, "function": fn_ref, "file": rel, "line": line, "conditional": is_cond})
                 add_unique_file(rec, rel)
 
+            elif kind == "view_drop":
+                schema = norm_ident(m.group("schema")) or "public"
+                vname = norm_ident(m.group("name"))
+                vk = tbl_key(schema, vname)
+                if vk in views and not is_cond:
+                    views[vk]["dropped"] = True
+                    add_unique_file(views[vk], rel)
+
+            elif kind == "view_create":
+                schema = norm_ident(m.group("schema")) or "public"
+                vname = norm_ident(m.group("name"))
+                vrec = ensure_view(schema, vname)
+                if not is_cond or not vrec["file"]:
+                    vrec["dropped"] = False
+                    vrec["materialized"] = bool(m.group("mat"))
+                    vrec["file"] = rel
+                    vrec["line"] = line
+                    vbody = full[m.start("body") : m.end("body")]
+                    v_tbls, _ = _extract_sql_lineage_refs(vbody)
+                    vrec["raw_ref_tables"] = v_tbls
+                add_unique_file(vrec, rel)
+
     root_res = root.resolve()
     for rel, mpath in migs:
         try:
@@ -2053,8 +2319,10 @@ def build_index(root: Path) -> tuple[dict, float]:
         "migration_count": len(migs),
         "function_count": len(functions),
         "table_count": len(tables),
+        "view_count": len(views),
         "functions": functions,
         "tables": tables,
+        "views": views,
     }
     cpath = None if incomplete else save_cache(root, index)
     index["_cache_path"] = str(cpath) if cpath is not None else None
@@ -2390,20 +2658,70 @@ def cmd_find(root: Path, substr: str, as_json: bool) -> int:
 
 def cmd_dump(root: Path, as_json: bool) -> int:
     idx, cache_hit = load_or_build(root)
-    # Count active overloads per (schema, name)
+    active_table_keys: set[str] = {
+        k for k, rec in idx["tables"].items() if not rec.get("dropped")
+    }
+    tables_by_name: dict[str, list[str]] = {}
+    for k in sorted(active_table_keys):
+        tname = idx["tables"][k].get("name") or k.split(".")[-1]
+        tables_by_name.setdefault(tname, []).append(k)
+
+    active_fn_keys: set[str] = {
+        k for k, rec in idx["functions"].items() if not rec.get("dropped")
+    }
+    fns_by_sn: dict[tuple[str, str], list[str]] = {}
+    fns_by_name: dict[str, list[str]] = {}
     overload_counts: dict[tuple[str, str], int] = {}
-    for rec in idx["functions"].values():
-        if rec.get("dropped"):
-            continue
+    for k in sorted(active_fn_keys):
+        rec = idx["functions"][k]
         sn = (rec.get("schema", "public"), rec.get("name", ""))
         overload_counts[sn] = overload_counts.get(sn, 0) + 1
+        fns_by_sn.setdefault(sn, []).append(k)
+        fns_by_name.setdefault(sn[1], []).append(k)
+
+    def _search_path_schemas(sp: str | None, fallback_schema: str) -> list[str]:
+        out_s: list[str] = []
+        if sp:
+            for tok in re.split(r"[,\s]+", sp):
+                c = norm_ident(tok.strip())
+                if c and c not in ("pg_temp", "pg_catalog") and c not in out_s:
+                    out_s.append(c)
+        if fallback_schema and fallback_schema not in out_s:
+            out_s.append(fallback_schema)
+        if "public" not in out_s:
+            out_s.append("public")
+        return out_s
+
+    def _resolve_tbl_pair(sch: str, tname: str, sp_schemas: list[str]) -> list[str]:
+        if sch:
+            cand = tbl_key(sch, tname)
+            return [cand] if cand in active_table_keys else []
+        for s in sp_schemas:
+            cand = tbl_key(s, tname)
+            if cand in active_table_keys:
+                return [cand]
+        cands = tables_by_name.get(tname, [])
+        return list(cands) if len(cands) == 1 else []
+
+    def _resolve_fn_pair(sch: str, fname: str, sp_schemas: list[str], self_key: str) -> list[str]:
+        if sch:
+            return [k for k in fns_by_sn.get((sch, fname), []) if k != self_key]
+        for s in sp_schemas:
+            hits = [k for k in fns_by_sn.get((s, fname), []) if k != self_key]
+            if hits:
+                return hits
+        cands = [k for k in fns_by_name.get(fname, []) if k != self_key]
+        return cands if len(cands) <= 3 else []
+
+    tbl_ref_by_rpcs: dict[str, set[str]] = {}
+    tbl_ref_by_views: dict[str, set[str]] = {}
+    tbl_ref_by_fks: dict[str, set[str]] = {}
 
     funcs_out = {}
     for k, rec in sorted(idx["functions"].items()):
         latest = _pick_latest_def(rec)
         sec = latest.get("security") if isinstance(latest, dict) else None
         if not sec:
-            # Fallback to alters if alter-only function record
             for alt in reversed(rec.get("alters") or []):
                 op = str(alt.get("op") or "")
                 if op == "SECURITY DEFINER":
@@ -2416,6 +2734,23 @@ def cmd_dump(root: Path, as_json: bool) -> int:
         fpath = (latest.get("file") if isinstance(latest, dict) else None) or ((rec.get("sql_files") or [""])[-1])
         fline = int((latest.get("line") if isinstance(latest, dict) else None) or 0)
         sn = (rec.get("schema", "public"), rec.get("name") or k)
+        ref_tables: list[str] = []
+        ref_rpcs: list[str] = []
+        if not rec.get("dropped") and isinstance(latest, dict):
+            sp_schemas = _search_path_schemas(latest.get("search_path"), sn[0])
+            rt_set: set[str] = set()
+            for rpair in latest.get("raw_ref_tables") or []:
+                if isinstance(rpair, list) and len(rpair) == 2:
+                    for tk in _resolve_tbl_pair(str(rpair[0]), str(rpair[1]), sp_schemas):
+                        rt_set.add(tk)
+                        tbl_ref_by_rpcs.setdefault(tk, set()).add(k)
+            rr_set: set[str] = set()
+            for rpair in latest.get("raw_ref_rpcs") or []:
+                if isinstance(rpair, list) and len(rpair) == 2:
+                    for rk2 in _resolve_fn_pair(str(rpair[0]), str(rpair[1]), sp_schemas, k):
+                        rr_set.add(rk2)
+            ref_tables = sorted(rt_set)
+            ref_rpcs = sorted(rr_set)
         funcs_out[k] = {
             "key": k,
             "name": rec.get("name") or k,
@@ -2428,7 +2763,47 @@ def cmd_dump(root: Path, as_json: bool) -> int:
             "line": fline,
             "sql_files": list(rec.get("sql_files") or []),
             "overloads": overload_counts.get(sn, 0 if rec.get("dropped") else 1),
+            **({"referenced_tables": ref_tables} if ref_tables else {}),
+            **({"referenced_rpcs": ref_rpcs} if ref_rpcs else {}),
         }
+
+    views_out = {}
+    for vk, vrec in sorted((idx.get("views") or {}).items()):
+        if vrec.get("dropped"):
+            continue
+        sp_schemas = _search_path_schemas(None, vrec.get("schema", "public"))
+        vt_set: set[str] = set()
+        for rpair in vrec.get("raw_ref_tables") or []:
+            if isinstance(rpair, list) and len(rpair) == 2:
+                for tk in _resolve_tbl_pair(str(rpair[0]), str(rpair[1]), sp_schemas):
+                    vt_set.add(tk)
+                    tbl_ref_by_views.setdefault(tk, set()).add(vk)
+        views_out[vk] = {
+            "key": vk,
+            "name": vrec.get("name") or vk,
+            "schema": vrec.get("schema", "public"),
+            "materialized": bool(vrec.get("materialized", False)),
+            "file": vrec.get("file", ""),
+            "line": int(vrec.get("line", 0)),
+            "referenced_tables": sorted(vt_set),
+            "sql_files": list(vrec.get("sql_files") or []),
+        }
+
+    # Resolve foreign keys across active tables
+    resolved_fks: dict[str, list[str]] = {}
+    for k, rec in sorted(idx["tables"].items()):
+        if rec.get("dropped"):
+            continue
+        sp_schemas = _search_path_schemas(None, rec.get("schema", "public"))
+        fk_set: set[str] = set()
+        for fpair in rec.get("foreign_keys") or []:
+            if isinstance(fpair, list) and len(fpair) == 2:
+                for parent_tk in _resolve_tbl_pair(str(fpair[0]), str(fpair[1]), sp_schemas):
+                    if parent_tk != k:
+                        fk_set.add(parent_tk)
+                        tbl_ref_by_fks.setdefault(parent_tk, set()).add(k)
+        if fk_set:
+            resolved_fks[k] = sorted(fk_set)
 
     tables_out = {}
     for k, rec in sorted(idx["tables"].items()):
@@ -2444,6 +2819,10 @@ def cmd_dump(root: Path, as_json: bool) -> int:
         elif rec.get("sql_files"):
             tfile = rec["sql_files"][0]
         rls_forced = bool(rec.get("rls_forced", False))
+        fks = resolved_fks.get(k, [])
+        ref_rpcs = sorted(tbl_ref_by_rpcs.get(k, set()))
+        ref_views = sorted(tbl_ref_by_views.get(k, set()))
+        ref_fks = sorted(tbl_ref_by_fks.get(k, set()))
         tables_out[k] = {
             "key": k,
             "name": rec.get("name") or k,
@@ -2460,6 +2839,10 @@ def cmd_dump(root: Path, as_json: bool) -> int:
             "rls_forced_uncertain": bool(rec.get("rls_forced_uncertain", False)),
             "policies": list(rec.get("policies", {}).values()),
             "triggers": list(rec.get("triggers", {}).values()),
+            **({"foreign_keys": fks} if fks else {}),
+            **({"referenced_by_rpcs": ref_rpcs} if ref_rpcs else {}),
+            **({"referenced_by_views": ref_views} if ref_views else {}),
+            **({"referenced_by_fks": ref_fks} if ref_fks else {}),
         }
 
     out = {
@@ -2472,11 +2855,14 @@ def cmd_dump(root: Path, as_json: bool) -> int:
         "migration_count": idx["migration_count"],
         "function_count": idx["function_count"],
         "table_count": idx["table_count"],
+        "view_count": len(views_out),
         "functions": funcs_out,
         "tables": tables_out,
+        "views": views_out,
     }
     print(json.dumps(out, indent=2 if as_json else None, sort_keys=True))
     return 0
+
 
 def cmd_status(root: Path, as_json: bool) -> int:
     idx, cache_hit = load_or_build(root)

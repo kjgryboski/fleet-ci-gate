@@ -129,7 +129,7 @@ jobs:
           print(f"### Repo Map & Code Graph (`{sys.argv[2]}` @ `{sys.argv[3]}`)")
           print("| Metric | Value |")
           print("|---|---:|")
-          for k in ("tracked_files", "indexed_code_files", "truncated_files", "skipped_large_files", "ts_parser", "api_routes", "server_actions", "sql_tables", "sql_rpcs", "hubs", "cycles"):
+          for k in ("tracked_files", "indexed_code_files", "truncated_files", "skipped_large_files", "ts_parser", "api_routes", "server_actions", "sql_tables", "sql_tables_via_rpc_linked", "sql_rpcs", "sql_views", "hubs", "cycles", "type_cycles", "design_catalog_entries"):
               if k in st:
                   print(f"| `{k}` | `{st[k]}` |")
           print(f"| `incomplete` | `{data.get('incomplete')}` |")
