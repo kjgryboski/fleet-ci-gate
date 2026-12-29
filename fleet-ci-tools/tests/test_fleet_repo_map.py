@@ -3682,5 +3682,43 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
             self.assertIn("vaultdash", fi_d["cross_repo_consumers"], f"dir index export missed consumer: {fi_d}")
 
 
+
+    def test_v22_hydrate_matches_run_scoped_repo_graph_artifact_prefix(self):
+        import importlib.machinery, importlib.util, io, zipfile
+        from unittest import mock
+        loader = importlib.machinery.SourceFileLoader("frm_hyd_pref", str(TOOL_PATH))
+        spec = importlib.util.spec_from_loader("frm_hyd_pref", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        sha = "f" * 40
+        g_obj = {
+            "schema_version": 1, "tool_version": mod.VERSION, "repo": "ops-steward", "git_head": sha,
+            "incomplete": False, "stacks": ["python"], "stats": {"indexed_code_files": 1},
+            "nodes": {"files": {}, "routes": [], "sql_rpcs": {}, "sql_tables": {}, "workflows": [], "context_manifest_routes": []},
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("repo-graph.json", json.dumps(g_obj))
+        zip_bytes = buf.getvalue()
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"FLEET_REPO_MAP_STATE_DIR": str(Path(td) / "st")}):
+                def fake_run(cmd, **kw):
+                    joined = " ".join(str(x) for x in cmd)
+                    if "artifacts?name=repo-graph" in joined:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"artifacts": []}), stderr="")
+                    if "artifacts?per_page=100" in joined:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"artifacts": [
+                            {"id": 999, "name": "repo-graph-123456", "expired": False, "size_in_bytes": len(zip_bytes), "workflow_run": {"head_sha": sha}}
+                        ]}), stderr="")
+                    if "/actions/artifacts/999/zip" in joined:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=zip_bytes, stderr=b"")
+                    raise AssertionError(f"unexpected cmd: {cmd}")
+                with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                    res = mod._hydrate_ci_graph(None, repo_slug="kjgryboski/ops-steward", allow_latest=True)
+                    self.assertTrue(res["ok"], res)
+                    self.assertEqual(res["repo"], "ops-steward")
+                    self.assertEqual(res["sha"], sha)
+
+
 if __name__ == "__main__":
     unittest.main()
