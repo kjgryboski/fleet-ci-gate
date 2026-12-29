@@ -1,5 +1,7 @@
 {
   "contracts": {
+    "ci_gate_consumers": {},
+    "design_catalogs": {},
     "openapi_providers": {},
     "shared_packages": {},
     "topology_pins": {},
@@ -10,9 +12,11 @@
   "repos": {
     "workspace": {
       "api_routes": 1,
+      "cron_linked_routes": 0,
       "cycles": 0,
       "files": 2,
       "sha": "<head>",
+      "skipped_large_files": 0,
       "sql_rpcs": 1,
       "sql_tables": 1,
       "stacks": [
@@ -21,7 +25,8 @@
       "tool_version": "<version>",
       "top_hubs": [
         "app/api/feed/route.ts"
-      ]
+      ],
+      "ui_linked_routes": 0
     }
   },
   "schema_version": 1,

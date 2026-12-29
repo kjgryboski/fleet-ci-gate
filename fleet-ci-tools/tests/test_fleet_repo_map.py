@@ -28,7 +28,7 @@ class TestFleetRepoMap(unittest.TestCase):
     def test_version(self):
         r = self._run("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.3.2")
+        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.4.0")
 
     def test_cleanroom_exit_2(self):
         for tok in ("ledgercheck", "lcui", "fliff-kalshi-tracker"):
@@ -778,7 +778,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
     def test_version_is_1_0_1(self) -> None:
         r = self._run("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("2.3.2", r.stdout)
+        self.assertIn("2.4.0", r.stdout)
 
     def test_git_ls_files_error_exits_3(self) -> None:
         import shutil, stat
@@ -1888,7 +1888,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
             (root / "src/lib/a.ts").write_text("export const a = 1;\n", encoding="utf-8")
             (root / "src/lib/b.ts").write_text("import { a } from './a'; export const b = a + 1;\n", encoding="utf-8")
             (root / "test/a.test.ts").write_text("import { b } from '../src/lib/b'; console.log(b);\n", encoding="utf-8")
-            (root / "src/lib/huge.ts").write_text("export const x = '" + ("0" * (520 * 1024)) + "';\n", encoding="utf-8")
+            (root / "src/lib/huge.ts").write_text("export const x = '" + ("0" * (2100 * 1024)) + "';\n", encoding="utf-8")
             self._init_git(root)
 
             env = dict(os.environ)
@@ -2265,7 +2265,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
             )
             # Single oversized schema (>512 KiB) must be counted ONCE in skipped_large_files (union, not 2)
             (root / "src/db/schema.ts").write_text(
-                'export const x = "' + ("a" * (530 * 1024)) + '";\n',
+                'export const x = "' + ("a" * (2100 * 1024)) + '";\n',
                 encoding="utf-8",
             )
             self._init_git(root)
@@ -4342,21 +4342,26 @@ class MapsV23PrecisionLineageAndHealthTests(unittest.TestCase):
         self.assertNotIn("private.sync_closure_fn()", ov["dead_rpc_candidates"])
         self.assertIn("public.truly_dead_rpc()", ov["dead_rpc_candidates"])
 
-        # 4. 2.3.x CI graph compatibility (2.3.0 & 2.3.1 accepted; 2.2.0 rejected)
+        # 4. 2.4.x strict CI graph compatibility + 2.3.x cross-repo prev-minor bridge (2.2.0 rejected)
         sha40 = "a" * 40
         base_obj = {
             "schema_version": mod.GRAPH_SCHEMA_VERSION,
-            "tool_version": "2.3.0",
+            "tool_version": "2.4.0",
             "incomplete": False,
             "repo": "demo",
             "git_head": sha40,
             "nodes": {},
         }
         self.assertEqual(mod._validate_ci_graph_obj(base_obj, "demo"), sha40)
-        self.assertEqual(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.3.1"}, "demo"), sha40)
-        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.2.0"}, "demo"))
-        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.3.bad"}, "demo"))
-        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": " 2.3.0 "}, "demo"))
+        self.assertEqual(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.4.1"}, "demo"), sha40)
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.3.2"}, "demo"))
+        self.assertEqual(
+            mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.3.2"}, "demo", allow_prev_minor=True),
+            sha40,
+        )
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.2.0"}, "demo", allow_prev_minor=True))
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.4.bad"}, "demo"))
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": " 2.4.0 "}, "demo"))
 
         # 5. Isolated view-only table in overlay + 1 file / 2 files pluralization in _build_fleet_graph
         view_graph = {
@@ -4412,6 +4417,358 @@ class MapsV23PrecisionLineageAndHealthTests(unittest.TestCase):
         _fg, fg_md = mod._build_fleet_graph(hydrated_graphs=hydrated_pair)
         self.assertIn("`app-one` (1 file)", fg_md)
         self.assertIn("`app-two` (2 files)", fg_md)
+
+
+
+
+class MapsV24TopHalfAndSubcommandsTests(unittest.TestCase):
+    def _run_cli(self, args: list[str], env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("GIT_", "TSGO_LSP_", "ROUTE_AUTH_MAP_", "SQL_RPC_MAP_", "FLEET_REPO_MAP_"))
+            and k != "FLYWHEEL_BEAD"
+        }
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run([sys.executable, str(TOOL_PATH), *args], env=env, capture_output=True, text=True, timeout=60)
+
+    def _init_git(self, root: Path) -> None:
+        genv = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        genv["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        genv["GIT_CONFIG_NOSYSTEM"] = "1"
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, env=genv, check=True)
+        subprocess.run(["git", "add", "."], cwd=root, env=genv, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "init"],
+            cwd=root, env=genv, check=True,
+        )
+
+    def test_v24_top_half_ui_cron_lineage_tests_for_pack_risk_rank_and_large_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-v24"
+            (root / "src/app/api/billing/[id]").mkdir(parents=True)
+            (root / "src/app/api/cron/sync").mkdir(parents=True)
+            (root / "src/app/api/unrelated").mkdir(parents=True)
+            (root / "src/components").mkdir(parents=True)
+            (root / "src/lib").mkdir(parents=True)
+            (root / "src/__tests__").mkdir(parents=True)
+            (root / "supabase/migrations").mkdir(parents=True)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / "package.json").write_text('{"dependencies":{"next":"15","@supabase/supabase-js":"2"}}')
+            (root / "supabase/migrations/001_billing.sql").write_text(
+                "CREATE TABLE public.billing_invoices (id uuid primary key, amount int);\n"
+                "CREATE FUNCTION public.charge_invoice() RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ UPDATE public.billing_invoices SET amount = 0; $$;\n"
+            )
+            (root / "src/app/api/billing/[id]/route.ts").write_text(
+                'import { createAdminClient } from "@/lib/supabase";\n'
+                'export async function POST(req: Request) {\n'
+                '  const sb = createAdminClient();\n'
+                '  return sb.rpc("charge_invoice");\n'
+                '}\n'
+            )
+            (root / "src/app/api/cron/sync/route.ts").write_text(
+                'export async function GET(req: Request) { return verifyCronSecret(req); }\n'
+            )
+            (root / "src/app/api/unrelated/route.ts").write_text(
+                'export async function GET(req: Request) { return requireUser(req); }\n'
+            )
+            # UI component calling dynamic /api/billing/${id} plus a bare /api/${x} wildcard that must NOT carpet-bomb /api/unrelated!
+            (root / "src/components/BillingCard.tsx").write_text(
+                'export async function pay(id: string, dyn: string) {\n'
+                '  await fetch(`/api/billing/${id}`, { method: "POST" });\n'
+                '  await fetch(`/api/${dyn}`);\n'
+                '}\n'
+            )
+            # Generated route manifest must NOT appear as a UI caller!
+            (root / "src/lib/api-route-manifest.generated.ts").write_text(
+                'export const ROUTES = ["/api/billing/[id]", "/api/unrelated"];\n'
+            )
+            # Large source file >512KB (<2MiB) MUST be indexed, NOT skipped!
+            big_pad = "// " + ("x" * 100 + "\n") * 6000
+            (root / "src/lib/supabase.ts").write_text(
+                big_pad + "export function createAdminClient() { return { rpc: () => null }; }\n"
+            )
+            (root / "src/__tests__/billing.test.ts").write_text(
+                'import { POST } from "../app/api/billing/[id]/route";\n'
+                'test("billing", () => { expect(POST).toBeDefined(); });\n'
+            )
+            (root / "vercel.json").write_text(
+                json.dumps({"crons": [{"path": "/api/cron/sync", "schedule": "*/5 * * * *"}]})
+            )
+            (root / ".github/workflows/nightly.yml").write_text(
+                "name: Nightly\non:\n  schedule:\n    - cron: '0 2 * * *'\njobs:\n  ping:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl https://example.com/api/cron/sync\n"
+            )
+            self._init_git(root)
+
+            # 1. Graph: large file indexed (0 skipped), top-half stitched cleanly without carpet-bombing or generated-manifest noise
+            g_res = self._run_cli(["graph", "--root", str(root), "--no-cache", "--json"])
+            self.assertEqual(g_res.returncode, 0, g_res.stderr)
+            g = json.loads(g_res.stdout)
+            self.assertFalse(g["incomplete"], g["errors"])
+            self.assertEqual(g["stats"]["skipped_large_files"], 0)
+            self.assertIn("src/lib/supabase.ts", g["nodes"]["files"])
+            self.assertEqual(g["stats"]["ui_linked_routes"], 1)
+            self.assertEqual(g["stats"]["cron_linked_routes"], 1)
+            by_rt = {r["route"]: r for r in g["nodes"]["routes"]}
+            self.assertEqual(by_rt["/api/billing/[id]"]["ui_callers"], ["src/components/BillingCard.tsx"])
+            self.assertNotIn("ui_callers", by_rt["/api/unrelated"])
+            cron_srcs = {c["source"] for c in by_rt["/api/cron/sync"]["cron_callers"]}
+            self.assertEqual(cron_srcs, {"vercel.json", ".github/workflows/nightly.yml"})
+            self.assertEqual(g["nodes"]["files"]["src/components/BillingCard.tsx"]["calls_routes"], ["/api/billing/[id]"])
+
+            # 2. Blast-radius & diff-impact propagate UI + Cron callers end-to-end
+            br_res = self._run_cli(["blast-radius", "public.billing_invoices", "--root", str(root), "--no-cache", "--json"])
+            self.assertEqual(br_res.returncode, 0, br_res.stderr)
+            br = json.loads(br_res.stdout)
+            self.assertEqual(br["ui_callers"], ["src/components/BillingCard.tsx"])
+
+            di_res = self._run_cli([
+                "diff-impact", "--root", str(root), "--files", "supabase/migrations/001_billing.sql", "--no-cache", "--markdown",
+            ])
+            self.assertEqual(di_res.returncode, 0, di_res.stderr)
+            self.assertIn("src/components/BillingCard.tsx", di_res.stdout)
+
+            # 3. Health reports top_half coverage
+            h_res = self._run_cli(["health", "--root", str(root), "--no-cache", "--json"])
+            self.assertEqual(h_res.returncode, 0, h_res.stderr)
+            h = json.loads(h_res.stdout)
+            self.assertEqual(h["top_half"]["ui_linked_routes"], 1)
+            self.assertEqual(h["top_half"]["cron_linked_routes"], 1)
+            self.assertEqual(h["top_half"]["linked_routes"], 2)
+
+            # 4. tests-for JSON + --cmd
+            tf_res = self._run_cli(["tests-for", "public.billing_invoices", "--root", str(root), "--no-cache", "--json"])
+            self.assertEqual(tf_res.returncode, 0, tf_res.stderr)
+            tf = json.loads(tf_res.stdout)
+            self.assertIn("src/__tests__/billing.test.ts", tf["affected_tests"])
+            self.assertIn("vitest", tf["by_runner"])
+            self.assertIn("hz --time 2m", tf["hz_command"])
+
+            tf_cmd = self._run_cli(["tests-for", "public.billing_invoices", "--root", str(root), "--no-cache", "--cmd"])
+            self.assertEqual(tf_cmd.returncode, 0, tf_cmd.stderr)
+            self.assertTrue(tf_cmd.stdout.strip().startswith("hz --time 2m "))
+
+            # 5. pack JSON + Markdown with protected_labels & budget truncation
+            pk_res = self._run_cli([
+                "pack", "src/app/api/billing/[id]/route.ts", "--root", str(root), "--no-cache", "--budget", "600", "--json",
+            ])
+            self.assertEqual(pk_res.returncode, 0, pk_res.stderr)
+            pk = json.loads(pk_res.stdout)
+            self.assertIn("money", pk["protected_labels"])
+            self.assertIn("auth", pk["protected_labels"])
+            self.assertIn("service_role", pk["protected_labels"])
+            self.assertIn("rls_disabled", pk["protected_labels"])
+            self.assertIn("security_definer", pk["protected_labels"])
+            self.assertEqual(pk["ui_callers"], ["src/components/BillingCard.tsx"])
+
+            pk_md = self._run_cli(["pack", "src/app/api/billing/[id]/route.ts", "--root", str(root), "--no-cache"])
+            self.assertEqual(pk_md.returncode, 0, pk_md.stderr)
+            self.assertIn("# Context Pack:", pk_md.stdout)
+            self.assertIn("src/components/BillingCard.tsx", pk_md.stdout)
+
+            # 6. risk-rank scores the service_role + money + RLS-off + security_definer billing route at #1
+            rr_res = self._run_cli(["risk-rank", "--root", str(root), "--no-cache", "--top", "5", "--json"])
+            self.assertEqual(rr_res.returncode, 0, rr_res.stderr)
+            rr = json.loads(rr_res.stdout)
+            self.assertGreaterEqual(len(rr["top"]), 1)
+            self.assertEqual(rr["top"][0]["file"], "src/app/api/billing/[id]/route.ts")
+            self.assertIn("service_role", rr["top"][0]["reasons"])
+
+            # 7. Clean-room exit 2 refusal on all 3 new subcommands (tests-for, pack, risk-rank)
+            cr_root = Path(td) / "ledgercheck"
+            cr_root.mkdir()
+            for sub in ("tests-for", "pack", "risk-rank"):
+                p_cr = self._run_cli([sub, "--root", str(cr_root), "--json"])
+                self.assertEqual(p_cr.returncode, 2, f"{sub} failed clean-room exit 2: {p_cr.stderr}")
+                self.assertEqual(p_cr.stdout, "")
+                self.assertIn("refused", p_cr.stderr.lower())
+
+    def test_v24_expanded_fleet_contract_graph_and_swift_client_refs(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        spec = importlib.util.spec_from_loader("frm_v24_mod", importlib.machinery.SourceFileLoader("frm_v24_mod", str(TOOL_PATH)))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            topo_p = Path(td) / "topology.json"
+            topo_p.write_text(json.dumps({
+                "scan": {
+                    "pins": {
+                        "fleet_ci_gate_tools": {"sha256:aaa": ["vaultdash:.github/workflows/ci.yml", "bookclub:.github/workflows/ci.yml"]},
+                        "context_governance": {"476a1142": ["kj-brain:.github/workflows/context-budget.yml"]},
+                    }
+                }
+            }), encoding="utf-8")
+            fake_loaded = {
+                "komplex-v2": ("111111111111", {
+                    "tool_version": "2.4.0",
+                    "stacks": ["go", "openapi-postgres"],
+                    "stats": {"indexed_code_files": 100, "api_routes": 20, "ui_linked_routes": 5, "cron_linked_routes": 1, "skipped_large_files": 0, "sql_tables": 10, "sql_rpcs": 4, "cycles": 0},
+                    "hubs": [],
+                    "nodes": {"files": {}, "workflows": []},
+                }),
+                "design-library": ("222222222222", {
+                    "tool_version": "2.4.0",
+                    "stacks": ["design-library"],
+                    "stats": {"indexed_code_files": 12, "api_routes": 0, "ui_linked_routes": 0, "cron_linked_routes": 0, "skipped_large_files": 0, "sql_tables": 0, "sql_rpcs": 0, "cycles": 0},
+                    "hubs": [],
+                    "design_catalog": {"source": "designs.json", "total_designs": 307, "pieces_dirs": 310, "by_app": {"vaultdash": 42}},
+                    "nodes": {"files": {}, "workflows": []},
+                }),
+            }
+            fg, md = mod._build_fleet_graph(topology_path=topo_p, hydrated_graphs=fake_loaded)
+            self.assertTrue(fg["ok"])
+            self.assertEqual(fg["contracts"]["ci_gate_consumers"]["fleet_ci_gate_tools"], ["bookclub", "vaultdash"])
+            self.assertIn("design-library", fg["contracts"]["design_catalogs"])
+            self.assertIn("## CI Gate & Governance Pin Consumers", md)
+            self.assertIn("## OpenAPI Providers & Client Surfaces", md)
+            self.assertIn("## Design Library Catalogs", md)
+            self.assertIn("5u/1c", md)
+
+            # Swift client API ref extraction & strict wildcard matching
+            self.assertTrue(mod._route_matches_client_ref("/v1/facilities/{facilityID}/courts", "/v1/facilities/*/courts"))
+            self.assertFalse(mod._route_matches_client_ref("/api/unrelated", "/api/*"))
+            self.assertTrue(mod._route_matches_client_ref("/api/[slug]", "/api/*"))
+
+    def test_v24_r1_review_regressions_hydration_cap_vercel_fp_pack_sqlite_and_lineage(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        spec = importlib.util.spec_from_loader("frm_v24_r2_mod", importlib.machinery.SourceFileLoader("frm_v24_r2_mod", str(TOOL_PATH)))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # B1: FLEET_REPO_MAP_MAX_FILE_BYTES must be in HYDRATION_CAP_ENV_KEYS
+        self.assertIn("FLEET_REPO_MAP_MAX_FILE_BYTES", mod.HYDRATION_CAP_ENV_KEYS)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-r2"
+            xdg = Path(td) / "xdg"
+            xdg.mkdir(mode=0o700)
+            (root / "web/portal/app/api/billing/[id]").mkdir(parents=True)
+            (root / "web/portal/app/api/billing/checkout").mkdir(parents=True)
+            (root / "web/portal/app/api/orders/[id]/lines").mkdir(parents=True)
+            (root / "web/portal/app/api/orders").mkdir(parents=True, exist_ok=True)
+            (root / "web/portal/components").mkdir(parents=True)
+            (root / "web/portal/lib/api/billing").mkdir(parents=True)
+            (root / "ios").mkdir(parents=True)
+            (root / "src/db").mkdir(parents=True)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / "package.json").write_text('{"dependencies":{"next":"15","@libsql/client":"0.14","drizzle-orm":"0.40"}}')
+            (root / "src/db/schema.ts").write_text(
+                'import { sqliteTable, text } from "drizzle-orm/sqlite-core";\n'
+                'export const stripeCustomers = sqliteTable("stripe_customers", { id: text("id") });\n'
+            )
+            (root / "web/portal/lib/api/billing/helper.ts").write_text("export const h = 1;\n")
+            (root / "web/portal/app/api/billing/[id]/route.ts").write_text(
+                'export async function GET(req: Request) { return requireUser(req); }\n'
+            )
+            (root / "web/portal/app/api/billing/checkout/route.ts").write_text(
+                'import { stripeCustomers } from "../../../../../src/db/schema";\n'
+                'export async function POST(req: Request) { return db.select().from(stripeCustomers); }\n'
+            )
+            (root / "web/portal/app/api/orders/route.ts").write_text(
+                'export async function GET(req: Request) { return requireUser(req); }\n'
+            )
+            (root / "web/portal/app/api/orders/[id]/lines/route.ts").write_text(
+                'export async function GET(req: Request) { return requireUser(req); }\n'
+            )
+            # UI component: imports from .../api/billing/helper (MUST NOT create fake /api/billing/[id] caller!),
+            # calls static /api/billing/checkout (MUST NOT be hijacked by /api/billing/[id]!),
+            # and concatenates "/api/orders/" + id + "/lines" (MUST match /api/orders/[id]/lines ONLY, NOT /api/orders!).
+            (root / "web/portal/components/Checkout.tsx").write_text(
+                'import { h } from "../lib/api/billing/helper";\n'
+                'export async function run(id: string) {\n'
+                '  await fetch("/api/billing/checkout");\n'
+                '  await fetch("/api/orders/" + id + "/lines");\n'
+                '  return h;\n'
+                '}\n'
+            )
+            # Swift file with NO struct/class/enum declarations and an https:// URL literal
+            (root / "ios/client.swift").write_text(
+                'let url = "https://api.example.com/api/billing/checkout"\n'
+            )
+            (root / "web/portal/vercel.json").write_text(
+                json.dumps({"crons": [{"path": "/api/billing/checkout", "schedule": "0 * * * *"}]})
+            )
+            (root / ".github/workflows/cron.yml").write_text(
+                "name: Cron\non:\n  schedule:\n    - cron: '*/10 * * * *'\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl https://x.test/api/orders\n"
+            )
+            self._init_git(root)
+
+            env = {"XDG_RUNTIME_DIR": str(xdg)}
+            g_res = self._run_cli(["graph", "--root", str(root), "--live", "--json"], env_extra=env)
+            self.assertEqual(g_res.returncode, 0, g_res.stderr)
+            g = json.loads(g_res.stdout)
+            by_rt = {r["route"]: r for r in g["nodes"]["routes"]}
+
+            # B4: Static sibling checkout NOT hijacked by /api/billing/[id]; import specifier NOT a caller!
+            self.assertNotIn("ui_callers", by_rt["/api/billing/[id]"])
+            self.assertNotIn("cron_callers", by_rt["/api/billing/[id]"])
+            self.assertEqual(by_rt["/api/billing/checkout"]["ui_callers"], ["ios/client.swift", "web/portal/components/Checkout.tsx"])
+            self.assertEqual(len(by_rt["/api/billing/checkout"]["cron_callers"]), 1)
+            # B4: + chain "/api/orders/" + id + "/lines" matches ONLY /api/orders/[id]/lines, NOT parent /api/orders!
+            self.assertEqual(by_rt["/api/orders/[id]/lines"]["ui_callers"], ["web/portal/components/Checkout.tsx"])
+            self.assertNotIn("ui_callers", by_rt["/api/orders"])
+
+            # B3: Pack starting from UI component pulls forward lineage (Checkout.tsx -> /api/billing/checkout -> sqlite stripe_customers),
+            # matches money label on SQL table, and NEVER falsely labels SQLite table as rls_disabled!
+            pk_res = self._run_cli(["pack", "web/portal/components/Checkout.tsx", "--root", str(root), "--no-cache", "--json"], env_extra=env)
+            self.assertEqual(pk_res.returncode, 0, pk_res.stderr)
+            pk = json.loads(pk_res.stdout)
+            self.assertIn("money", pk["protected_labels"])
+            self.assertNotIn("rls_disabled", pk["protected_labels"])
+            self.assertTrue(any(r["route"] == "/api/billing/checkout" for r in pk["routes"]))
+            self.assertTrue(any("stripe_customers" in tk for tk in pk["tables"]), pk["tables"])
+
+            # Plural & PascalCase protected labels (Opus N1 / Astra P2)
+            self.assertIn("money", mod._classify_protected_labels(["src/app/api/payments/route.ts"], [], {}, {}))
+            self.assertIn("money", mod._classify_protected_labels(["src/components/BillingCard.tsx"], [], {}, {}))
+            self.assertIn("auth", mod._classify_protected_labels(["public.sessions"], [], {}, {}))
+            self.assertNotIn("auth", mod._classify_protected_labels(["src/lib/author.ts"], [], {}, {}))
+
+            # Preserved-mtime same-size dirty Swift edit must invalidate warm live cache via ctime_ns/ino!
+            sw_p = root / "ios/client.swift"
+            sw_p.write_text('let url = "https://api.example.com/api/billing/checkout"\n', encoding="utf-8")
+            st0 = os.stat(sw_p)
+            self._run_cli(["graph", "--root", str(root), "--live", "--json"], env_extra=env)
+            # Same byte length ("checkout" -> "invoices"), restore exact mtime -> ctime changes on write!
+            sw_p.write_text('let url = "https://api.example.com/api/billing/invoices"\n', encoding="utf-8")
+            os.utime(sw_p, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+            g_sw_warm = json.loads(self._run_cli(["graph", "--root", str(root), "--live", "--json"], env_extra=env).stdout)
+            by_rt_sw = {r["route"]: r for r in g_sw_warm["nodes"]["routes"]}
+            self.assertIn("ios/client.swift", by_rt_sw["/api/billing/[id]"].get("ui_callers", []))
+            self.assertNotIn("ios/client.swift", by_rt_sw["/api/billing/checkout"].get("ui_callers", []))
+
+            # B2: Workspace vercel.json chmod 000 invalidates warm live cache (exact cold-vs-warm parity!)
+            vpath = root / "web/portal/vercel.json"
+            if os.name == "posix" and os.geteuid() != 0:
+                os.chmod(vpath, 0o000)
+                try:
+                    g_warm = json.loads(self._run_cli(["graph", "--root", str(root), "--live", "--json"], env_extra=env).stdout)
+                    g_cold = json.loads(self._run_cli(["graph", "--root", str(root), "--no-cache", "--json"], env_extra=env).stdout)
+                    self.assertEqual(
+                        {r["route"]: r.get("cron_callers") for r in g_warm["nodes"]["routes"]},
+                        {r["route"]: r.get("cron_callers") for r in g_cold["nodes"]["routes"]},
+                    )
+                finally:
+                    os.chmod(vpath, 0o644)
+
+            # B1: Custom FLEET_REPO_MAP_MAX_FILE_BYTES bypasses default CI hydration
+            state_dir = Path(td) / "state"
+            ci_dir = state_dir / "ci-cache"
+            ci_dir.mkdir(parents=True, mode=0o700)
+            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            g_ci = dict(g)
+            g_ci["git_head"] = head_sha
+            (ci_dir / f"{g['repo']}-{head_sha[:12]}.json.gz").write_bytes(gzip.compress(json.dumps(g_ci).encode()))
+            os.chmod(ci_dir / f"{g['repo']}-{head_sha[:12]}.json.gz", 0o600)
+            env_cap = {"XDG_RUNTIME_DIR": str(xdg), "FLEET_REPO_MAP_STATE_DIR": str(state_dir), "FLEET_REPO_MAP_MAX_FILE_BYTES": "65536"}
+            g_cap = json.loads(self._run_cli(["graph", "--root", str(root), "--live", "--json"], env_extra=env_cap).stdout)
+            self.assertFalse(g_cap.get("hydrated_from_ci", False))
 
 
 if __name__ == "__main__":
