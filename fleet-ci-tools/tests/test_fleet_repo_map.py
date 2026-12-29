@@ -4722,6 +4722,26 @@ class MapsV24TopHalfAndSubcommandsTests(unittest.TestCase):
             self.assertIn("money", pk["protected_labels"])
             self.assertNotIn("rls_disabled", pk["protected_labels"])
             self.assertTrue(any(r["route"] == "/api/billing/checkout" for r in pk["routes"]))
+            self.assertTrue(any("stripe_customers" in tk for tk in pk["tables"]), pk["tables"])
+
+            # Plural & PascalCase protected labels (Opus N1 / Astra P2)
+            self.assertIn("money", mod._classify_protected_labels(["src/app/api/payments/route.ts"], [], {}, {}))
+            self.assertIn("money", mod._classify_protected_labels(["src/components/BillingCard.tsx"], [], {}, {}))
+            self.assertIn("auth", mod._classify_protected_labels(["public.sessions"], [], {}, {}))
+            self.assertNotIn("auth", mod._classify_protected_labels(["src/lib/author.ts"], [], {}, {}))
+
+            # Preserved-mtime same-size dirty Swift edit must invalidate warm live cache via ctime_ns/ino!
+            sw_p = root / "ios/client.swift"
+            sw_p.write_text('let url = "https://api.example.com/api/billing/checkout"\n', encoding="utf-8")
+            st0 = os.stat(sw_p)
+            self._run_cli(["graph", "--root", str(root), "--live", "--json"], env_extra=env)
+            # Same byte length ("checkout" -> "invoices"), restore exact mtime -> ctime changes on write!
+            sw_p.write_text('let url = "https://api.example.com/api/billing/invoices"\n', encoding="utf-8")
+            os.utime(sw_p, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+            g_sw_warm = json.loads(self._run_cli(["graph", "--root", str(root), "--live", "--json"], env_extra=env).stdout)
+            by_rt_sw = {r["route"]: r for r in g_sw_warm["nodes"]["routes"]}
+            self.assertIn("ios/client.swift", by_rt_sw["/api/billing/[id]"].get("ui_callers", []))
+            self.assertNotIn("ios/client.swift", by_rt_sw["/api/billing/checkout"].get("ui_callers", []))
 
             # B2: Workspace vercel.json chmod 000 invalidates warm live cache (exact cold-vs-warm parity!)
             vpath = root / "web/portal/vercel.json"

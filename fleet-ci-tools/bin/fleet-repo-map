@@ -2108,7 +2108,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                     lst = os.lstat(p)
                     if stat.S_ISLNK(lst.st_mode):
                         return None
-                    h.update(f"stat:{lst.st_mode}:{lst.st_size}:{lst.st_mtime_ns}\n".encode("utf-8"))
+                    h.update(f"stat:{lst.st_mode}:{lst.st_uid}:{lst.st_gid}:{lst.st_size}:{lst.st_mtime_ns}:{lst.st_ctime_ns}:{lst.st_ino}\n".encode("utf-8"))
                 except OSError:
                     h.update(b"stat:missing\n")
         # Validate EVERY ancestor segment of each migration root with os.lstat before walking.
@@ -2344,7 +2344,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                 wf_names = sorted(os.listdir(wf_dir))
             except OSError:
                 return None
-            for wfn in wf_names[:64]:
+            for wfn in wf_names:
                 if wfn.endswith((".yml", ".yaml")) and not _match_cleanroom(wfn):
                     dyn_direct.append(f".github/workflows/{wfn}")
 
@@ -7842,8 +7842,8 @@ def _build_brief(
 
 
 PROTECTED_LABEL_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("auth", re.compile(r"(?:^|[/._-])(?:auth|rbac|session|middleware|oauth|jwt|guard|permission|acl)(?:$|[/._\-()])", re.I)),
-    ("money", re.compile(r"(?:^|[/._-])(?:billing|stripe|payment|invoice|invoices|ledger|payout|wallet|tax|1099|subscription|pricing|checkout|escrow|ach|plaid|charge)(?:$|[/._\-()])", re.I)),
+    ("auth", re.compile(r"(?:^|[/._-])(?:auth|rbac|sessions?|middleware|oauth|jwt|guards?|permissions?|acl)(?:$|[/._\-()]|(?-i:(?=[A-Z])))", re.I)),
+    ("money", re.compile(r"(?:^|[/._-])(?:billing|stripe|payments?|invoices?|ledgers?|payouts?|wallets?|tax(?:es)?|1099|subscriptions?|pricing|checkout|escrow|ach|plaid|charges?)(?:$|[/._\-()]|(?-i:(?=[A-Z])))", re.I)),
     ("migration", re.compile(r"(?:^|/)(?:supabase/migrations|drizzle|migrations)/|\.sql$", re.I)),
     ("workflow", re.compile(r"^\.github/(?:workflows|actions)/", re.I)),
 )
@@ -8119,9 +8119,16 @@ def _build_pack(
             + (br.get("server_actions") or [])
         ):
             _absorb_route(r)
-        # Forward lineage from UI/client targets: resolve `calls_routes` into full route -> RPC -> table records!
+        # Forward lineage from UI/client targets: resolve `calls_routes` into full route -> RPC -> table records
+        # (workspace-scoped when both caller file and route live in distinct web/*/apps/* workspaces).
+        m_ws_t = [re.match(r"^((?:web|apps)/[^/]+)/", mf) for mf in (sl.get("matched_files") or [])]
+        t_ws_set = {m.group(1) for m in m_ws_t if m}
         for called_url in sl.get("calls_routes") or []:
             for rt_c in routes_by_url.get(called_url, []):
+                m_ws_r = re.match(r"^((?:web|apps)/[^/]+)/", str(rt_c.get("file") or ""))
+                r_ws = m_ws_r.group(1) if m_ws_r else None
+                if t_ws_set and r_ws and r_ws not in t_ws_set:
+                    continue
                 _absorb_route(rt_c)
         all_ui.update(sl.get("ui_callers") or [])
         all_ui.update(br.get("ui_callers") or [])
