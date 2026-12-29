@@ -44,7 +44,7 @@ import time
 import uuid
 from pathlib import Path
 
-CACHE_VERSION = 6
+CACHE_VERSION = 7
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 GIT_ENV_STRIP = (
     "GIT_DIR",
@@ -172,6 +172,7 @@ DEFINE_SESSION_AUTH_VALUES = frozenset({"admin", "staff", "user", "authenticated
 DEFINE_CRON_AUTH_VALUES = frozenset({"cron", "webhook", "token", "service"})
 DEFINE_VAULT_AUTH_VALUES = frozenset({"unlocked", "base", "authenticated", "session", "required"})
 API_ROUTE_PREFIX_RE = re.compile(r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?app/api/")
+LIB_PREFIX_RE = re.compile(r"^(?:(?:web|apps)/[^/]+/)?lib/")
 
 SESSION_CLIENTS = ("createClientTyped", "createServerSupabase", "createLiveRlsPgClient")
 SERVICE_ROLE_CLIENTS = (
@@ -234,10 +235,10 @@ RATE_LIMIT_CALL_RE = re.compile(r"\b(?:rateLimit|rateLimitedResponse|withRateLim
 DEFINE_ROUTE_IDENT_RE = re.compile(r"\bdefineApiRoute\b")
 KJ_AUTHORITY_WRAPPER_RE = re.compile(r"\b(?:withRateLimit|withErrorHandler|declareRoute|withResearchProjectRoute)\b")
 SIBLING_IMPORT_RE = re.compile(
-    r"""import\s*\{([^}]+)\}\s*from\s*['"](\./[^/'"\s]+(?:\.[cm]?[jt]sx?)?)['"]"""
+    r"""\bimport\s*\{([^}]+)\}\s*from\s*['"](\.\.?/[^'"\s\\]+)['"]"""
 )
 SIBLING_REEXPORT_RE = re.compile(
-    r"""export\s*\{([^}]+)\}\s*from\s*['"](\./[^/'"\s]+(?:\.[cm]?[jt]sx?)?)['"]"""
+    r"""\bexport\s*\{([^}]+)\}\s*from\s*['"](\.\.?/[^'"\s\\]+)['"]"""
 )
 EXPORT_FN_RE = re.compile(r"\bexport\s+(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 EXPORT_CONST_RE = re.compile(r"\bexport\s+const\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=")
@@ -2382,8 +2383,8 @@ def _extract_delegations(rel: str, code: str, methods: list[str]) -> dict[str, t
     return delegations
 
 
-def _extract_sibling_delegations(rel: str, code: str, methods: list[str]) -> dict[str, tuple[str, str]]:
-    """Map exported HTTP method -> (same-dir sibling stem, symbol) e.g. `export const GET = job.GET;`."""
+def _extract_sibling_delegations(rel: str, code: str, blocks: dict[str, str]) -> dict[str, tuple[str, str]]:
+    """Map each static method export to its relative module stem and imported binding."""
     sib_aliases: dict[str, tuple[str, str]] = {}
     imp_matches = list(SIBLING_IMPORT_RE.finditer(code))
     reexp_matches = list(SIBLING_REEXPORT_RE.finditer(code))
@@ -2422,13 +2423,14 @@ def _extract_sibling_delegations(rel: str, code: str, methods: list[str]) -> dic
                 orig = exp_name = tok
             if exp_name in HTTP_METHODS:
                 delegations[exp_name] = (target, orig)
-    for method in methods:
+    for method, block in blocks.items():
         if method in delegations:
             continue
-        dm = re.search(
-            rf"\bexport\s+const\s+{method}\s*(?::[^=\n]+)?=\s*([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\s*(?:;|$)",
-            masked_code,
-            re.M,
+        # Match the entire token-delimited initializer. A conditional expression
+        # starting with the imported name is not a static delegation.
+        dm = re.fullmatch(
+            rf"\s*export\s+const\s+{method}\s*(?::[^=\n]+)?=\s*([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\s*;?\s*",
+            block,
         )
         if dm and dm.group(1) in sib_aliases:
             t_stem, orig_sym = sib_aliases[dm.group(1)]
@@ -2480,7 +2482,7 @@ def analyze_file(rel: str, src: str, is_api_route: bool) -> dict | None:
     methods = [m for m in HTTP_METHODS if m in exports] if is_api_route else []
     export_bindings = _extract_named_export_bindings(masked_body) if is_api_route else {}
     delegations = _extract_delegations(rel, code, methods) if is_api_route else {}
-    sib_delegations = _extract_sibling_delegations(rel, code, methods) if is_api_route else {}
+    sib_delegations: dict[str, tuple[str, str]] = {}
     if delegations:
         delegations = {m: (t, tm) for m, (t, tm) in delegations.items() if not _match_cleanroom(t)}
 
@@ -2524,6 +2526,7 @@ def analyze_file(rel: str, src: str, is_api_route: bool) -> dict | None:
             tokens=body_tokens,
             token_starts=body_token_starts,
         )
+        sib_delegations = _extract_sibling_delegations(rel, code, blocks)
         for method in methods:
             if method in delegations:
                 mg: list[str] = []
@@ -3135,7 +3138,7 @@ def _resolve_sibling_delegations(
     entries: list[dict],
     api_siblings_by_stem: dict[str, tuple[str, str]],
 ) -> None:
-    """Resolve same-directory sibling helper delegations (e.g. `export const GET = job.GET` -> `./job.ts`).
+    """Resolve helper delegations from discovered relative modules only.
 
     Strictly preserves per-method isolation for BOTH auth guards AND metadata (service-role,
     rate-limit, db_clients, rpcs, tables): unrelated sibling exports in the same file never leak
@@ -3155,6 +3158,11 @@ def _resolve_sibling_delegations(
             if not sib:
                 continue
             sib_rel, sib_src = sib
+            if Path(sib_rel).parent != Path(e["file"]).parent:
+                # Do not infer a guard from a private helper with a matching name.
+                exports = _extract_exports(mask_ts_string_literals(strip_ts_comments(sib_src)))
+                if sym_label.split(".", 1)[0] not in exports:
+                    continue
             if target_stem not in sib_cache:
                 sib_cache[target_stem] = analyze_file(sib_rel, sib_src, is_api_route=True)
             srec = sib_cache[target_stem]
@@ -3517,7 +3525,7 @@ def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list
     candidates: list[tuple[str, Path, bool]] = []
     read_errors: list[dict] = []
     root_res = root.resolve()
-    search_rel_names: list[str] = ["src", "app"]
+    search_rel_names: list[str] = ["src", "app", "lib"]
     for monorepo_root in ("web", "apps"):
         mr = root_res / monorepo_root
         if not os.path.lexists(mr):
@@ -3569,7 +3577,7 @@ def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list
                 continue
             if not stat.S_ISDIR(sub_st.st_mode):
                 continue
-            for leaf in ("src", "app"):
+            for leaf in ("src", "app", "lib"):
                 if os.path.lexists(sub_dir / leaf):
                     search_rel_names.append(f"{monorepo_root}/{sub_name}/{leaf}")
 
@@ -3802,20 +3810,35 @@ def _load_or_build(root: Path, force_rebuild: bool = False, no_cache: bool = Fal
 
     entries: list[dict] = []
     api_siblings_by_stem: dict[str, tuple[str, str]] = {}
+    wanted: set[str] = set()
+    ambiguous: set[str] = set()
     read_errors: list[dict] = list(disc_errors) + list(fp_errors)
-    for rel, fp_path, is_api in candidates:
+    # Read routes first. Imports select from the already checked, fingerprinted
+    # candidate set and never directly supply a filesystem path.
+    for rel, fp_path, is_api in sorted(candidates, key=lambda item: not item[2]):
+        stem = os.path.splitext(rel)[0]
+        helper_only = LIB_PREFIX_RE.match(rel)
+        if helper_only and stem not in wanted:
+            continue
         try:
             src = _read_regular_nonblock(fp_path)
         except OSError as exc:
             read_errors.append({"file": rel, "error": str(exc)})
             continue
-        if not is_api and bool(API_ROUTE_PREFIX_RE.match(rel)):
-            stem = re.sub(r"\.[cm]?[jt]sx?$", "", rel)
-            api_siblings_by_stem[stem] = (rel, src)
+        if not is_api and stem in wanted:
+            if stem in api_siblings_by_stem:
+                ambiguous.add(stem)
+            else:
+                api_siblings_by_stem[stem] = (rel, src)
+        if helper_only:
+            continue
         rec = analyze_file(rel, src, is_api_route=is_api)
         if rec is not None:
             entries.append(rec)
+            wanted.update(target for target, _ in rec.get("_sibling_delegations", {}).values())
 
+    for stem in ambiguous:
+        api_siblings_by_stem.pop(stem, None)
     _resolve_sibling_delegations(entries, api_siblings_by_stem)
     _resolve_delegations(entries)
     entries.sort(key=lambda r: (0 if r["kind"] == "api-route" else 1, r["route"], r["file"]))
