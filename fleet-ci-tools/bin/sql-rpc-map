@@ -476,21 +476,30 @@ def check_cleanroom(root: Path, raw_root: str | None = None) -> None:
     res = root.resolve()
     check_cleanroom_path(str(res), "root_resolved")
 
-    # Phase 2: Sanitized git metadata probes (only after Phase 1 passes).
+    # Phase 2: Sanitized git metadata probes on both --root and CWD (matches fleet-repo-map & route-auth-map).
+    probe_dirs: list[Path] = []
     if res.is_dir():
+        probe_dirs.append(res)
+    try:
+        cwd_res = Path(os.getcwd()).resolve()
+        if cwd_res.is_dir() and cwd_res != res:
+            probe_dirs.append(cwd_res)
+    except OSError:
+        pass
+    for probe_dir in probe_dirs:
         for label, gargs in (
             ("git_common_dir", ["rev-parse", "--git-common-dir"]),
             ("git_remotes", ["config", "--get-regexp", r"^remote\..*\.url$"]),
             ("git_branch", ["symbolic-ref", "--short", "-q", "HEAD"]),
         ):
-            val = _git_probe(res, gargs)
+            val = _git_probe(probe_dir, gargs)
             if val:
                 for ln in val.splitlines():
                     check_cleanroom_path(ln, label)
                 if label == "git_common_dir":
                     try:
                         gp = Path(val)
-                        gp = (res / gp).resolve() if not gp.is_absolute() else gp.resolve()
+                        gp = (probe_dir / gp).resolve() if not gp.is_absolute() else gp.resolve()
                         check_cleanroom_path(str(gp), "git_common_dir_resolved")
                     except OSError:
                         pass

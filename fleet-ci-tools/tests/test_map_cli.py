@@ -81,7 +81,7 @@ class MapCliTests(unittest.TestCase):
         graph = self.read_json(tool, "graph", "--no-cache")
         parser = graph["stats"]["ts_parser"]
         self.assertIn(parser, ("typescript-ast", "regex-fallback"))
-        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, env=self.git_env, text=True).strip()
         self.assertEqual(graph["git_head"], head)
         cache = self.base / "state/ci-cache"
         cache.mkdir(mode=0o700, parents=True)
@@ -265,13 +265,21 @@ class MapCliTests(unittest.TestCase):
             else:
                 bad_branch = os.fsdecode(b"feat-\xff-lcui")
                 subprocess.run(["git", "checkout", "-q", "-b", bad_branch], cwd=repo, env=self.git_env, check=True, capture_output=True)
-            for tool_name, cmd_args in (
-                ("fleet-repo-map", ("capabilities", "--root", str(repo), "--json")),
-                ("fleet-repo-map", ("--root", str(repo), "--check", "--mode", "structural")),
-                ("route-auth-map", ("audit", "--root", str(repo), "--json")),
+            safe_repo = self.base / f"safe-{mode}"
+            safe_repo.mkdir()
+            (safe_repo / "README.md").write_text("safe\n", encoding="utf-8")
+            for tool_name, cmd_args, run_cwd in (
+                ("fleet-repo-map", ("capabilities", "--root", str(repo), "--json"), self.root),
+                ("fleet-repo-map", ("--root", str(repo), "--check", "--mode", "structural"), self.root),
+                ("route-auth-map", ("audit", "--root", str(repo), "--json"), self.root),
+                ("sql-rpc-map", ("dump", "--root", str(repo), "--json"), self.root),
+                ("sql-rpc-map", ("dump", "--root", str(safe_repo), "--json"), repo),
             ):
-                with self.subTest(mode=mode, tool=tool_name, cmd=cmd_args[0]):
-                    res = self.cli(tool_name, *cmd_args)
+                with self.subTest(mode=mode, tool=tool_name, cmd=cmd_args[0], cwd=run_cwd.name):
+                    res = subprocess.run(
+                        [sys.executable, str(BIN / tool_name), *cmd_args],
+                        env=self.env, cwd=run_cwd, capture_output=True, timeout=30,
+                    )
                     self.assertEqual(res.returncode, 2, f"expected exit 2, got {res.returncode}: {res.stderr!r}")
                     self.assertEqual(res.stdout, b"")
                     self.assertIn(b"refused", res.stderr.lower())

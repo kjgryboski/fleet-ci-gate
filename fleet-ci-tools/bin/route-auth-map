@@ -45,7 +45,7 @@ import time
 import uuid
 from pathlib import Path
 
-CACHE_VERSION = 7
+CACHE_VERSION = 8
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 GIT_ENV_STRIP = (
     "GIT_DIR",
