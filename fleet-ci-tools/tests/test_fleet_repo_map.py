@@ -4633,6 +4633,123 @@ class MapsV24TopHalfAndSubcommandsTests(unittest.TestCase):
             self.assertFalse(mod._route_matches_client_ref("/api/unrelated", "/api/*"))
             self.assertTrue(mod._route_matches_client_ref("/api/[slug]", "/api/*"))
 
+    def test_v24_r1_review_regressions_hydration_cap_vercel_fp_pack_sqlite_and_lineage(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        spec = importlib.util.spec_from_loader("frm_v24_r2_mod", importlib.machinery.SourceFileLoader("frm_v24_r2_mod", str(TOOL_PATH)))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # B1: FLEET_REPO_MAP_MAX_FILE_BYTES must be in HYDRATION_CAP_ENV_KEYS
+        self.assertIn("FLEET_REPO_MAP_MAX_FILE_BYTES", mod.HYDRATION_CAP_ENV_KEYS)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-r2"
+            xdg = Path(td) / "xdg"
+            xdg.mkdir(mode=0o700)
+            (root / "web/portal/app/api/billing/[id]").mkdir(parents=True)
+            (root / "web/portal/app/api/billing/checkout").mkdir(parents=True)
+            (root / "web/portal/app/api/orders/[id]/lines").mkdir(parents=True)
+            (root / "web/portal/app/api/orders").mkdir(parents=True, exist_ok=True)
+            (root / "web/portal/components").mkdir(parents=True)
+            (root / "web/portal/lib/api/billing").mkdir(parents=True)
+            (root / "ios").mkdir(parents=True)
+            (root / "src/db").mkdir(parents=True)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / "package.json").write_text('{"dependencies":{"next":"15","@libsql/client":"0.14","drizzle-orm":"0.40"}}')
+            (root / "src/db/schema.ts").write_text(
+                'import { sqliteTable, text } from "drizzle-orm/sqlite-core";\n'
+                'export const stripeCustomers = sqliteTable("stripe_customers", { id: text("id") });\n'
+            )
+            (root / "web/portal/lib/api/billing/helper.ts").write_text("export const h = 1;\n")
+            (root / "web/portal/app/api/billing/[id]/route.ts").write_text(
+                'export async function GET(req: Request) { return requireUser(req); }\n'
+            )
+            (root / "web/portal/app/api/billing/checkout/route.ts").write_text(
+                'import { stripeCustomers } from "../../../../../src/db/schema";\n'
+                'export async function POST(req: Request) { return db.select().from(stripeCustomers); }\n'
+            )
+            (root / "web/portal/app/api/orders/route.ts").write_text(
+                'export async function GET(req: Request) { return requireUser(req); }\n'
+            )
+            (root / "web/portal/app/api/orders/[id]/lines/route.ts").write_text(
+                'export async function GET(req: Request) { return requireUser(req); }\n'
+            )
+            # UI component: imports from .../api/billing/helper (MUST NOT create fake /api/billing/[id] caller!),
+            # calls static /api/billing/checkout (MUST NOT be hijacked by /api/billing/[id]!),
+            # and concatenates "/api/orders/" + id + "/lines" (MUST match /api/orders/[id]/lines ONLY, NOT /api/orders!).
+            (root / "web/portal/components/Checkout.tsx").write_text(
+                'import { h } from "../lib/api/billing/helper";\n'
+                'export async function run(id: string) {\n'
+                '  await fetch("/api/billing/checkout");\n'
+                '  await fetch("/api/orders/" + id + "/lines");\n'
+                '  return h;\n'
+                '}\n'
+            )
+            # Swift file with NO struct/class/enum declarations and an https:// URL literal
+            (root / "ios/client.swift").write_text(
+                'let url = "https://api.example.com/api/billing/checkout"\n'
+            )
+            (root / "web/portal/vercel.json").write_text(
+                json.dumps({"crons": [{"path": "/api/billing/checkout", "schedule": "0 * * * *"}]})
+            )
+            (root / ".github/workflows/cron.yml").write_text(
+                "name: Cron\non:\n  schedule:\n    - cron: '*/10 * * * *'\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl https://x.test/api/orders\n"
+            )
+            self._init_git(root)
+
+            env = {"XDG_RUNTIME_DIR": str(xdg)}
+            g_res = self._run_cli(["graph", "--root", str(root), "--live", "--json"], env_extra=env)
+            self.assertEqual(g_res.returncode, 0, g_res.stderr)
+            g = json.loads(g_res.stdout)
+            by_rt = {r["route"]: r for r in g["nodes"]["routes"]}
+
+            # B4: Static sibling checkout NOT hijacked by /api/billing/[id]; import specifier NOT a caller!
+            self.assertNotIn("ui_callers", by_rt["/api/billing/[id]"])
+            self.assertNotIn("cron_callers", by_rt["/api/billing/[id]"])
+            self.assertEqual(by_rt["/api/billing/checkout"]["ui_callers"], ["ios/client.swift", "web/portal/components/Checkout.tsx"])
+            self.assertEqual(len(by_rt["/api/billing/checkout"]["cron_callers"]), 1)
+            # B4: + chain "/api/orders/" + id + "/lines" matches ONLY /api/orders/[id]/lines, NOT parent /api/orders!
+            self.assertEqual(by_rt["/api/orders/[id]/lines"]["ui_callers"], ["web/portal/components/Checkout.tsx"])
+            self.assertNotIn("ui_callers", by_rt["/api/orders"])
+
+            # B3: Pack starting from UI component pulls forward lineage (Checkout.tsx -> /api/billing/checkout -> sqlite stripe_customers),
+            # matches money label on SQL table, and NEVER falsely labels SQLite table as rls_disabled!
+            pk_res = self._run_cli(["pack", "web/portal/components/Checkout.tsx", "--root", str(root), "--no-cache", "--json"], env_extra=env)
+            self.assertEqual(pk_res.returncode, 0, pk_res.stderr)
+            pk = json.loads(pk_res.stdout)
+            self.assertIn("money", pk["protected_labels"])
+            self.assertNotIn("rls_disabled", pk["protected_labels"])
+            self.assertTrue(any(r["route"] == "/api/billing/checkout" for r in pk["routes"]))
+
+            # B2: Workspace vercel.json chmod 000 invalidates warm live cache (exact cold-vs-warm parity!)
+            vpath = root / "web/portal/vercel.json"
+            if os.name == "posix" and os.geteuid() != 0:
+                os.chmod(vpath, 0o000)
+                try:
+                    g_warm = json.loads(self._run_cli(["graph", "--root", str(root), "--live", "--json"], env_extra=env).stdout)
+                    g_cold = json.loads(self._run_cli(["graph", "--root", str(root), "--no-cache", "--json"], env_extra=env).stdout)
+                    self.assertEqual(
+                        {r["route"]: r.get("cron_callers") for r in g_warm["nodes"]["routes"]},
+                        {r["route"]: r.get("cron_callers") for r in g_cold["nodes"]["routes"]},
+                    )
+                finally:
+                    os.chmod(vpath, 0o644)
+
+            # B1: Custom FLEET_REPO_MAP_MAX_FILE_BYTES bypasses default CI hydration
+            state_dir = Path(td) / "state"
+            ci_dir = state_dir / "ci-cache"
+            ci_dir.mkdir(parents=True, mode=0o700)
+            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            g_ci = dict(g)
+            g_ci["git_head"] = head_sha
+            (ci_dir / f"{g['repo']}-{head_sha[:12]}.json.gz").write_bytes(gzip.compress(json.dumps(g_ci).encode()))
+            os.chmod(ci_dir / f"{g['repo']}-{head_sha[:12]}.json.gz", 0o600)
+            env_cap = {"XDG_RUNTIME_DIR": str(xdg), "FLEET_REPO_MAP_STATE_DIR": str(state_dir), "FLEET_REPO_MAP_MAX_FILE_BYTES": "65536"}
+            g_cap = json.loads(self._run_cli(["graph", "--root", str(root), "--live", "--json"], env_extra=env_cap).stdout)
+            self.assertFalse(g_cap.get("hydrated_from_ci", False))
+
 
 if __name__ == "__main__":
     unittest.main()
