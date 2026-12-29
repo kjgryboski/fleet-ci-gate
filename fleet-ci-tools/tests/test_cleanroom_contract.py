@@ -260,7 +260,7 @@ export async function POST(req: Request) {
             cfiles = list((xdg / "route-auth-map").glob("*.json"))
             self.assertEqual(len(cfiles), 1)
             payload = json.loads(cfiles[0].read_text(encoding="utf-8"))
-            self.assertEqual(payload["version"], 4)
+            self.assertEqual(payload["version"], 5)
             # Overwrite with stale v2 payload containing excluded delegation target
             payload["version"] = 2
             payload["entries"][0]["delegates_to"] = ["src/app/api/ledgercheck-sync/route"]
@@ -272,7 +272,7 @@ export async function POST(req: Request) {
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertNotIn("ledgercheck", r2.stdout.lower())
             rebuilt = json.loads(cfiles[0].read_text(encoding="utf-8"))
-            self.assertEqual(rebuilt["version"], 4)
+            self.assertEqual(rebuilt["version"], 5)
 
     def test_sql_rpc_map_benign_excluded_dir_symlink_keeps_complete_under_strict(self):
         with tempfile.TemporaryDirectory() as td:
