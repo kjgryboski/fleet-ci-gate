@@ -273,11 +273,14 @@ def _check_contained_path(
         hit = _match_cleanroom(norm)
         if hit:
             _refuse(f"path matched {hit!r}")
-    cur = root_res
+    # Validate each component afresh. Avoid constructing all the Path parents
+    # again for every entry in a large git index.
+    base = os.fspath(root_res)
+    cur = base
     parts = norm.split("/")
     for i, seg in enumerate(parts):
         is_last = (i == len(parts) - 1)
-        cur = cur / seg
+        cur = os.path.join(cur, seg)
         try:
             st = os.lstat(cur)
         except FileNotFoundError:
@@ -290,7 +293,7 @@ def _check_contained_path(
             try:
                 tgt = os.readlink(cur)
                 _check_path_cleanroom(tgt, f"symlink:{norm}")
-                _check_path_cleanroom(str(cur.resolve()), f"symlink_resolved:{norm}")
+                _check_path_cleanroom(str(Path(cur).resolve()), f"symlink_resolved:{norm}")
             except OSError:
                 pass
             return None, "symlink"
@@ -298,12 +301,14 @@ def _check_contained_path(
             return None, "parent-not-dir"
         if is_last and require_regular and not stat.S_ISREG(st.st_mode):
             return None, "not-regular-file"
+    full = Path(cur)
     try:
-        res = cur.resolve() if cur.exists() else cur
-        res.relative_to(root_res)
+        resolved = os.path.realpath(cur, strict=True) if full.exists() else cur
+        if os.path.commonpath((base, resolved)) != base:
+            return None, "escapes-root"
     except (OSError, ValueError):
         return None, "escapes-root"
-    return cur, None
+    return full, None
 
 
 def _strip_yaml_comment(val: str) -> str:
