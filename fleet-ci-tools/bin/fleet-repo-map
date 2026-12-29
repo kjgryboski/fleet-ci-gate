@@ -51,7 +51,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -703,13 +703,33 @@ def _parse_workflows(root_res: Path, files: list[str]) -> list[dict]:
 def _detect_stacks(root_res: Path, files: list[str]) -> list[str]:
     stacks: list[str] = []
     pj = _safe_read_json_rel(root_res, "package.json")
-    deps: dict = {}
+    pkg_objs: list[dict] = []
     if isinstance(pj, dict):
+        pkg_objs.append(pj)
+    else:
+        # Support nested workspace monorepos (e.g. fork/package.json, facility/package.json, apps/*/package.json)
+        skip_top = frozenset({"node_modules", "vendor", "dist", "build", "archive", "archives", "docs", "test", "tests", "__fixtures__"})
+        nested_pjs = sorted(
+            f for f in files
+            if f.endswith("/package.json")
+            and 1 <= f.count("/") <= 2
+            and not any(seg.startswith(".") or seg in skip_top for seg in f.split("/")[:-1])
+        )[:8]
+        for npj in nested_pjs:
+            obj = _safe_read_json_rel(root_res, npj)
+            if isinstance(obj, dict):
+                pkg_objs.append(obj)
+    deps: dict = {}
+    for obj in pkg_objs:
         for k in ("dependencies", "devDependencies"):
-            if isinstance(pj.get(k), dict):
-                deps.update(pj[k])
+            if isinstance(obj.get(k), dict):
+                deps.update(obj[k])
     has_next = "next" in deps or any(f.endswith(("next.config.ts", "next.config.mjs", "next.config.js")) for f in files)
-    has_api_dir = any(f.startswith(("src/app/api/", "app/api/")) for f in files)
+    has_api_dir = any(
+        f.startswith(("src/app/api/", "app/api/"))
+        or bool(re.match(r"^(?:web|apps)/[^/]+/(?:src/)?app/api/", f))
+        for f in files
+    )
     has_supa = any(f.startswith("supabase/migrations/") and f.endswith(".sql") for f in files)
     has_turso = (
         any("libsql" in d or "drizzle" in d for d in deps)
@@ -721,7 +741,7 @@ def _detect_stacks(root_res: Path, files: list[str]) -> list[str]:
         stacks.append("nextjs-supabase")
     elif has_next:
         stacks.append("nextjs")
-    elif isinstance(pj, dict):
+    elif pkg_objs:
         stacks.append("node")
 
     if "api/go.mod" in files or "go.mod" in files:
@@ -6113,6 +6133,19 @@ def _ensure_private_dir_no_symlink(p: Path) -> bool:
     return True
 
 
+def _tool_version_compatible(graph_ver: object, cur_ver: str = VERSION) -> bool:
+    """Allow patch-compatible CI graphs within the same major.minor series (e.g. 2.3.0 <-> 2.3.1)."""
+    if not isinstance(graph_ver, str) or graph_ver != graph_ver.strip():
+        return False
+    g_parts = graph_ver.split(".")
+    c_parts = cur_ver.strip().split(".")
+    if len(g_parts) != 3 or len(c_parts) != 3:
+        return graph_ver == cur_ver
+    if not all(p.isascii() and p.isdigit() for p in g_parts):
+        return False
+    return g_parts[0] == c_parts[0] and g_parts[1] == c_parts[1]
+
+
 def _validate_ci_graph_obj(obj: object, expected_repo: str, expected_sha_prefix: str | None = None) -> str | None:
     """Unified strict validator for hydrated CI repo-graph objects across download, load, and fleet-graph.
 
@@ -6122,7 +6155,7 @@ def _validate_ci_graph_obj(obj: object, expected_repo: str, expected_sha_prefix:
         return None
     if (
         obj.get("schema_version") != GRAPH_SCHEMA_VERSION
-        or obj.get("tool_version") != VERSION
+        or not _tool_version_compatible(obj.get("tool_version"), VERSION)
         or obj.get("incomplete") is not False
         or obj.get("sparse") is not None
         or obj.get("repo") != expected_repo
@@ -6576,7 +6609,7 @@ def _hydrate_ci_graph(
     if not cache_sha:
         return {
             "ok": False,
-            "error": f"downloaded graph failed validation (expected version={VERSION}, repo={repo_name}, incomplete=False, non-sparse, valid git_head)",
+            "error": f"downloaded graph failed validation (expected version={VERSION.rsplit('.', 1)[0]}.x, repo={repo_name}, incomplete=False, non-sparse, valid git_head)",
         }
 
     saved = _ci_cache_save(repo_name, cache_sha, graph)
@@ -7141,8 +7174,8 @@ def _compute_repo_health(graph: dict) -> dict:
             "top15_untested_hubs": untested_top15_hubs,
         },
         "cycles": {
-            "runtime_count": len(runtime_cycles),
-            "type_only_count": len(type_cycles),
+            "runtime_count": int(stats.get("cycles", len(runtime_cycles))),
+            "type_only_count": int(stats.get("type_cycles", len(type_cycles))),
             "runtime_cycles": runtime_cycles[:20],
         },
         "sql": {
@@ -7508,7 +7541,7 @@ def _build_fleet_graph(
     if fg["contracts"]["shared_packages"]:
         md_lines.extend(["", "## Shared Package Contracts", ""])
         for pkg, info in sorted(fg["contracts"]["shared_packages"].items()):
-            c_summary = ", ".join(f"`{rn}` ({len(fl)} files)" for rn, fl in sorted(info["consumers"].items()))
+            c_summary = ", ".join(f"`{rn}` ({len(fl)} {'file' if len(fl) == 1 else 'files'})" for rn, fl in sorted(info["consumers"].items()))
             md_lines.append(f"- **`{pkg}`** (provider: `{info['provider_repo']}`) → {c_summary}")
     md_lines.append("")
     return fg, "\n".join(md_lines)
@@ -7781,10 +7814,32 @@ def _compute_runtime_overlay(
         (tv.get("name") or tk.split(".")[-1]).lower() for tk, tv in sql_tables.items()
     )
 
+    trigger_fn_sn: set[tuple[str, str]] = set()
+    for _tk, _tv in sql_tables.items():
+        tsch = str(_tv.get("schema", "public"))
+        for trig in _tv.get("triggers") or []:
+            fref = str(trig.get("function") or "").strip().split("(")[0].strip()
+            if not fref:
+                continue
+            if "." in fref:
+                fs, fn = [part.strip('"').lower() for part in fref.split(".", 1)]
+            else:
+                fs, fn = tsch.lower(), fref.strip('"').lower()
+            trigger_fn_sn.add((fs, fn))
+            if "." not in fref:
+                trigger_fn_sn.add(("public", fn))
+
     for tk, tv in sorted(sql_tables.items()):
         tkl = tk.lower()
         tname = (tv.get("name") or tk.split(".")[-1]).lower()
-        has_static = bool(tv.get("route_callers") or tv.get("transitive_route_callers") or tv.get("service_files"))
+        has_static = bool(
+            tv.get("route_callers")
+            or tv.get("transitive_route_callers")
+            or tv.get("rpc_route_callers")
+            or tv.get("service_files")
+            or tv.get("referenced_by_rpcs")
+            or tv.get("referenced_by_views")
+        )
         if not has_tables_obs:
             unobserved_tables.append(tk)
             continue
@@ -7820,7 +7875,15 @@ def _compute_runtime_overlay(
         r_sig_nosch = r_sig.split(".", 1)[-1]
         r_sch = _sql_rpc_schema_name(rk)
         r_bare = _sql_rpc_base_name(rk)
-        has_static = bool(rv.get("route_callers") or rv.get("transitive_route_callers") or rv.get("service_files"))
+        rsn = (str(rv.get("schema", "public")).lower(), str(rv.get("name", "")).lower())
+        has_static = bool(
+            rv.get("route_callers")
+            or rv.get("transitive_route_callers")
+            or rv.get("rpc_route_callers")
+            or rv.get("called_by_rpcs")
+            or rv.get("service_files")
+            or rsn in trigger_fn_sn
+        )
         if not has_rpcs_obs:
             unobserved_rpcs.append(rk)
             continue

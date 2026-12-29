@@ -28,7 +28,7 @@ class TestFleetRepoMap(unittest.TestCase):
     def test_version(self):
         r = self._run("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.3.0")
+        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.3.1")
 
     def test_cleanroom_exit_2(self):
         for tok in ("ledgercheck", "lcui", "fliff-kalshi-tracker"):
@@ -736,7 +736,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
     def test_version_is_1_0_1(self) -> None:
         r = self._run("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("2.3.0", r.stdout)
+        self.assertIn("2.3.1", r.stdout)
 
     def test_git_ls_files_error_exits_3(self) -> None:
         import shutil, stat
@@ -4107,6 +4107,190 @@ class MapsV23PrecisionLineageAndHealthTests(unittest.TestCase):
             wf_txt = (TOOL_PATH.resolve().parent.parent.parent / ".github/workflows/reusable-repo-map-check.yml").read_text(encoding="utf-8")
             self.assertIn('[ "$check_rc" -gt 1 ]', wf_txt)
             self.assertIn('[ "$di_rc" -eq 2 ]', wf_txt)
+
+    def test_v231_forensic_bugfixes_nested_stack_uncapped_cycles_overlay_lineage_and_23x_compat(self):
+        """V2.3.1 regressions: nested workspace package.json stack detection, uncapped health cycle counts,
+        V2.3 SQL-to-SQL static callers in runtime overlay, 2.3.x CI-graph hydration compat, and 1 file pluralization."""
+        import importlib.machinery, importlib.util
+        frm_path = Path(__file__).resolve().parents[1] / "bin" / "fleet-repo-map"
+        loader = importlib.machinery.SourceFileLoader("frm_v231_mod", str(frm_path))
+        spec = importlib.util.spec_from_loader("frm_v231_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        with tempfile.TemporaryDirectory(prefix="frm-v231-") as td:
+            root = Path(td)
+            (root / "fork").mkdir(parents=True)
+            (root / "fork" / "package.json").write_text(json.dumps({"name": "fork-ws", "dependencies": {"react": "19.0.0"}}), encoding="utf-8")
+            (root / "ios" / "App.xcodeproj").mkdir(parents=True)
+            (root / "ios" / "App.xcodeproj" / "project.pbxproj").write_text("// !$*UTF8*$!", encoding="utf-8")
+            stacks = mod._detect_stacks(root.resolve(), ["fork/package.json", "ios/App.xcodeproj/project.pbxproj"])
+            self.assertIn("node", stacks)
+            self.assertIn("swift", stacks)
+
+        # 2. Uncapped cycle counts in _compute_repo_health
+        fake_graph = {
+            "repo": "demo",
+            "tool_version": "2.3.1",
+            "incomplete": False,
+            "stats": {"ts_parser": "typescript-ast", "cycles": 27, "type_cycles": 46},
+            "hubs": [],
+            "cycles": [["a.ts", "b.ts"]] * 20,
+            "type_cycles": [["t1.ts", "t2.ts"]] * 20,
+            "nodes": {"files": {}, "routes": [], "sql_tables": {}, "sql_rpcs": {}},
+        }
+        health = mod._compute_repo_health(fake_graph)
+        self.assertEqual(health["cycles"]["runtime_count"], 27)
+        self.assertEqual(health["cycles"]["type_only_count"], 46)
+        self.assertEqual(len(health["cycles"]["runtime_cycles"]), 20)
+
+        # 3. _compute_runtime_overlay respects V2.3 SQL-to-SQL static callers (never false-dead)
+        ov_graph = {
+            "repo": "demo",
+            "incomplete": False,
+            "nodes": {
+                "routes": [],
+                "sql_tables": {
+                    "private.account_closures": {
+                        "schema": "private",
+                        "name": "account_closures",
+                        "route_callers": [],
+                        "transitive_route_callers": [],
+                        "service_files": [],
+                        "rpc_route_callers": [{"route": "/api/close"}],
+                        "referenced_by_rpcs": ["public.close_account()"],
+                        "triggers": [{"name": "trg_sync_closure", "function": "private.sync_closure_fn()"}],
+                    },
+                    "public.truly_unused": {
+                        "schema": "public",
+                        "name": "truly_unused",
+                        "route_callers": [],
+                        "transitive_route_callers": [],
+                        "service_files": [],
+                    },
+                },
+                "sql_rpcs": {
+                    "public.helper_rpc()": {
+                        "schema": "public",
+                        "name": "helper_rpc",
+                        "route_callers": [],
+                        "transitive_route_callers": [],
+                        "service_files": [],
+                        "called_by_rpcs": ["public.close_account()"],
+                    },
+                    "private.sync_closure_fn()": {
+                        "schema": "private",
+                        "name": "sync_closure_fn",
+                        "route_callers": [],
+                        "transitive_route_callers": [],
+                        "service_files": [],
+                    },
+                    "public.truly_dead_rpc()": {
+                        "schema": "public",
+                        "name": "truly_dead_rpc",
+                        "route_callers": [],
+                        "transitive_route_callers": [],
+                        "service_files": [],
+                    },
+                },
+            },
+        }
+        tel = {
+            "stats_reset": "2026-10-01T00:00:00Z",
+            "collected_at": "2026-12-29T00:00:00Z",
+            "tables": [
+                {"name": "private.account_closures", "seq_scan": 0, "idx_scan": 0},
+                {"name": "public.truly_unused", "seq_scan": 0, "idx_scan": 0},
+            ],
+            "rpcs": [
+                {"name": "public.helper_rpc()", "calls": 0},
+                {"name": "private.sync_closure_fn()", "calls": 0},
+                {"name": "public.truly_dead_rpc()", "calls": 0},
+            ],
+        }
+        with tempfile.TemporaryDirectory(prefix="frm-v231-ov-") as ov_td:
+            tel_p = Path(ov_td) / "tel.json"
+            tel_p.write_text(json.dumps(tel), encoding="utf-8")
+            ov = mod._compute_runtime_overlay(ov_graph, tel_p, min_window_days=30)
+        self.assertTrue(ov["ok"])
+        self.assertIn("private.account_closures", ov["static_only_zero_hit_tables"])
+        self.assertNotIn("private.account_closures", ov["dead_table_candidates"])
+        self.assertIn("public.truly_unused", ov["dead_table_candidates"])
+        self.assertEqual(ov["counts"]["static_only_zero_hit_rpcs"], 2)
+        self.assertNotIn("public.helper_rpc()", ov["dead_rpc_candidates"])
+        self.assertNotIn("private.sync_closure_fn()", ov["dead_rpc_candidates"])
+        self.assertIn("public.truly_dead_rpc()", ov["dead_rpc_candidates"])
+
+        # 4. 2.3.x CI graph compatibility (2.3.0 & 2.3.1 accepted; 2.2.0 rejected)
+        sha40 = "a" * 40
+        base_obj = {
+            "schema_version": mod.GRAPH_SCHEMA_VERSION,
+            "tool_version": "2.3.0",
+            "incomplete": False,
+            "repo": "demo",
+            "git_head": sha40,
+            "nodes": {},
+        }
+        self.assertEqual(mod._validate_ci_graph_obj(base_obj, "demo"), sha40)
+        self.assertEqual(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.3.1"}, "demo"), sha40)
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.2.0"}, "demo"))
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.3.bad"}, "demo"))
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": " 2.3.0 "}, "demo"))
+
+        # 5. Isolated view-only table in overlay + 1 file / 2 files pluralization in _build_fleet_graph
+        view_graph = {
+            "repo": "demo",
+            "incomplete": False,
+            "nodes": {
+                "routes": [],
+                "sql_tables": {
+                    "public.view_only_tbl": {
+                        "schema": "public",
+                        "name": "view_only_tbl",
+                        "route_callers": [],
+                        "transitive_route_callers": [],
+                        "service_files": [],
+                        "referenced_by_views": ["public.v_report"],
+                    },
+                },
+                "sql_rpcs": {},
+            },
+        }
+        with tempfile.TemporaryDirectory(prefix="frm-v231-vw-") as vw_td:
+            vw_tel = Path(vw_td) / "tel.json"
+            vw_tel.write_text(json.dumps({
+                "stats_reset": "2026-10-01T00:00:00Z",
+                "collected_at": "2026-12-29T00:00:00Z",
+                "tables": [{"name": "public.view_only_tbl", "seq_scan": 0}],
+            }), encoding="utf-8")
+            vw_ov = mod._compute_runtime_overlay(view_graph, vw_tel, min_window_days=30)
+            self.assertIn("public.view_only_tbl", vw_ov["static_only_zero_hit_tables"])
+            self.assertNotIn("public.view_only_tbl", vw_ov["dead_table_candidates"])
+
+        # Pluralization: 1 file vs 2 files in _build_fleet_graph markdown
+        hydrated_pair = {}
+        for rname, flist in [("app-one", ["src/a.ts"]), ("app-two", ["src/a.ts", "src/b.ts"])]:
+            hydrated_pair[rname] = (
+                sha40,
+                {
+                    "schema_version": mod.GRAPH_SCHEMA_VERSION,
+                    "tool_version": mod.VERSION,
+                    "incomplete": False,
+                    "repo": rname,
+                    "git_head": sha40,
+                    "stacks": ["node"],
+                    "stats": {"indexed_code_files": len(flist), "api_routes": 0, "sql_tables": 0, "sql_rpcs": 0, "cycles": 0},
+                    "nodes": {
+                        "files": {fp: {"external_pkg_imports": ["@kj/vault-core/x"], "imported_by": [], "tested_by": []} for fp in flist},
+                        "routes": [],
+                        "sql_tables": {},
+                        "sql_rpcs": {},
+                    },
+                },
+            )
+        _fg, fg_md = mod._build_fleet_graph(hydrated_graphs=hydrated_pair)
+        self.assertIn("`app-one` (1 file)", fg_md)
+        self.assertIn("`app-two` (2 files)", fg_md)
+
 
 if __name__ == "__main__":
     unittest.main()
