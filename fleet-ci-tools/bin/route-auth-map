@@ -2498,13 +2498,14 @@ def analyze_file(rel: str, src: str, is_api_route: bool) -> dict | None:
         )
         helper_name_set = set(helpers.keys())
         helper_guards: dict[str, list[str]] = {}
-        helper_refs: dict[str, set[str]] = {}
+        helper_refs: dict[str, list[str]] = {}
         for hname, hbody in helpers.items():
             hg, _, _ = _scan_direct_guards(hbody)
             helper_guards[hname] = hg
-            helper_refs[hname] = _collect_free_helper_refs(
+            # Guard lists preserve first encounter, so visit callees in a stable order.
+            helper_refs[hname] = sorted(_collect_free_helper_refs(
                 hbody, helper_name_set, skip_outer_decl=True, exclude_name=hname
-            )
+            ))
         # Propagate local helper -> local helper guards (bounded depth 4)
         for _ in range(4):
             changed = False
@@ -2534,7 +2535,8 @@ def analyze_file(rel: str, src: str, is_api_route: bool) -> dict | None:
                 mc = "delegated"
             elif method in blocks:
                 mg, _, _ = _scan_direct_guards(blocks[method])
-                for callee in _collect_free_helper_refs(blocks[method], helper_name_set, skip_outer_decl=True):
+                refs = _collect_free_helper_refs(blocks[method], helper_name_set, skip_outer_decl=True)
+                for callee in sorted(refs):
                     for cg in helper_guards.get(callee, ()):
                         if cg not in mg:
                             mg.append(cg)

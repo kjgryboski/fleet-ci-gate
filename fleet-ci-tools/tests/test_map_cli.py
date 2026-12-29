@@ -40,6 +40,26 @@ class MapCliTests(unittest.TestCase):
         self.assertFalse(obj.get("incomplete"), obj.get("errors") or obj.get("read_errors"))
         return obj
 
+    def test_method_guards_are_stable_across_hash_seeds_and_helper_depths(self):
+        route = self.root / "app/api/report/route.ts"
+        route.parent.mkdir(parents=True)
+        route.write_text(
+            "function primary(r) { return requireUser(r); }\n"
+            "function secondary(r) { return requireOwner(r); }\n"
+            "function third(r) { return requireAdmin(r); }\n"
+            "function combined(r) { secondary(r); third(r); return primary(r); }\n"
+            "export function GET(r) { third(r); primary(r); return secondary(r); }\n"
+            "export function POST(r) { return combined(r); }\n"
+        )
+        self.commit()
+        for seed in ("20", "21", "22", "23"):
+            with self.subTest(seed=seed):
+                self.env["PYTHONHASHSEED"] = seed
+                row = self.read_json("route-auth-map", "audit", "--no-cache")["items"][0]
+                for method in ("GET", "POST"):
+                    self.assertEqual(row["method_auth"][method]["auth_guards"],
+                                     ["requireUser", "requireOwner", "requireAdmin"])
+
     @unittest.skipUnless(os.name == "posix", "POSIX byte paths")
     def test_non_utf8_paths_round_trip_through_caches_and_dirty_diff(self):
         self.root = self.base / os.fsdecode(b"app-\xff")
