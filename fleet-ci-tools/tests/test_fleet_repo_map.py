@@ -26,7 +26,7 @@ class TestFleetRepoMap(unittest.TestCase):
     def test_version(self):
         r = self._run("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.0.0")
+        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.1.0")
 
     def test_cleanroom_exit_2(self):
         for tok in ("ledgercheck", "lcui", "fliff-kalshi-tracker"):
@@ -394,7 +394,22 @@ class TestFleetRepoMap(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             payload = json.loads(r.stdout)
             self.assertEqual(payload["table_count"], 1)
-            self.assertFalse(payload["incomplete"])
+            # v2.1: strict symlink containment is default-ON standalone (records symlinked subdir & marks incomplete)
+            self.assertTrue(payload["incomplete"])
+            # Explicit legacy opt-out still skips symlinked subdir without following links
+            env_legacy = dict(env)
+            env_legacy["SQL_RPC_MAP_STRICT_CONTAINMENT"] = "0"
+            r_leg = subprocess.run(
+                [sys.executable, str(srm_sibling), "status", "--root", str(root), "--json", "--no-cache"],
+                env=env_legacy,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_leg.returncode, 0, r_leg.stderr)
+            p_leg = json.loads(r_leg.stdout)
+            self.assertEqual(p_leg["table_count"], 1)
+            self.assertFalse(p_leg["incomplete"])
 
     def test_sparse_checkout_structural_counts_and_label(self):
         with tempfile.TemporaryDirectory() as td:
@@ -719,7 +734,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
     def test_version_is_1_0_1(self) -> None:
         r = self._run("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("2.0.0", r.stdout)
+        self.assertIn("2.1.0", r.stdout)
 
     def test_git_ls_files_error_exits_3(self) -> None:
         import shutil, stat
@@ -1539,7 +1554,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
             env["XDG_RUNTIME_DIR"] = str(Path(td) / "rt")
             Path(env["XDG_RUNTIME_DIR"]).mkdir(mode=0o700)
 
-            # Cold -> confirmed warm cache_hit=True on graph AND st_ino-verified warm reuse on snapshot-*.json!
+            # Cold -> confirmed warm cache_hit=True on graph AND st_ino-verified warm reuse on snapshot-*.json.gz!
             cdir = Path(env["XDG_RUNTIME_DIR"]) / "fleet-repo-map"
             g0 = subprocess.run([sys.executable, str(TOOL_PATH), "slice", "package.json", "--root", str(root), "--live", "--json"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(g0.returncode, 0, g0.stderr)
@@ -1549,7 +1564,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
             self.assertTrue(json.loads(g1.stdout)["cache_hit"], "config/ledgercheck-consumer must be cache-eligible when regular file")
             s0 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(s0.returncode, 0, s0.stderr)
-            snaps = list(cdir.glob("snapshot-*.json"))
+            snaps = list(cdir.glob("snapshot-*.json.gz"))
             self.assertEqual(len(snaps), 1)
             ino_before = snaps[0].stat().st_ino
             s1 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
@@ -1591,7 +1606,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
             self.assertTrue(json.loads(g1.stdout)["cache_hit"])
             s0 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--mode", "full", "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(s0.returncode, 0, s0.stderr)
-            snaps = list(cdir.glob("snapshot-*.json"))
+            snaps = list(cdir.glob("snapshot-*.json.gz"))
             self.assertEqual(len(snaps), 1)
             ino_before = snaps[0].stat().st_ino
             s1 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(root), "--mode", "full", "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
@@ -1633,7 +1648,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
             self.assertTrue(json.loads(g1.stdout)["cache_hit"])
             s0 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(sub), "--mode", "full", "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(s0.returncode, 0, s0.stderr)
-            snaps = list(cdir.glob("snapshot-*.json"))
+            snaps = list(cdir.glob("snapshot-*.json.gz"))
             self.assertEqual(len(snaps), 1)
             ino_before = snaps[0].stat().st_ino
             s1 = subprocess.run([sys.executable, str(TOOL_PATH), "--root", str(sub), "--mode", "full", "--live", "--stdout"], env=env, capture_output=True, text=True, check=False)
@@ -1739,6 +1754,482 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
             self.assertFalse(d3["ok"])
             self.assertIn("docs/ignored-guide.md", d3["manifest_missing_required"])
             self.assertIn("./ignored-guide.md", d3["index_missing"])
+
+    def test_v21_sql_rpc_map_standalone_api_schema_and_symlink_refusal(self) -> None:
+        sql_tool = TOOL_PATH.parent / "sql-rpc-map"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "pg18-repo"
+            ext_sql = Path(td) / "outside_secret.sql"
+            ext_sql.write_text("CREATE TABLE public.leaked_outside (id int);\n", encoding="utf-8")
+            (root / "api" / "schema").mkdir(parents=True)
+            (root / "api" / "schema" / "01_tenancy_rls.sql").write_text(
+                "CREATE TABLE public.accounts (id uuid PRIMARY KEY, tenant_id uuid NOT NULL);\n"
+                "ALTER TABLE public.accounts ENABLE ROW LEVEL SECURITY;\n"
+                "CREATE POLICY accounts_iso ON public.accounts USING (tenant_id = current_setting('app.tenant_id')::uuid);\n",
+                encoding="utf-8",
+            )
+            (root / "api" / "schema" / "02_escape.sql").symlink_to(ext_sql)
+
+            # Standalone sql-rpc-map MUST reject symlinked api/schema migration by default (without setting env!)
+            env = {k: v for k, v in os.environ.items() if k != "SQL_RPC_MAP_STRICT_CONTAINMENT"}
+            r = subprocess.run(
+                [sys.executable, str(sql_tool), "dump", "--root", str(root), "--json", "--no-cache"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            payload = json.loads(r.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["incomplete"], "symlinked migration must mark standalone dump incomplete")
+            self.assertIn("public.accounts", payload["tables"])
+            self.assertNotIn("public.leaked_outside", payload["tables"], "external symlinked SQL must never be indexed")
+            self.assertIn("accounts_iso", json.dumps(payload["tables"]["public.accounts"]))
+
+
+
+class FleetRepoMapV21HardeningTests(unittest.TestCase):
+    def _run(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(TOOL_PATH), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    def _init_git(self, root: Path) -> None:
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "init"], check=True)
+
+    def test_v21_truncation_marks_incomplete_prioritizes_prod_and_separates_large_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "bigapp"
+            (root / "src/lib").mkdir(parents=True)
+            (root / "test").mkdir(parents=True)
+            (root / "package.json").write_text('{"name":"bigapp"}', encoding="utf-8")
+            (root / "src/lib/a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+            (root / "src/lib/b.ts").write_text("import { a } from './a'; export const b = a + 1;\n", encoding="utf-8")
+            (root / "test/a.test.ts").write_text("import { b } from '../src/lib/b'; console.log(b);\n", encoding="utf-8")
+            (root / "src/lib/huge.ts").write_text("export const x = '" + ("0" * (520 * 1024)) + "';\n", encoding="utf-8")
+            self._init_git(root)
+
+            env = dict(os.environ)
+            env["FLEET_REPO_MAP_TS_MAX_FILES"] = "3"
+            out = root / "g.json"
+            r = self._run("graph", "--root", str(root), "--no-cache", "--output", str(out), "--json", env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            res = json.loads(r.stdout)
+            self.assertTrue(res["incomplete"], f"truncation must set incomplete=True: {res}")
+            self.assertEqual(res["stats"]["truncated_files"], 1)
+            self.assertEqual(res["stats"]["skipped_large_files"], 1)
+            self.assertIn(res["stats"]["ts_parser"], ("typescript-ast", "regex-fallback"))
+            g = json.loads(out.read_text(encoding="utf-8"))
+            self.assertIn("a", g["nodes"]["files"]["src/lib/a.ts"]["exports"])
+            self.assertIn("src/lib/a.ts", g["nodes"]["files"]["src/lib/b.ts"]["imports"])
+
+    def test_v21_monorepo_tsconfig_workspace_pkg_go_mod_and_api_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "mono"
+            (root / "apps/console/src/lib").mkdir(parents=True)
+            (root / "packages/api-client/src").mkdir(parents=True)
+            (root / "services/worker/internal/jobs").mkdir(parents=True)
+            (root / "api/schema").mkdir(parents=True)
+            (root / "package.json").write_text('{"name":"mono"}', encoding="utf-8")
+            (root / "apps/console/tsconfig.json").write_text('{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}', encoding="utf-8")
+            (root / "packages/api-client/package.json").write_text('{"name":"@mono/api-client","main":"src/index.ts"}', encoding="utf-8")
+            (root / "packages/api-client/src/index.ts").write_text("export const clientVersion = '1';\n", encoding="utf-8")
+            (root / "apps/console/src/lib/util.ts").write_text("export function fmt() { return 'ok'; }\n", encoding="utf-8")
+            (root / "apps/console/src/page.tsx").write_text(
+                "import { fmt } from '@/lib/util';\nimport { clientVersion } from '@mono/api-client';\nexport default function Page() { return fmt() + clientVersion; }\n",
+                encoding="utf-8",
+            )
+            (root / "services/worker/go.mod").write_text("module github.com/example/worker\n\ngo 1.24\n", encoding="utf-8")
+            (root / "services/worker/internal/jobs/run.go").write_text("package jobs\nfunc Run() {}\n", encoding="utf-8")
+            (root / "services/worker/main.go").write_text('package main\nimport "github.com/example/worker/internal/jobs"\nfunc main() { jobs.Run() }\n', encoding="utf-8")
+            (root / "api/schema/01_ledger.sql").write_text(
+                "CREATE TABLE public.ledger_entries (id uuid primary key);\nALTER TABLE public.ledger_entries ENABLE ROW LEVEL SECURITY;\n",
+                encoding="utf-8",
+            )
+            self._init_git(root)
+
+            r = self._run("--root", str(root), "slice", "apps/console/src/page.tsx", "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            sl = json.loads(r.stdout)
+            self.assertTrue(sl["ok"])
+            self.assertIn("apps/console/src/lib/util.ts", sl["callees_1hop"])
+            self.assertIn("packages/api-client/src/index.ts", sl["callees_1hop"])
+
+            r_go = self._run("--root", str(root), "slice", "services/worker/main.go", "--no-cache", "--json")
+            self.assertEqual(r_go.returncode, 0, r_go.stderr)
+            self.assertIn("services/worker/internal/jobs/run.go", json.loads(r_go.stdout)["callees_1hop"])
+
+            r_sql = self._run("--root", str(root), "blast-radius", "ledger_entries", "--no-cache", "--json")
+            self.assertEqual(r_sql.returncode, 0, r_sql.stderr)
+            br = json.loads(r_sql.stdout)
+            self.assertTrue(br["ok"])
+            self.assertIn("public.ledger_entries", br["tables"])
+            self.assertTrue(br["tables"]["public.ledger_entries"]["rls_enabled"])
+
+    def test_v21_turso_drizzle_tables_and_dynamic_route_test_linkage_and_strict_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "tursoapp"
+            (root / "src/db/migrations").mkdir(parents=True)
+            (root / "src/app/api/claims/[id]").mkdir(parents=True)
+            (root / "e2e").mkdir(parents=True)
+            (root / "package.json").write_text('{"name":"tursoapp","dependencies":{"next":"16.0.0","drizzle-orm":"0.40.0","@libsql/client":"0.14.0"}}', encoding="utf-8")
+            (root / "src/db/schema.ts").write_text(
+                'import { sqliteTable, text } from "drizzle-orm/sqlite-core";\n'
+                'export const claims = sqliteTable("claims", { id: text("id").primaryKey() });\n',
+                encoding="utf-8",
+            )
+            (root / "src/db/migrations/0001_claims.sql").write_text(
+                "CREATE TABLE IF NOT EXISTS claims (id TEXT PRIMARY KEY);\n",
+                encoding="utf-8",
+            )
+            (root / "src/app/api/claims/[id]/route.ts").write_text(
+                'import { claims } from "@/db/schema";\n'
+                'export async function GET() { return Response.json({ table: claims }); }\n',
+                encoding="utf-8",
+            )
+            (root / "e2e/claims.spec.ts").write_text(
+                'export async function run(id: string) { await fetch(`/api/claims/${id}`); }\n',
+                encoding="utf-8",
+            )
+            self._init_git(root)
+
+            rb = self._run("blast-radius", "claims", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(rb.returncode, 0, rb.stderr)
+            br = json.loads(rb.stdout)
+            self.assertTrue(br["ok"])
+            self.assertIn("sqlite.claims", br["tables"])
+            self.assertEqual([r["route"] for r in br["api_routes"]], ["/api/claims/[id]"])
+            self.assertIn("e2e/claims.spec.ts", br["tests"])
+
+            rmiss = self._run("blast-radius", "nonexistent_table_xyz", "--root", str(root), "--no-cache", "--strict-exit")
+            self.assertEqual(rmiss.returncode, 1)
+            rhit = self._run("blast-radius", "claims", "--root", str(root), "--no-cache", "--strict-exit")
+            self.assertEqual(rhit.returncode, 0)
+
+    def test_v21_gzipped_live_cache_corrupt_deflate_and_isolated_cross_dir_eviction(self) -> None:
+        import gzip
+        import hashlib
+        import importlib.machinery
+        import importlib.util
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "cacheapp"
+            xdg = Path(td) / "xdg"
+            xdg.mkdir(mode=0o700)
+            (root / "src").mkdir(parents=True)
+            (root / "package.json").write_text('{"name":"cacheapp"}', encoding="utf-8")
+            (root / "src/index.ts").write_text("export const v = 1;\n", encoding="utf-8")
+            self._init_git(root)
+
+            env = dict(os.environ)
+            env["XDG_RUNTIME_DIR"] = str(xdg)
+            env["FLEET_REPO_MAP_CACHE_MAX_FILES"] = "64"
+            env["FLEET_REPO_MAP_CACHE_MAX_BYTES"] = str(64 * 1024 * 1024)
+            r1 = self._run("slice", "src/index.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertFalse(json.loads(r1.stdout)["cache_hit"])
+            gz_files = list((xdg / "fleet-repo-map").glob("*.json.gz"))
+            self.assertEqual(len(gz_files), 1)
+            r2 = self._run("slice", "src/index.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertTrue(json.loads(r2.stdout)["cache_hit"])
+
+            # Corrupt deflate payload inside valid gzip header -> must NOT crash with zlib.error; must regenerate!
+            orig_bytes = gz_files[0].read_bytes()
+            corrupt = bytearray(orig_bytes)
+            for idx in range(10, min(len(corrupt) - 8, 22)):
+                corrupt[idx] ^= 0xFF
+            gz_files[0].write_bytes(bytes(corrupt))
+            r3 = self._run("slice", "src/index.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertFalse(json.loads(r3.stdout)["cache_hit"], "corrupt deflate gzip must fall back to cache miss")
+            r4 = self._run("slice", "src/index.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            self.assertTrue(json.loads(r4.stdout)["cache_hit"], "regenerated cache should hit again")
+
+            # Changing FLEET_REPO_MAP_TS_MAX_FILES invalidates cache in both directions & clamps negative caps!
+            env_cap = dict(env)
+            env_cap["FLEET_REPO_MAP_TS_MAX_FILES"] = "-5"
+            r5 = self._run("slice", "src/index.ts", "--root", str(root), "--live", "--json", env=env_cap)
+            self.assertEqual(r5.returncode, 0, r5.stderr)
+            self.assertFalse(json.loads(r5.stdout)["cache_hit"], "different TS_MAX_FILES must invalidate cache")
+
+            # Isolated two-dir combined eviction test (zero writes to real /tmp)
+            loader = importlib.machinery.SourceFileLoader("frm_iso_test", str(TOOL_PATH))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            assert spec is not None
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            d_primary = Path(td) / "iso-primary"
+            d_sibling = Path(td) / "iso-sibling"
+            d_primary.mkdir(mode=0o700)
+            d_sibling.mkdir(mode=0o700)
+            legacy = d_sibling / "legacy-old.json"
+            # 1850 bytes fits INSIDE 2000B on its own, but exceeds 2000B when combined with primary (~200B)!
+            legacy.write_bytes(b"{" + b" " * 1848 + b"}")
+            stale_tmp = d_sibling / ".old.123.tmp"
+            stale_tmp.write_bytes(b"tmp")
+            old_ts = time.time() - 900
+            os.utime(legacy, (old_ts, old_ts))
+            os.utime(stale_tmp, (old_ts, old_ts))
+            mod.LIVE_CACHE_MAX_FILES = 8
+            mod.LIVE_CACHE_MAX_BYTES = 4000
+            mod._candidate_cache_dirs = lambda: [d_primary, d_sibling]
+            mod._live_cache_save(root.resolve(), "graph", "full", "", "fp-iso-keep", {"ok": True, "pad": "a" * 300})
+            self.assertTrue(legacy.exists(), "sibling fitting combined 4000B budget should be retained")
+            self.assertFalse(stale_tmp.exists(), "stale .tmp in sibling dir must be reaped")
+
+            mod.LIVE_CACHE_MAX_BYTES = 2000
+            incomp = "".join(hashlib.sha256(f"blk-{i}".encode()).hexdigest() for i in range(16))
+            mod._live_cache_save(root.resolve(), "graph", "full", "", "fp-iso-evict", {"ok": True, "pad": incomp})
+            p_files = list(d_primary.glob("*.json.gz"))
+            self.assertEqual(len(p_files), 1)
+            self.assertLess(p_files[0].stat().st_size, 2000)
+            self.assertEqual(list(d_sibling.glob("*.json*")), [], "combined budget (primary + 1850B > 2000B) must evict sibling")
+
+            # Raw decompressed size guard refuses oversized payloads without touching original file inode/bytes
+            orig_ino = p_files[0].stat().st_ino
+            orig_raw = p_files[0].read_bytes()
+            mod.LIVE_CACHE_MAX_DECOMPRESSED = 64
+            mod._live_cache_save(root.resolve(), "graph", "full", "big", "fp-big", {"blob": "x" * 200})
+            p_after = list(d_primary.glob("*.json.gz"))
+            self.assertEqual(len(p_after), 1)
+            self.assertEqual(p_after[0].stat().st_ino, orig_ino)
+            self.assertEqual(p_after[0].read_bytes(), orig_raw)
+
+    def test_v21_sql_rpc_map_isolated_combined_cross_dir_budget(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        import time
+
+        srm_path = TOOL_PATH.parent / "sql-rpc-map"
+        loader = importlib.machinery.SourceFileLoader("srm_iso_test", str(srm_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            d_primary = Path(td) / "sql-primary"
+            d_sibling = Path(td) / "sql-sibling"
+            d_primary.mkdir(mode=0o700)
+            d_sibling.mkdir(mode=0o700)
+            sib_old = d_sibling / "old.json"
+            # 1850B fits individually inside 2000B, but combined with ~300B primary exceeds 2000B!
+            sib_old.write_bytes(b"{" + b" " * 1848 + b"}")
+            sib_tmp = d_sibling / ".sqlrpc.999.deadbeef.tmp"
+            sib_tmp.write_bytes(b"tmp")
+            old_ts = time.time() - 900
+            os.utime(sib_old, (old_ts, old_ts))
+            os.utime(sib_tmp, (old_ts, old_ts))
+
+            root = Path(td) / "repo1"
+            root.mkdir()
+            mod.candidate_cache_dirs = lambda: [d_primary, d_sibling]
+            orig_mf = os.environ.get("SQL_RPC_MAP_CACHE_MAX_FILES")
+            orig_mb = os.environ.get("SQL_RPC_MAP_CACHE_MAX_BYTES")
+            try:
+                os.environ["SQL_RPC_MAP_CACHE_MAX_FILES"] = "8"
+                os.environ["SQL_RPC_MAP_CACHE_MAX_BYTES"] = "4000"
+                saved_keep = mod.save_cache(root, {"cache_version": mod.CACHE_VERSION, "ok": True, "pad": "x" * 250})
+                self.assertIsNotNone(saved_keep)
+                self.assertTrue(sib_old.exists(), "1850B sibling must survive under 4000B combined budget")
+                self.assertFalse(sib_tmp.exists(), "stale .sqlrpc.*.tmp must be reaped")
+
+                os.environ["SQL_RPC_MAP_CACHE_MAX_BYTES"] = "2000"
+                saved = mod.save_cache(root, {"cache_version": mod.CACHE_VERSION, "ok": True, "pad": "y" * 250})
+                self.assertIsNotNone(saved)
+            finally:
+                if orig_mf is None:
+                    os.environ.pop("SQL_RPC_MAP_CACHE_MAX_FILES", None)
+                else:
+                    os.environ["SQL_RPC_MAP_CACHE_MAX_FILES"] = orig_mf
+                if orig_mb is None:
+                    os.environ.pop("SQL_RPC_MAP_CACHE_MAX_BYTES", None)
+                else:
+                    os.environ["SQL_RPC_MAP_CACHE_MAX_BYTES"] = orig_mb
+
+            self.assertEqual(len(list(d_primary.glob("*.json"))), 1)
+            self.assertEqual(list(d_sibling.glob("*.json")), [], "combined budget must sweep isolated sibling dir")
+            self.assertFalse(sib_tmp.exists(), "stale .sqlrpc.*.tmp must be reaped")
+
+    def test_v21_review_regressions_turso_flags_discovery_truncation_home_guard_and_route_matching(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("frm_reg_test", str(TOOL_PATH))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        # 1. Path.home() raising RuntimeError must not crash _resolve_ts_runtime_trusted()
+        with mock.patch.object(Path, "home", side_effect=RuntimeError("no HOME")):
+            res = mod._resolve_ts_runtime_trusted(None)
+            self.assertTrue(res is None or isinstance(res, tuple))
+
+        # 2. Dynamic route matching precision
+        self.assertFalse(mod._route_matches_test_ref("/api/claims/[id]", "/api/claims"))
+        self.assertFalse(mod._route_matches_test_ref("/api/claims/[id]/notes", "/api/claims"))
+        self.assertFalse(mod._route_matches_test_ref("/api/claims/[...slug]", "/api/claims"))
+        self.assertTrue(mod._route_matches_test_ref("/api/claims/[[...slug]]", "/api/claims"))
+        self.assertTrue(mod._route_matches_test_ref("/api/claims/[id]", "/api/claims/123"))
+        self.assertTrue(mod._route_matches_test_ref("/api/claims/[id]", "/api/claims/*"))
+        self.assertFalse(mod._route_matches_test_ref("/api/health", "/api/billing-v2-*"))
+        self.assertTrue(mod._route_matches_test_ref("/api/billing-v2-check", "/api/billing-v2-*"))
+
+        # 3. Turso mixed-method has_unguarded_method preserved in blast-radius + sqlite table in slice + discovery truncation
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "turso-reg"
+            (root / "src/db/migrations").mkdir(parents=True)
+            (root / "src/app/api/claims/[id]").mkdir(parents=True)
+            (root / "apps/a").mkdir(parents=True)
+            (root / "apps/b").mkdir(parents=True)
+            (root / "package.json").write_text('{"name":"turso-reg","dependencies":{"next":"16.0.0","@libsql/client":"0.14.0"}}', encoding="utf-8")
+            (root / "apps/a/tsconfig.json").write_text('{"compilerOptions":{"paths":{"@/*":["./*"]}}}', encoding="utf-8")
+            (root / "apps/b/tsconfig.json").write_text('{"compilerOptions":{"paths":{"@/*":["./*"]}}}', encoding="utf-8")
+            (root / "apps/a/x.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (root / "src/db/schema.ts").write_text(
+                'import { sqliteTable, text } from "drizzle-orm/sqlite-core";\n'
+                'export const claims = sqliteTable("claims", { id: text("id").primaryKey() });\n',
+                encoding="utf-8",
+            )
+            (root / "src/db/migrations/0001_a.sql").write_text("CREATE TABLE claims (id TEXT PRIMARY KEY);\n", encoding="utf-8")
+            (root / "src/db/migrations/0002_b.sql").write_text("CREATE TABLE notes (id TEXT PRIMARY KEY);\n", encoding="utf-8")
+            (root / "src/app/api/claims/[id]/route.ts").write_text(
+                'import { claims } from "@/db/schema.js";\n'
+                'export async function GET(req: Request) { await requireUser(req); return Response.json({ claims }); }\n'
+                'export async function DELETE() { return Response.json({ ok: true }); }\n',
+                encoding="utf-8",
+            )
+            self._init_git(root)
+
+            # Mixed-method route: GET guarded, DELETE unguarded -> blast-radius MUST preserve has_unguarded_method=True
+            r_br = self._run("blast-radius", "claims", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r_br.returncode, 0, r_br.stderr)
+            br = json.loads(r_br.stdout)
+            self.assertEqual(len(br["api_routes"]), 1)
+            self.assertTrue(br["api_routes"][0]["has_unguarded_method"], "Turso blast-radius must preserve has_unguarded_method")
+
+            # Slice on Turso route file MUST surface sqlite.claims in tables!
+            r_sl = self._run("slice", "src/app/api/claims/[id]/route.ts", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r_sl.returncode, 0, r_sl.stderr)
+            sl = json.loads(r_sl.stdout)
+            self.assertIn("sqlite.claims", sl["tables"])
+
+            # Direct slice on SQLite migration file MUST succeed under --strict-exit!
+            r_mig = self._run("slice", "src/db/migrations/0001_a.sql", "--root", str(root), "--no-cache", "--strict-exit", "--json")
+            self.assertEqual(r_mig.returncode, 0, r_mig.stderr)
+            self.assertEqual(json.loads(r_mig.stdout)["matched_files"], ["src/db/migrations/0001_a.sql"])
+
+            # Nested tsconfig `extends: "../../tsconfig.json"` inherits root aliases!
+            (root / "tsconfig.json").write_text('{"compilerOptions":{"paths":{"@shared/*":["./shared/*"]}}}', encoding="utf-8")
+            (root / "shared").mkdir(exist_ok=True)
+            (root / "shared/util.ts").write_text("export const u = 42;\n", encoding="utf-8")
+            (root / "apps/a/tsconfig.json").write_text('{"extends":"../../tsconfig.json"}', encoding="utf-8")
+            (root / "apps/a/x.ts").write_text('import { u } from "@shared/util";\nexport const x = u;\n', encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "extends"], check=True)
+            r_ext = self._run("slice", "apps/a/x.ts", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r_ext.returncode, 0, r_ext.stderr)
+            self.assertIn("shared/util.ts", json.loads(r_ext.stdout)["callees_1hop"])
+
+            # Discovery ceiling truncation MUST set incomplete=True + diagnostic errors!
+            env_trunc = dict(os.environ)
+            env_trunc["FLEET_REPO_MAP_TSCONFIG_MAX_FILES"] = "1"
+            env_trunc["FLEET_REPO_MAP_TURSO_MIG_MAX_FILES"] = "1"
+            r_gr = self._run("graph", "--root", str(root), "--no-cache", "--json", env=env_trunc)
+            self.assertEqual(r_gr.returncode, 0, r_gr.stderr)
+            gr = json.loads(r_gr.stdout)
+            self.assertTrue(gr["incomplete"])
+            self.assertGreaterEqual(gr["stats"]["truncated_files"], 3)
+            joined_err = " | ".join(gr["errors"])
+            self.assertIn("tsconfig discovery truncated", joined_err)
+            self.assertIn("turso migration discovery truncated", joined_err)
+
+
+    def test_v21_r3_tsconfig_extends_warm_cache_ts59_semantics_and_dedup_large_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "mono-r3"
+            xdg = Path(td) / "xdg"
+            xdg.mkdir(mode=0o700)
+            (root / "apps/a").mkdir(parents=True)
+            (root / "shared").mkdir(parents=True)
+            (root / "rootonly").mkdir(parents=True)
+            (root / ".svelte-kit").mkdir(parents=True)
+            (root / "src/db").mkdir(parents=True)
+            (root / ".gitignore").write_text(".svelte-kit/\n", encoding="utf-8")
+            (root / "package.json").write_text('{"name":"mono-r3","dependencies":{"next":"16.0.0","@libsql/client":"0.14.0"}}', encoding="utf-8")
+            # Root defines baseUrl "." and @root/*; child overrides paths with @shared/* ONLY (TS 5.9.3 replaces @root/* and resolves @shared/* via inherited root baseUrl ".")
+            (root / "tsconfig.json").write_text(
+                '{"extends":"./.svelte-kit/tsconfig.json","compilerOptions":{"baseUrl":".","paths":{"@root/*":["./rootonly/*"]}}}',
+                encoding="utf-8",
+            )
+            (root / ".svelte-kit/tsconfig.json").write_text(
+                '{"compilerOptions":{"paths":{"@gen/*":["./shared/*"]}}}',
+                encoding="utf-8",
+            )
+            (root / "apps/a/tsconfig.json").write_text(
+                '{"extends":"../../tsconfig.json","compilerOptions":{"paths":{"@shared/*":["./shared/*"]}}}',
+                encoding="utf-8",
+            )
+            (root / "shared/util.ts").write_text("export const u = 1;\n", encoding="utf-8")
+            (root / "rootonly/r.ts").write_text("export const r = 2;\n", encoding="utf-8")
+            (root / "apps/a/page.ts").write_text(
+                'import { u } from "@shared/util";\nimport { r } from "@root/r";\nexport const p = u + r;\n',
+                encoding="utf-8",
+            )
+            # Single oversized schema (>512 KiB) must be counted ONCE in skipped_large_files (union, not 2)
+            (root / "src/db/schema.ts").write_text(
+                'export const x = "' + ("a" * (530 * 1024)) + '";\n',
+                encoding="utf-8",
+            )
+            self._init_git(root)
+
+            env = dict(os.environ)
+            env["XDG_RUNTIME_DIR"] = str(xdg)
+            env["FLEET_REPO_MAP_CACHE_MAX_FILES"] = "64"
+            env["FLEET_REPO_MAP_CACHE_MAX_BYTES"] = str(64 * 1024 * 1024)
+
+            # 1. TS 5.9.3 semantics + deduplicated skipped_large_files == 1
+            r_g = self._run("graph", "--root", str(root), "--no-cache", "--json", env=env)
+            self.assertEqual(r_g.returncode, 0, r_g.stderr)
+            g = json.loads(r_g.stdout)
+            self.assertTrue(g["incomplete"])
+            self.assertEqual(g["stats"]["skipped_large_files"], 1, "oversized src/db/schema.ts must not be double-counted")
+            page_imports = g["nodes"]["files"]["apps/a/page.ts"].get("imports", [])
+            self.assertIn("shared/util.ts", page_imports, "child paths must resolve relative to inherited root baseUrl")
+            self.assertNotIn("rootonly/r.ts", page_imports, "child paths must whole-object replace parent paths")
+
+            # 2. Shrink schema so graph is cache-eligible, warm cache, and verify ignored .svelte-kit/tsconfig.json
+            #    symlink produces identical cold vs warm behavior (ignored extends never read!)
+            (root / "src/db/schema.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "small schema"], check=True)
+            r_c1 = self._run("slice", "apps/a/page.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r_c1.returncode, 0, r_c1.stderr)
+            self.assertFalse(json.loads(r_c1.stdout)["cache_hit"])
+            r_c2 = self._run("slice", "apps/a/page.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r_c2.returncode, 0, r_c2.stderr)
+            self.assertTrue(json.loads(r_c2.stdout)["cache_hit"])
+
+            # Mutating tracked tsconfig.json invalidates warm cache immediately!
+            (root / "tsconfig.json").write_text('{"compilerOptions":{"baseUrl":".","paths":{}}}', encoding="utf-8")
+            r_c3 = self._run("slice", "apps/a/page.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r_c3.returncode, 0, r_c3.stderr)
+            self.assertFalse(json.loads(r_c3.stdout)["cache_hit"], "tracked extended tsconfig edit must invalidate warm cache")
+
 
 if __name__ == "__main__":
     unittest.main()

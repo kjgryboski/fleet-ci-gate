@@ -96,7 +96,23 @@ jobs:
           set -euo pipefail
           MAIN_SHA="$(git rev-parse --short=12 HEAD)"
           echo "main_sha=${MAIN_SHA}" >> "$GITHUB_OUTPUT"
-          docker run --rm --user "$(id -u):$(id -g)"             -v "$GITHUB_WORKSPACE:/workspace"             -w /workspace             "$TOOLS_IMAGE"             "fleet-repo-map --mode $MAP_MODE --write --no-cache --target $MAP_TARGET"
+          mkdir -p "$RUNNER_TEMP/fleet-repo-graph"
+
+          if [ "$UPLOAD_GRAPH" = "true" ]; then
+            docker run --rm --user "$(id -u):$(id -g)" \
+              -v "$GITHUB_WORKSPACE:/workspace:rw" \
+              -v "$RUNNER_TEMP/fleet-repo-graph:/out:rw" \
+              -w /workspace \
+              "$TOOLS_IMAGE" \
+              "fleet-repo-map --mode $MAP_MODE --write --no-cache --target $MAP_TARGET && fleet-repo-map graph --no-cache --output /out/repo-graph.json --json > /out/graph-summary.json"
+          else
+            docker run --rm --user "$(id -u):$(id -g)" \
+              -v "$GITHUB_WORKSPACE:/workspace:rw" \
+              -w /workspace \
+              "$TOOLS_IMAGE" \
+              "fleet-repo-map --mode $MAP_MODE --write --no-cache --target $MAP_TARGET"
+          fi
+
           if git diff --quiet -- "$MAP_TARGET" && [ -z "$(git ls-files --others --exclude-standard -- "$MAP_TARGET")" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "Repo map is up to date ($MAP_TARGET at $MAIN_SHA)."
@@ -104,17 +120,30 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
             git diff --stat -- "$MAP_TARGET" || true
           fi
-          if [ "$UPLOAD_GRAPH" = "true" ]; then
-            mkdir -p "$RUNNER_TEMP/fleet-repo-graph"
-            docker run --rm --user "$(id -u):$(id -g)"               -v "$GITHUB_WORKSPACE:/workspace:ro"               -v "$RUNNER_TEMP/fleet-repo-graph:/out"               -w /workspace               "$TOOLS_IMAGE"               "fleet-repo-map graph --no-cache --output /out/repo-graph.json"
+
+          if [ "$UPLOAD_GRAPH" = "true" ] && [ -f "$RUNNER_TEMP/fleet-repo-graph/graph-summary.json" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            python3 - "$RUNNER_TEMP/fleet-repo-graph/graph-summary.json" "$MAP_TARGET" "$MAIN_SHA" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          st = data.get("stats", {})
+          print(f"### Repo Map & Code Graph (`{sys.argv[2]}` @ `{sys.argv[3]}`)")
+          print("| Metric | Value |")
+          print("|---|---:|")
+          for k in ("tracked_files", "indexed_code_files", "truncated_files", "skipped_large_files", "ts_parser", "api_routes", "server_actions", "sql_tables", "sql_rpcs", "hubs", "cycles"):
+              if k in st:
+                  print(f"| `{k}` | `{st[k]}` |")
+          print(f"| `incomplete` | `{data.get('incomplete')}` |")
+          PY
           fi
 
       - name: Upload unified repo-graph.json artifact
-        if: inputs.upload_graph_artifact == true
+        if: steps.regen.outcome == 'success' && inputs.upload_graph_artifact == true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: repo-graph
-          path: ${{ runner.temp }}/fleet-repo-graph/repo-graph.json
+          path: |
+            ${{ runner.temp }}/fleet-repo-graph/repo-graph.json
+            ${{ runner.temp }}/fleet-repo-graph/graph-summary.json
           retention-days: 7
           if-no-files-found: error
 
@@ -136,10 +165,35 @@ jobs:
           git checkout -B "$BRANCH_NAME"
           git add -- "$MAP_TARGET"
           git commit -m "chore(docs): refresh automated repo map (${MAP_MODE})"
-          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push             --force-with-lease="refs/heads/${BRANCH_NAME}:${REMOTE_OID}"             origin "HEAD:refs/heads/${BRANCH_NAME}"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push \
+            --force-with-lease="refs/heads/${BRANCH_NAME}:${REMOTE_OID}" \
+            origin "HEAD:refs/heads/${BRANCH_NAME}"
+
           existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH_NAME" --base main --state open --json number --jq '.[0].number // empty')"
-          if [ -z "$existing" ]; then
-            gh pr create --repo "$GITHUB_REPOSITORY"               --base main               --head "$BRANCH_NAME"               --title "chore(docs): refresh automated repo map"               --body "Automated post-merge refresh of \`${MAP_TARGET}\` (\`fleet-repo-map --mode ${MAP_MODE}\`) from \`main@${MAIN_SHA}\`."
-          else
+          BODY="$(printf 'Automated post-merge refresh of `%s` (`fleet-repo-map --mode %s`) from `main@%s`.' "$MAP_TARGET" "$MAP_MODE" "$MAIN_SHA")"
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" --body "$BODY"
             echo "Updated existing rolling refresh PR #${existing}"
+          else
+            pr_err="$RUNNER_TEMP/gh-pr-create.err"
+            set +e
+            gh pr create --repo "$GITHUB_REPOSITORY" \
+              --base main \
+              --head "$BRANCH_NAME" \
+              --title "chore(docs): refresh automated repo map" \
+              --body "$BODY" 2>"$pr_err"
+            pr_rc=$?
+            set -e
+            if [ "$pr_rc" -ne 0 ]; then
+              if grep -qi "not permitted to create or approve pull requests" "$pr_err"; then
+                compare_url="https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH_NAME}?expand=1"
+                echo "::warning::GitHub Actions PR creation is disabled on ${GITHUB_REPOSITORY}; rolling branch '${BRANCH_NAME}' was pushed cleanly. Open manually: ${compare_url}"
+                if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                  printf '\n> **Rolling refresh branch pushed:** `%s` (GitHub Actions PR creation is disabled by repo policy — [open PR manually](%s))\n' "$BRANCH_NAME" "$compare_url" >> "$GITHUB_STEP_SUMMARY"
+                fi
+              else
+                cat "$pr_err" >&2
+                exit "$pr_rc"
+              fi
+            fi
           fi

@@ -34,7 +34,7 @@ import sys
 import time
 from pathlib import Path
 
-CACHE_VERSION = 9
+CACHE_VERSION = 10
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 GIT_ENV_STRIP = (
     "GIT_DIR",
@@ -69,6 +69,7 @@ MIGRATION_GLOBS = (
     ("supabase/migrations", "*.sql"),
     ("packages/migrate", "**/*.sql"),
     ("db/migrations", "*.sql"),
+    ("api/schema", "*.sql"),
 )
 EXCLUDE_MIG_PAT = re.compile(r"(\.down\.sql$|/rollback|/seeds?/|/__fixtures__/|/fixtures/)", re.IGNORECASE)
 SEARCH_ROOT_CANDIDATES = ("src", "packages", "apps", "supabase/functions", "app", "lib", "server")
@@ -352,7 +353,7 @@ def _cache_limits() -> tuple[int, int, int]:
     return (
         _env_int("SQL_RPC_MAP_CACHE_TTL_S", 7200, 0),
         _env_int("SQL_RPC_MAP_CACHE_MAX_FILES", 8, 1),
-        _env_int("SQL_RPC_MAP_CACHE_MAX_BYTES", 52428800, 1),
+        _env_int("SQL_RPC_MAP_CACHE_MAX_BYTES", 26214400, 1),
     )
 
 
@@ -362,16 +363,22 @@ def _evict_cache_dir(
     ttl_s: int,
     max_files: int,
     max_bytes: int,
-) -> int:
-    """Bounded TTL + count + byte-cap LRU eviction using dir_fd and follow_symlinks=False."""
+) -> tuple[int, int, int]:
+    """Bounded TTL + count + byte-cap LRU eviction using dir_fd and follow_symlinks=False.
+
+    Returns (removed_count, kept_file_count, kept_total_bytes).
+    """
     removed = 0
+    keep_count = 0
+    keep_bytes = 0
+    entries: list[tuple[float, str, int]] = []
     try:
         now_s = time.time()
-        keep_bytes = 0
-        entries: list[tuple[float, str, int]] = []
         with os.scandir(dfd) as it:
             for ent in it:
-                if not ent.name.endswith(".json"):
+                name = ent.name
+                is_tmp = name.startswith(".sqlrpc.") and name.endswith(".tmp")
+                if not name.endswith(".json") and not is_tmp:
                     continue
                 try:
                     st = ent.stat(follow_symlinks=False)
@@ -379,18 +386,27 @@ def _evict_cache_dir(
                         continue
                 except OSError:
                     continue
-                if keep_name is not None and ent.name == keep_name:
+                if is_tmp:
+                    if (now_s - st.st_mtime) > 300:
+                        try:
+                            os.unlink(name, dir_fd=dfd)
+                            removed += 1
+                        except OSError:
+                            pass
+                    continue
+                if keep_name is not None and name == keep_name:
+                    keep_count += 1
                     keep_bytes += st.st_size
                     continue
                 if ttl_s > 0 and (now_s - st.st_mtime) > ttl_s:
                     try:
-                        os.unlink(ent.name, dir_fd=dfd)
+                        os.unlink(name, dir_fd=dfd)
                         removed += 1
                     except OSError:
                         pass
                 else:
-                    entries.append((st.st_mtime, ent.name, st.st_size))
-        allowed_files = max(0, max_files - (1 if keep_name is not None else 0))
+                    entries.append((st.st_mtime, name, st.st_size))
+        allowed_files = max(0, max_files - keep_count)
         total_bytes = keep_bytes + sum(sz for _, _, sz in entries)
         entries.sort(key=lambda x: x[0])
         while entries and (len(entries) > allowed_files or total_bytes > max_bytes):
@@ -399,11 +415,13 @@ def _evict_cache_dir(
                 os.unlink(old_name, dir_fd=dfd)
                 total_bytes -= old_sz
                 removed += 1
+            except FileNotFoundError:
+                total_bytes -= old_sz
             except OSError:
                 continue
+        return removed, keep_count + len(entries), total_bytes
     except OSError:
-        pass
-    return removed
+        return removed, keep_count + len(entries), keep_bytes + sum(sz for _, _, sz in entries)
 
 
 def _no_cache_enabled() -> bool:
@@ -434,15 +452,28 @@ def save_cache(root: Path, index: dict) -> Path | None:
                 os.fsync(fh.fileno())
             cpath = cache_path_for(root, d)
             os.replace(tmp_name, cpath.name, src_dir_fd=dfd, dst_dir_fd=dfd)
-            _evict_cache_dir(dfd, keep_name=cpath.name, ttl_s=ttl_s, max_files=max_files, max_bytes=max_bytes)
+            _, active_files, active_bytes = _evict_cache_dir(
+                dfd, keep_name=cpath.name, ttl_s=ttl_s, max_files=max_files, max_bytes=max_bytes
+            )
+            active_st = os.fstat(dfd)
+            seen_dir_ids = {(active_st.st_dev, active_st.st_ino)}
+            rem_files = max(0, max_files - active_files)
+            rem_bytes = max(0, max_bytes - active_bytes)
             for other_d in candidate_cache_dirs():
-                if other_d == d:
-                    continue
                 odfd = open_verified_private_dir_safe(other_d, create=False)
                 if odfd is None:
                     continue
                 try:
-                    _evict_cache_dir(odfd, keep_name=None, ttl_s=ttl_s, max_files=max_files, max_bytes=max_bytes)
+                    ost = os.fstat(odfd)
+                    oid = (ost.st_dev, ost.st_ino)
+                    if oid in seen_dir_ids:
+                        continue
+                    seen_dir_ids.add(oid)
+                    _, other_files, other_bytes = _evict_cache_dir(
+                        odfd, keep_name=None, ttl_s=ttl_s, max_files=rem_files, max_bytes=rem_bytes
+                    )
+                    rem_files = max(0, rem_files - other_files)
+                    rem_bytes = max(0, rem_bytes - other_bytes)
                 finally:
                     os.close(odfd)
             return cpath
@@ -562,7 +593,7 @@ def _check_symlink_segments(
 def discover_migrations(root: Path) -> tuple[list[tuple[str, Path]], list[dict]]:
     seen: dict[str, Path] = {}
     disc_errors: list[dict] = []
-    strict_contain = os.environ.get("SQL_RPC_MAP_STRICT_CONTAINMENT") == "1"
+    strict_contain = os.environ.get("SQL_RPC_MAP_STRICT_CONTAINMENT", "1") != "0"
     root_res = root.resolve()
     for subdir, pattern in MIGRATION_GLOBS:
         base = root_res / subdir
@@ -711,10 +742,30 @@ def git_head(root: Path) -> str:
     return _git_probe(root, ["rev-parse", "HEAD"])
 
 
-def _read_regular_file_nonblock(fp: Path) -> str:
+def _open_migration_fd(root_res: Path, rel: str, fp: Path) -> int:
+    """Open migration file anchored to root_res via O_DIRECTORY|O_NOFOLLOW per segment when strict containment is active."""
     nonblock = getattr(os, "O_NONBLOCK", 0)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(fp), os.O_RDONLY | nonblock | nofollow)
+    strict_contain = os.environ.get("SQL_RPC_MAP_STRICT_CONTAINMENT", "1") != "0"
+    if not strict_contain:
+        return os.open(str(fp), os.O_RDONLY | nonblock | nofollow)
+    parts = Path(rel).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise OSError(errno.EINVAL, f"invalid relative migration path: {rel}")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow
+    dfd = os.open(str(root_res), dir_flags)
+    try:
+        for seg in parts[:-1]:
+            ndfd = os.open(seg, dir_flags, dir_fd=dfd)
+            os.close(dfd)
+            dfd = ndfd
+        return os.open(parts[-1], os.O_RDONLY | nonblock | nofollow, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
+def _read_regular_file_nonblock(root_res: Path, rel: str, fp: Path) -> str:
+    fd = _open_migration_fd(root_res, rel, fp)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -730,15 +781,12 @@ def _read_regular_file_nonblock(fp: Path) -> str:
 def compute_fingerprint(root: Path, migs: list[tuple[str, Path]]) -> tuple[str, list[dict]]:
     h = hashlib.sha256()
     fp_errors: list[dict] = []
-    h.update(f"v{CACHE_VERSION}:{git_head(root)}".encode("utf-8"))
-    nonblock = getattr(os, "O_NONBLOCK", 0)
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    root_res = root.resolve()
+    strict_flag = "1" if os.environ.get("SQL_RPC_MAP_STRICT_CONTAINMENT", "1") != "0" else "0"
+    h.update(f"v{CACHE_VERSION}:sc{strict_flag}:{git_head(root)}".encode("utf-8"))
     for rel, fp in migs:
         try:
-            if not os.access(str(fp), os.R_OK):
-                fp_errors.append({"file": rel, "error": "migration file is not readable"})
-                continue
-            fd = os.open(str(fp), os.O_RDONLY | nonblock | nofollow)
+            fd = _open_migration_fd(root_res, rel, fp)
             try:
                 fst = os.fstat(fd)
                 if not stat.S_ISREG(fst.st_mode):
@@ -1973,9 +2021,10 @@ def build_index(root: Path) -> tuple[dict, float]:
                 rec["trigger_history"].append({"op": "CREATE", "name": tr_key, "function": fn_ref, "file": rel, "line": line, "conditional": is_cond})
                 add_unique_file(rec, rel)
 
+    root_res = root.resolve()
     for rel, mpath in migs:
         try:
-            raw = _read_regular_file_nonblock(mpath)
+            raw = _read_regular_file_nonblock(root_res, rel, mpath)
         except OSError as e:
             if rel not in seen_err_files:
                 read_errors.append({"file": rel, "error": str(e)})
