@@ -51,7 +51,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-VERSION = "2.3.2"
+VERSION = "2.4.0"
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -1169,7 +1169,7 @@ def _inspect_python_swift_design(root_res: Path, files: list[str], stacks: list[
 # `slice` and `blast-radius` Subcommands.
 # ===========================================================================
 GRAPH_SCHEMA_VERSION = 1
-LIVE_CACHE_VERSION = 5
+LIVE_CACHE_VERSION = 6
 def _safe_int_env(key: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(key, "").strip()
     if not raw:
@@ -1186,7 +1186,8 @@ LIVE_CACHE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_CACHE_MAX_BYTES", 15 * 1024
 LIVE_CACHE_MAX_DECOMPRESSED = 128 * 1024 * 1024
 TS_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_TS_MAX_FILES", 25000, 1)
 GO_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_GO_MAX_FILES", 5000, 1)
-PY_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_PY_MAX_FILES", 5000, 1)
+PY_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_PY_MAX_FILES", 15000, 1)
+SOURCE_FILE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_MAX_FILE_BYTES", 2 * 1024 * 1024, 64 * 1024)
 RS_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_RS_MAX_FILES", 5000, 1)
 SWIFT_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_SWIFT_MAX_FILES", 5000, 1)
 TSCONFIG_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_TSCONFIG_MAX_FILES", 256, 1)
@@ -1287,6 +1288,8 @@ for (const item of input.files) {
 
   // Symbol-level tracking for non-test files (lightweight, exact AST attribution)
   const wantSyms = !item.is_test;
+  const clientApiRefs = [];
+  const isClientCand = Boolean(item.is_client_candidate);
   const impSyms = {};           // mod -> Set<origName | "default" | "*">
   const localToImp = new Map(); // localIdent -> { mod, orig }
   const starReexports = [];     // mod[]
@@ -1482,15 +1485,23 @@ for (const item of input.files) {
     }
   }
 
-  function extractApiRef(text) {
-    const m = text.match(/(\/api\/[A-Za-z0-9_.\-\[\]\/*]+)/);
+  function extractApiRef(text, targetArr, maxLen) {
+    if (!text) return;
+    const m = text.match(/(\/(?:api|v[1-9])(?:\/[A-Za-z0-9_.\-\[\]{}:*]+)+)/);
     if (m) {
-      const cleaned = m[1].split("?")[0].replace(/\/+$/, "");
-      if (cleaned && cleaned !== "/api") pushU(apiRefs, cleaned, 32);
+      const cleaned = m[1]
+        .split("?")[0]
+        .split("#")[0]
+        .replace(/\{[^}/]+\}/g, "*")
+        .replace(/:[A-Za-z_][A-Za-z0-9_]*/g, "*")
+        .replace(/\/+$/, "");
+      if (cleaned && cleaned !== "/api" && !/^\/v[1-9]$/.test(cleaned)) {
+        pushU(targetArr, cleaned, maxLen);
+      }
     }
   }
 
-  // Walk AST for dynamic imports, require(), and test `/api/...` refs
+  // Walk AST for dynamic imports, require(), DDL, and test/client `/api/...` + `/v[1-9]/...` refs
   function walkGlobal(node) {
     if (ts.isCallExpression(node) && node.arguments && node.arguments.length >= 1) {
       const a0 = node.arguments[0];
@@ -1505,24 +1516,45 @@ for (const item of input.files) {
       if (wantSyms && ts.isIdentifier(node.expression) && DB_BOOTSTRAP_CALLEES.has(node.expression.text)) {
         hasDbBootstrapCall = true;
       }
-    } else if (wantSyms && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))) {
+    }
+    if (wantSyms && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))) {
       if (/\bCREATE\s+(?:TEMP\s+|TEMPORARY\s+)?(?:TABLE|TRIGGER)\b/i.test(node.text)) {
         hasCreateTableDdl = true;
       }
-    } else if (item.is_test && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))) {
-      extractApiRef(node.text);
-    } else if (item.is_test && ts.isTemplateExpression(node)) {
-      let assembled = node.head.text || "";
-      for (const sp of node.templateSpans) {
-        assembled += "*" + (sp.literal.text || "");
+    }
+    if (item.is_test || isClientCand) {
+      const tArr = item.is_test ? apiRefs : clientApiRefs;
+      const tMax = item.is_test ? 32 : 64;
+      if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+        extractApiRef(node.text, tArr, tMax);
+      } else if (ts.isTemplateExpression(node)) {
+        let assembled = node.head.text || "";
+        for (const sp of node.templateSpans) {
+          assembled += "*" + (sp.literal.text || "");
+        }
+        extractApiRef(assembled, tArr, tMax);
+      } else if (ts.isBinaryExpression(node) && node.operatorToken && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        if (ts.isStringLiteral(node.left) || ts.isNoSubstitutionTemplateLiteral(node.left)) {
+          const lt = node.left.text || "";
+          if (/\/(?:api|v[1-9])\//.test(lt)) {
+            const sep = lt.endsWith("/") ? "*" : "/*";
+            extractApiRef(lt + sep, tArr, tMax);
+          }
+        }
       }
-      extractApiRef(assembled);
     }
     ts.forEachChild(node, walkGlobal);
   }
   walkGlobal(sf);
 
-  const rec = { specs, type_specs: typeSpecs, ext_pkgs: extPkgs, exports: exps, api_refs: apiRefs };
+  const rec = {
+    specs,
+    type_specs: typeSpecs,
+    ext_pkgs: extPkgs,
+    exports: exps,
+    api_refs: apiRefs,
+    client_api_refs: clientApiRefs,
+  };
 
   if (wantSyms) {
     // Walk each top-level declaration to record direct imported refs, sibling decl refs, and SQL .from()/.rpc()/inline refs
@@ -1954,7 +1986,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
     h.update(
         f"caps:{TS_MAX_FILES}:{GO_MAX_FILES}:{PY_MAX_FILES}:{RS_MAX_FILES}:{SWIFT_MAX_FILES}:"
         f"{TSCONFIG_MAX_FILES}:{WORKSPACE_PKG_MAX_FILES}:{GO_MOD_MAX_FILES}:"
-        f"{TURSO_SCHEMA_MAX_FILES}:{TURSO_MIG_MAX_FILES}\n".encode("utf-8")
+        f"{TURSO_SCHEMA_MAX_FILES}:{TURSO_MIG_MAX_FILES}:{SOURCE_FILE_MAX_BYTES}\n".encode("utf-8")
     )
     rt = _resolve_ts_runtime_trusted(root_res)
     if rt:
@@ -2221,6 +2253,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
             "api/SCHEMA_SNAPSHOT.sql",
             "Cargo.toml",
             "designs.json",
+            "vercel.json",
             "go.mod",
             "api/go.mod",
         )
@@ -3182,6 +3215,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
     exports_map: dict[str, list[str]] = {}
     lang_map: dict[str, str] = {}
     test_api_refs: dict[str, set[str]] = collections.defaultdict(set)
+    client_api_refs: dict[str, set[str]] = collections.defaultdict(set)
     ts_sym_info: dict[str, dict] = {}
     truncated_files = 0
 
@@ -3251,14 +3285,22 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
         ts_payload_files: list[dict] = []
         ts_sources: dict[str, str] = {}
         for rel in ts_files[:TS_MAX_FILES]:
-            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
             if err == "too-large":
                 skipped_large_paths.add(rel)
                 continue
             if err or txt is None:
                 continue
             ts_sources[rel] = txt
-            ts_payload_files.append({"rel": rel, "src": txt, "is_test": _is_test_file(rel)})
+            is_t_rel = _is_test_file(rel)
+            rel_low = rel.lower()
+            is_client_cand = (
+                not is_t_rel
+                and not NEXT_API_ROUTE_RE.match(rel)
+                and not rel_low.endswith((".d.ts", ".generated.ts", ".generated.js", ".generated.mjs", ".generated.cjs"))
+                and "api-route-manifest" not in rel_low
+            )
+            ts_payload_files.append({"rel": rel, "src": txt, "is_test": is_t_rel, "is_client_candidate": is_client_cand})
 
         ts_parsed: dict[str, dict] = {}
         rt = _resolve_ts_runtime_trusted(root_res)
@@ -3314,6 +3356,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                 epkgs = rec.get("ext_pkgs", [])
                 exps = rec.get("exports", [])
                 api_refs = rec.get("api_refs", [])
+                c_api_refs = rec.get("client_api_refs", [])
             else:
                 txt_clean = _strip_ts_comments_preserve_strings(txt)
                 type_specs = [m.group(1) for m in ts_type_imp_fb_re.finditer(txt_clean)]
@@ -3322,15 +3365,24 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                 specs = [m.group(1) or m.group(2) for m in TS_IMPORT_FALLBACK_RE.finditer(txt_no_type)]
                 epkgs = sorted({x for x in (specs + type_specs) if x and (x.startswith("@kj/") or x.startswith("@kjgryboski/"))})
                 exps = list(dict.fromkeys(m.group(1) for m in TS_EXPORT_FALLBACK_RE.finditer(txt_clean)))[:32]
-                if _is_test_file(rel):
-                    raw_refs: list[str] = []
-                    for m in re.finditer(r"['\"`](?:[^'\"`]*?)(/api/[A-Za-z0-9_.\-\[\]/${}*]+)(?:\?[^'\"`]*)?['\"`]", txt):
-                        norm_r = re.sub(r"\$\{[^}]+\}", "*", m.group(1)).split("?")[0].rstrip("/")
-                        if norm_r and norm_r != "/api" and norm_r not in raw_refs:
+                is_t_fb = _is_test_file(rel)
+                rel_low_fb = rel.lower()
+                is_c_fb = (
+                    not is_t_fb
+                    and not NEXT_API_ROUTE_RE.match(rel)
+                    and not rel_low_fb.endswith((".d.ts", ".generated.ts", ".generated.js", ".generated.mjs", ".generated.cjs"))
+                    and "api-route-manifest" not in rel_low_fb
+                )
+                raw_refs: list[str] = []
+                if is_t_fb or is_c_fb:
+                    for m in re.finditer(r"['\"`](?:[^'\"`]*?)(/(?:api|v[1-9])/[A-Za-z0-9_.\-\[\]{}:/${}*]+)(?:[?#][^'\"`]*)?['\"`]", txt_clean):
+                        norm_r = re.sub(r"\$\{[^}]+\}", "*", m.group(1))
+                        norm_r = re.sub(r"\{[^}/]+\}", "*", norm_r)
+                        norm_r = re.sub(r":[A-Za-z_][A-Za-z0-9_]*", "*", norm_r).split("?")[0].split("#")[0].rstrip("/")
+                        if norm_r and norm_r != "/api" and not re.fullmatch(r"/v[1-9]", norm_r) and norm_r not in raw_refs:
                             raw_refs.append(norm_r)
-                    api_refs = raw_refs[:32]
-                else:
-                    api_refs = []
+                api_refs = raw_refs[:32] if is_t_fb else []
+                c_api_refs = raw_refs[:64] if is_c_fb else []
             if exps:
                 exports_map[rel] = exps
             if epkgs:
@@ -3348,6 +3400,8 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                         type_edges[rel].add(tgt)
             for ar in api_refs:
                 test_api_refs[rel].add(ar)
+            for cr in c_api_refs:
+                client_api_refs[rel].add(cr)
             if rel in ts_parsed and not _is_test_file(rel):
                 rec_s = ts_parsed[rel]
                 imp_resolved: dict[str, set[str]] = collections.defaultdict(set)
@@ -3420,7 +3474,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
         go_sym_to_file: dict[tuple[str, str], str] = {}
         go_func_all_re = re.compile(r"(?m)^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(")
         for rel in go_files[:GO_MAX_FILES]:
-            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
             if err == "too-large":
                 skipped_large_paths.add(rel)
                 continue
@@ -3505,7 +3559,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                 if parts[0] in ("src", "scripts", "lib") and len(parts) > 1:
                     py_mod_to_file[".".join(parts[1:])] = rel
         for rel in py_files[:PY_MAX_FILES]:
-            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
             if err == "too-large":
                 skipped_large_paths.add(rel)
                 continue
@@ -3551,7 +3605,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
     # 4. Rust extraction
     if rs_files:
         for rel in rs_files[:RS_MAX_FILES]:
-            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
             if err == "too-large":
                 skipped_large_paths.add(rel)
                 continue
@@ -3587,7 +3641,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
         swift_sources: dict[str, str] = {}
         swift_sym_to_file: dict[str, str] = {}
         for rel in swift_files[:SWIFT_MAX_FILES]:
-            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
             if err == "too-large":
                 skipped_large_paths.add(rel)
                 continue
@@ -3609,6 +3663,14 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                     tgt = swift_sym_to_file.get(m.group(1))
                     if tgt and tgt != rel:
                         edges[rel].add(tgt)
+                for m_api in re.finditer(r'"(?:[^"]*?)(/(?:api|v[1-9])/[A-Za-z0-9_.\-\[\]{}:\\()/*]+)(?:[?#][^"]*)?"', clean_s):
+                    norm_s = re.sub(r"\\\([^)]+\)", "*", m_api.group(1))
+                    norm_s = re.sub(r"\{[^}/]+\}", "*", norm_s).split("?")[0].split("#")[0].rstrip("/")
+                    if norm_s and norm_s != "/api" and not re.fullmatch(r"/v[1-9]", norm_s):
+                        if _is_test_file(rel):
+                            test_api_refs[rel].add(norm_s)
+                        else:
+                            client_api_refs[rel].add(norm_s)
 
     # Ensure Python/Rust/Swift edges are counted in runtime_edges too
     for f, tgts in edges.items():
@@ -3694,6 +3756,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
         "exports": exports_map,
         "tested_by": {k: sorted(set(v)) for k, v in sorted(tested_by.items())},
         "test_api_refs": {k: sorted(v) for k, v in sorted(test_api_refs.items()) if v},
+        "client_api_refs": {k: sorted(v) for k, v in sorted(client_api_refs.items()) if v},
         "hubs": hubs,
         "schema_type_files": schema_type_files,
         "cycles": cycles[:20],
@@ -3900,7 +3963,7 @@ def _route_matches_test_ref(rurl: str, cand_ref: str) -> bool:
         return False
     if c_norm == r_norm:
         return True
-    r_has_dyn = "[" in r_norm
+    r_has_dyn = ("[" in r_norm) or ("{" in r_norm)
     c_has_wild = "*" in c_norm
     if not r_has_dyn and not c_has_wild:
         return r_norm.startswith(c_norm + "/") or c_norm.startswith(r_norm + "/")
@@ -3915,7 +3978,7 @@ def _route_matches_test_ref(rurl: str, cand_ref: str) -> bool:
             return True
         if rs.startswith("[...") and rs.endswith("]"):
             return True
-        if (rs.startswith("[") and rs.endswith("]")) or cs == "*":
+        if (rs.startswith("[") and rs.endswith("]")) or (rs.startswith("{") and rs.endswith("}")) or cs == "*":
             i += 1
             j += 1
             continue
@@ -3932,6 +3995,126 @@ def _route_matches_test_ref(rurl: str, cand_ref: str) -> bool:
     if i < len(r_segs) and r_segs[i].startswith("[[...") and r_segs[i].endswith("]]"):
         return True
     return i == len(r_segs) and j == len(c_segs)
+
+
+def _route_matches_client_ref(rurl: str, cand_ref: str) -> bool:
+    """Strict segment-level matcher for UI/mobile/cron -> API route lineage (prevents prefix carpet-bombing)."""
+    if not rurl or not cand_ref:
+        return False
+    r_norm = rurl.split("?")[0].split("#")[0].rstrip("/")
+    c_norm = cand_ref.split("?")[0].split("#")[0].rstrip("/")
+    if not r_norm or not c_norm:
+        return False
+    if c_norm == r_norm:
+        return True
+    r_segs = [s for s in r_norm.split("/") if s]
+    c_segs = [s for s in c_norm.split("/") if s]
+    if not r_segs or not c_segs:
+        return False
+    c_lit_count = sum(1 for s in c_segs if "*" not in s)
+    i = 0
+    j = 0
+    while i < len(r_segs) and j < len(c_segs):
+        rs = r_segs[i]
+        cs = c_segs[j]
+        if rs.startswith("[[...") and rs.endswith("]]"):
+            return True
+        if rs.startswith("[...") and rs.endswith("]"):
+            return j < len(c_segs)
+        is_r_dyn = (
+            (rs.startswith("[") and rs.endswith("]"))
+            or (rs.startswith("{") and rs.endswith("}"))
+            or rs.startswith(":")
+        )
+        if is_r_dyn:
+            i += 1
+            j += 1
+            continue
+        if cs == "*":
+            # Only allow a client wildcard to match a literal route segment if the client path
+            # has >= 2 literal segments (e.g. /api/admin/*/status), preventing /api/* fanout.
+            if c_lit_count < 2:
+                return False
+            i += 1
+            j += 1
+            continue
+        if "*" in cs:
+            if c_lit_count < 2 or not fnmatch.fnmatchcase(rs, cs):
+                return False
+            i += 1
+            j += 1
+            continue
+        if rs != cs:
+            return False
+        i += 1
+        j += 1
+    if i == len(r_segs) - 1 and r_segs[i].startswith("[[...") and r_segs[i].endswith("]]"):
+        return j == len(c_segs)
+    return i == len(r_segs) and j == len(c_segs)
+
+
+def _extract_cron_callers(
+    root_res: Path,
+    files: list[str],
+    mat_set: set[str],
+) -> list[dict]:
+    """Extract scheduled/cron HTTP callers from root & workspace vercel.json plus scheduled GitHub workflows."""
+    out: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    vercel_files = sorted(
+        f for f in files
+        if f in mat_set
+        and (f == "vercel.json" or re.fullmatch(r"(?:web|apps)/[^/]+/vercel\.json", f))
+        and not _match_cleanroom(f)
+    )
+    for vf in vercel_files[:16]:
+        obj = _safe_read_json_rel(root_res, vf)
+        if not isinstance(obj, dict):
+            continue
+        crons = obj.get("crons")
+        if not isinstance(crons, list):
+            continue
+        for item in crons:
+            if not isinstance(item, dict):
+                continue
+            raw_p = str(item.get("path") or "").strip()
+            sched = str(item.get("schedule") or "").strip()
+            if not raw_p.startswith("/"):
+                continue
+            clean_p = raw_p.split("?")[0].split("#")[0].rstrip("/") or "/"
+            key = (vf, sched, clean_p)
+            if key not in seen:
+                seen.add(key)
+                out.append({"source": vf, "schedule": sched, "path": clean_p})
+
+    wf_files = sorted(
+        f for f in files
+        if f in mat_set
+        and f.startswith(".github/workflows/")
+        and f.endswith((".yml", ".yaml"))
+        and not _match_cleanroom(f)
+    )
+    wf_api_re = re.compile(r"(\/(?:api|v[1-9])(?:\/[A-Za-z0-9_.\-\[\]{}:*]+)+)")
+    cron_line_re = re.compile(r"cron\s*:\s*['\"]?([^'\"#\n]+)['\"]?")
+    for wf in wf_files[:64]:
+        txt, err = _safe_read_text_rel(root_res, wf, max_bytes=256 * 1024)
+        if err or not txt:
+            continue
+        active_lines = [ln for ln in txt.splitlines() if not ln.lstrip().startswith("#")]
+        active = "\n".join(active_lines)
+        if not re.search(r"(?m)^\s*schedule\s*:", active):
+            continue
+        m_cr = cron_line_re.search(active)
+        sched = m_cr.group(1).strip() if m_cr else "schedule"
+        for m_ep in wf_api_re.finditer(active):
+            clean_p = re.sub(r"\{[^}/]+\}", "*", m_ep.group(1)).split("?")[0].split("#")[0].rstrip("/")
+            if clean_p and clean_p != "/api" and not re.fullmatch(r"/v[1-9]", clean_p):
+                key = (wf, sched, clean_p)
+                if key not in seen:
+                    seen.add(key)
+                    out.append({"source": wf, "schedule": sched, "path": clean_p})
+    out.sort(key=lambda x: (x["path"], x["source"], x["schedule"]))
+    return out
 
 
 DRIZZLE_SQLITE_TABLE_RE = re.compile(
@@ -3979,7 +4162,7 @@ def _extract_turso_tables(
         trunc_errors.append(f"turso schema discovery truncated {n_sc} file(s) (cap={TURSO_SCHEMA_MAX_FILES})")
     turso_skipped_large: set[str] = set()
     for rel in schema_files[:TURSO_SCHEMA_MAX_FILES]:
-        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
         if err == "too-large":
             turso_skipped_large.add(rel)
             trunc_errors.append(f"turso schema exceeded size cap: {rel}")
@@ -4023,7 +4206,7 @@ def _extract_turso_tables(
         trunc_count += n_mg
         trunc_errors.append(f"turso migration discovery truncated {n_mg} file(s) (cap={TURSO_MIG_MAX_FILES})")
     for rel in mig_files[:TURSO_MIG_MAX_FILES]:
-        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
         if err == "too-large":
             turso_skipped_large.add(rel)
             trunc_errors.append(f"turso migration exceeded size cap: {rel}")
@@ -4266,7 +4449,7 @@ def _extract_go_openapi_routes(
     handler_guards: dict[str, list[str]] = {}
     router_texts: dict[str, str] = {}
     for gf in go_http_files[:200]:
-        txt, err = _safe_read_text_rel(root_res, gf, max_bytes=512 * 1024)
+        txt, err = _safe_read_text_rel(root_res, gf, max_bytes=SOURCE_FILE_MAX_BYTES)
         if err or not txt:
             continue
         router_texts[gf] = txt
@@ -4515,7 +4698,7 @@ def _extract_service_and_go_sql_refs(
         return "".join(out)
 
     for rel in ts_cands[:TS_MAX_FILES]:
-        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
         if err or not txt:
             continue
         txt = _strip_ts_comments_preserve_strings(txt)
@@ -4676,7 +4859,7 @@ def _extract_service_and_go_sql_refs(
     )
     go_comment_re = re.compile(r"(?m)^\s*//[^\n]*$")
     for rel in go_cands[:GO_MAX_FILES]:
-        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
         if err or not txt:
             continue
         txt = go_comment_re.sub("", txt)
@@ -4956,7 +5139,7 @@ def _propagate_transitive_sql_callers(
                     pkg_consts: dict[str, str] = {}
                     if is_go_cur:
                         if cur not in go_src_cache:
-                            txt_go, _ = _safe_read_text_rel(root_res, cur, max_bytes=512 * 1024)
+                            txt_go, _ = _safe_read_text_rel(root_res, cur, max_bytes=SOURCE_FILE_MAX_BYTES)
                             go_src_cache[cur] = txt_go or ""
                             go_consts_cache[cur] = _extract_go_pkg_string_consts(go_src_cache[cur])
                         h_src = go_src_cache[cur]
@@ -5377,6 +5560,60 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
         if tr:
             it["transitive_rpcs"] = tr
 
+    # Top-Half Lineage (V2.4): stitch UI/Mobile client callers & Cron/Scheduled workflow callers onto API routes
+    cron_callers_all = _extract_cron_callers(root_res, files, set(materialized_files))
+    client_refs_by_path: dict[str, set[str]] = collections.defaultdict(set)
+    for cfile, crefs in (cg.get("client_api_refs") or {}).items():
+        for cr in crefs:
+            client_refs_by_path[cr].add(cfile)
+    exact_client_refs = {k: sorted(v) for k, v in client_refs_by_path.items() if "*" not in k}
+    wild_client_refs = [(k, sorted(v)) for k, v in sorted(client_refs_by_path.items()) if "*" in k]
+    file_calls_routes: dict[str, set[str]] = collections.defaultdict(set)
+    ui_linked_routes_cnt = 0
+    cron_linked_routes_cnt = 0
+    top_half_edge_cnt = 0
+    for it in routes_items:
+        if it.get("kind") != "api-route":
+            continue
+        rpath = str(it.get("route") or "")
+        if not rpath:
+            continue
+        r_norm = rpath.split("?")[0].split("#")[0].rstrip("/")
+        self_files = {it.get("file", "")} | set(it.get("handler_files") or [])
+        matched_ui: set[str] = set()
+        if r_norm in exact_client_refs:
+            matched_ui.update(exact_client_refs[r_norm])
+        r_has_dyn = ("[" in r_norm) or ("{" in r_norm) or (":" in r_norm)
+        if r_has_dyn:
+            for cand_ref, cfiles in exact_client_refs.items():
+                if cand_ref != r_norm and _route_matches_client_ref(rpath, cand_ref):
+                    matched_ui.update(cfiles)
+        for cand_ref, cfiles in wild_client_refs:
+            if _route_matches_client_ref(rpath, cand_ref):
+                matched_ui.update(cfiles)
+        matched_ui.difference_update(self_files)
+        matched_ui_sorted = sorted(matched_ui)
+        if matched_ui_sorted:
+            it["ui_callers"] = matched_ui_sorted[:40]
+            it["ui_caller_count"] = len(matched_ui_sorted)
+            ui_linked_routes_cnt += 1
+            top_half_edge_cnt += len(matched_ui_sorted)
+            for cf_u in matched_ui_sorted:
+                file_calls_routes[cf_u].add(rpath)
+
+        matched_crons: list[dict] = []
+        seen_cr: set[tuple[str, str, str]] = set()
+        for cc in cron_callers_all:
+            if _route_matches_client_ref(rpath, cc["path"]):
+                ck = (cc["source"], cc["schedule"], cc["path"])
+                if ck not in seen_cr:
+                    seen_cr.add(ck)
+                    matched_crons.append(cc)
+        if matched_crons:
+            it["cron_callers"] = matched_crons[:20]
+            cron_linked_routes_cnt += 1
+            top_half_edge_cnt += len(matched_crons)
+
     all_files_set = set(files)
     has_manifest_always = any(r.get("name") == "always" for r in manifest_routes)
     file_nodes: dict[str, dict] = {}
@@ -5410,6 +5647,8 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             node["sql_tables"] = sorted(svc_file_tables[rel])
         if rel in svc_file_rpcs:
             node["sql_rpcs"] = sorted(svc_file_rpcs[rel])
+        if rel in file_calls_routes:
+            node["calls_routes"] = sorted(file_calls_routes[rel])[:24]
         if tlist:
             node["tested_by"] = sorted(tlist)
         # Merge nearest-ancestor module CLAUDE.md/AGENTS.md + context-manifest docs (incl. "always")
@@ -5606,6 +5845,9 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             "ts_parser": cg.get("ts_parser", "none"),
             "api_routes": sum(1 for r in routes_items if r.get("kind") == "api-route"),
             "server_actions": sum(1 for r in routes_items if r.get("kind") == "server-action"),
+            "ui_linked_routes": ui_linked_routes_cnt,
+            "cron_linked_routes": cron_linked_routes_cnt,
+            "top_half_edges": top_half_edge_cnt,
             "sql_migrations": sql_dump.get("migration_count", 0),
             "sql_rpcs": len(sql_rpcs_out),
             "sql_tables": len(sql_tables_out),
@@ -5801,6 +6043,20 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
                 if any(rc.get("file") in mf_set for rc in tv.get("route_callers", [])):
                     tables_seen[tk] = tv
 
+    ui_callers_s: set[str] = set()
+    cron_callers_s: list[dict] = []
+    seen_sc: set[tuple[str, str, str]] = set()
+    for mr in matched_routes:
+        ui_callers_s.update(mr.get("ui_callers") or [])
+        for cc in mr.get("cron_callers") or []:
+            ck = (str(cc.get("source", "")), str(cc.get("schedule", "")), str(cc.get("path", "")))
+            if ck not in seen_sc:
+                seen_sc.add(ck)
+                cron_callers_s.append(cc)
+    calls_routes_s: set[str] = set()
+    for mf in matched_files:
+        calls_routes_s.update((files_map.get(mf) or {}).get("calls_routes") or [])
+
     return {
         "ok": bool(matched_files or matched_routes or rpcs_seen or tables_seen),
         "incomplete": bool(graph.get("incomplete")),
@@ -5809,6 +6065,9 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
         "hops": hops,
         "matched_files": matched_files,
         "routes": matched_routes,
+        "ui_callers": sorted(ui_callers_s)[:60],
+        "cron_callers": cron_callers_s[:20],
+        "calls_routes": sorted(calls_routes_s)[:24],
         "callers_1hop": sorted(callers_1),
         "callees_1hop": sorted(callees_1),
         "callers_2hop": sorted(callers_2) if hops >= 2 else [],
@@ -6067,6 +6326,18 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         "api_routes": impacted_routes,
         "transitive_api_routes": transitive_routes,
         "via_rpc_api_routes": via_rpc_routes,
+        "ui_callers": sorted({
+            uc
+            for rt in routes
+            if (rt.get("file"), rt.get("route")) in {(r.get("file"), r.get("route")) for r in impacted_routes + transitive_routes + via_rpc_routes}
+            for uc in (rt.get("ui_callers") or [])
+        })[:60],
+        "cron_callers": list({
+            (str(cc.get("source", "")), str(cc.get("schedule", "")), str(cc.get("path", ""))): cc
+            for rt in routes
+            if (rt.get("file"), rt.get("route")) in {(r.get("file"), r.get("route")) for r in impacted_routes + transitive_routes + via_rpc_routes}
+            for cc in (rt.get("cron_callers") or [])
+        }.values())[:30],
         "service_files": sorted(service_files_set),
         "server_actions": impacted_actions,
         "ambiguous_routes": ambiguous_routes,
@@ -6169,20 +6440,36 @@ def _ensure_private_dir_no_symlink(p: Path) -> bool:
     return True
 
 
-def _tool_version_compatible(graph_ver: object, cur_ver: str = VERSION) -> bool:
-    """Allow patch-compatible CI graphs within the same major.minor series (e.g. 2.3.0 <-> 2.3.1)."""
+def _tool_version_compatible(
+    graph_ver: object,
+    cur_ver: str = VERSION,
+    *,
+    allow_prev_minor: bool = False,
+) -> bool:
+    """Allow patch-compatible CI graphs within the same major.minor series (or previous minor for cross-repo fleet-graph)."""
     if not isinstance(graph_ver, str) or graph_ver != graph_ver.strip():
         return False
     g_parts = graph_ver.split(".")
     c_parts = cur_ver.strip().split(".")
     if len(g_parts) != 3 or len(c_parts) != 3:
         return graph_ver == cur_ver
-    if not all(p.isascii() and p.isdigit() for p in g_parts):
+    if not all(p.isascii() and p.isdigit() for p in g_parts) or not all(p.isascii() and p.isdigit() for p in c_parts):
         return False
-    return g_parts[0] == c_parts[0] and g_parts[1] == c_parts[1]
+    if g_parts[0] != c_parts[0]:
+        return False
+    gm, cm = int(g_parts[1]), int(c_parts[1])
+    if allow_prev_minor:
+        return gm == cm or (cm > 0 and gm == cm - 1)
+    return gm == cm
 
 
-def _validate_ci_graph_obj(obj: object, expected_repo: str, expected_sha_prefix: str | None = None) -> str | None:
+def _validate_ci_graph_obj(
+    obj: object,
+    expected_repo: str,
+    expected_sha_prefix: str | None = None,
+    *,
+    allow_prev_minor: bool = False,
+) -> str | None:
     """Unified strict validator for hydrated CI repo-graph objects across download, load, and fleet-graph.
 
     Returns canonical 40-hex embedded `git_head` if valid, else `None`.
@@ -6191,7 +6478,7 @@ def _validate_ci_graph_obj(obj: object, expected_repo: str, expected_sha_prefix:
         return None
     if (
         obj.get("schema_version") != GRAPH_SCHEMA_VERSION
-        or not _tool_version_compatible(obj.get("tool_version"), VERSION)
+        or not _tool_version_compatible(obj.get("tool_version"), VERSION, allow_prev_minor=allow_prev_minor)
         or obj.get("incomplete") is not False
         or obj.get("sparse") is not None
         or obj.get("repo") != expected_repo
@@ -7000,6 +7287,18 @@ def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
         "impacted_files_2hop": sorted(importers_2)[:80],
         "impacted_routes": impacted_routes,
         "via_rpc_api_routes": via_rpc_routes,
+        "impacted_ui_callers": sorted({
+            uc
+            for rt in routes
+            if (rt.get("file"), rt.get("route")) in seen_rt
+            for uc in (rt.get("ui_callers") or [])
+        })[:40],
+        "impacted_cron_callers": list({
+            (str(cc.get("source", "")), str(cc.get("schedule", "")), str(cc.get("path", ""))): cc
+            for rt in routes
+            if (rt.get("file"), rt.get("route")) in seen_rt
+            for cc in (rt.get("cron_callers") or [])
+        }.values())[:20],
         "impacted_actions": impacted_actions,
         "impacted_tables": {
             tk: {
@@ -7074,6 +7373,19 @@ def _render_diff_impact_markdown(res: dict) -> str:
         lines.extend(["", "**Server actions reached through RPCs (up to 15):**"])
         for a in actions[:15]:
             lines.append(f"- `{a['file']}`{_rpc_note(a)}")
+    ui_callers = res.get("impacted_ui_callers") or []
+    cron_callers = res.get("impacted_cron_callers") or []
+    if ui_callers:
+        lines.append("")
+        lines.append(f"**Impacted UI/Client Callers (up to 15 of {len(ui_callers)}):**")
+        for uc in ui_callers[:15]:
+            lines.append(f"- `{uc}`")
+    if cron_callers:
+        lines.append("")
+        lines.append("**Impacted Cron/Scheduled Callers (up to 10):**")
+        for cc in cron_callers[:10]:
+            sched = f" (`{cc.get('schedule')}`)" if cc.get("schedule") else ""
+            lines.append(f"- `{cc.get('path')}` ← `{cc.get('source')}`{sched}")
     if tables:
         lines.append("")
         lines.append("**Impacted SQL Tables (up to 15):**")
@@ -7265,6 +7577,20 @@ def _compute_repo_health(graph: dict) -> dict:
             "rpcs_zero_callers_sample": zero_caller_rpcs[:25],
             "views_total": len(views),
         },
+        "top_half": {
+            "total_routes": api_route_count,
+            "ui_linked_routes": sum(1 for rt in routes if rt.get("kind") == "api-route" and rt.get("ui_callers")),
+            "cron_linked_routes": sum(1 for rt in routes if rt.get("kind") == "api-route" and rt.get("cron_callers")),
+            "linked_routes": sum(1 for rt in routes if rt.get("kind") == "api-route" and (rt.get("ui_callers") or rt.get("cron_callers"))),
+            "linked_pct": round(
+                100.0
+                * sum(1 for rt in routes if rt.get("kind") == "api-route" and (rt.get("ui_callers") or rt.get("cron_callers")))
+                / api_route_count,
+                1,
+            )
+            if api_route_count
+            else 100.0,
+        },
         "docs": {
             "governing_docs_pct": gov_pct,
             "tracked_files": stats.get("tracked_files", 0),
@@ -7370,6 +7696,469 @@ def _build_brief(
     return payload, md
 
 
+PROTECTED_LABEL_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("auth", re.compile(r"(?:^|/)(?:auth|rbac|session|middleware|oauth|jwt|guard|permission|acl)[^/]*", re.I)),
+    ("money", re.compile(r"(?:^|/)(?:billing|stripe|payment|invoice|ledger|payout|wallet|tax|1099|subscription|pricing|checkout|escrow|ach|plaid)[^/]*", re.I)),
+    ("migration", re.compile(r"(?:^|/)(?:supabase/migrations|drizzle|migrations)/|\.sql$", re.I)),
+    ("workflow", re.compile(r"^\.github/(?:workflows|actions)/", re.I)),
+)
+
+
+def _group_tests_by_runner(tests: list[str], stacks: list[str]) -> tuple[dict[str, list[str]], str | None]:
+    """Group deduplicated test files by runner and build a ready-to-run Hetzner `hz` command."""
+    vitest_t: list[str] = []
+    playwright_t: list[str] = []
+    node_t: list[str] = []
+    go_t: list[str] = []
+    py_t: list[str] = []
+    has_vitest_stack = any(s in stacks for s in ("nextjs-supabase", "nextjs-turso", "nextjs", "typescript", "node"))
+    for t in sorted(set(tests)):
+        tl = t.lower()
+        if t.endswith("_test.go"):
+            go_t.append(t)
+        elif t.endswith(".py"):
+            py_t.append(t)
+        elif t.startswith(("e2e/", "tests/e2e/")) or ".e2e." in tl or tl.endswith(".spec.ts") and "/e2e/" in f"/{tl}":
+            playwright_t.append(t)
+        elif t.endswith((".test.mjs", ".test.cjs")) and not any(s.startswith("nextjs") for s in stacks):
+            node_t.append(t)
+        elif t.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")):
+            if has_vitest_stack:
+                vitest_t.append(t)
+            else:
+                node_t.append(t)
+    by_runner: dict[str, list[str]] = {}
+    if vitest_t:
+        by_runner["vitest"] = vitest_t
+    if node_t:
+        by_runner["node_test"] = node_t
+    if go_t:
+        by_runner["go_test"] = go_t
+    if py_t:
+        by_runner["unittest"] = py_t
+    if playwright_t:
+        by_runner["playwright"] = playwright_t
+
+    cmds: list[str] = []
+    if vitest_t:
+        cmds.append("npx vitest run " + " ".join(shlex.quote(x) for x in vitest_t[:16]))
+    if node_t:
+        cmds.append("node --test " + " ".join(shlex.quote(x) for x in node_t[:16]))
+    if go_t:
+        pkgs = sorted({f"./{Path(x).parent.as_posix()}" for x in go_t})[:10]
+        cmds.append("go test " + " ".join(shlex.quote(p) for p in pkgs))
+    if py_t:
+        cmds.append("python3 -m unittest " + " ".join(shlex.quote(x) for x in py_t[:16]))
+    if not cmds and playwright_t:
+        cmds.append("npx playwright test " + " ".join(shlex.quote(x) for x in playwright_t[:8]))
+    hz_cmd = f"hz --time 2m {shlex.quote(' && '.join(cmds))}" if cmds else None
+    return by_runner, hz_cmd
+
+
+def _query_tests_for(
+    graph: dict,
+    *,
+    targets: list[str] | None = None,
+    diff_files: list[str] | None = None,
+) -> dict:
+    """Compute deduplicated 1-2 hop affected tests + runner-grouped `hz` command for a diff or target list."""
+    tests_set: set[str] = set()
+    sources: list[str] = []
+    if diff_files is not None:
+        di = _query_diff_impact(graph, diff_files)
+        tests_set.update(di.get("affected_tests") or [])
+        sources.extend(diff_files[:40])
+    for t in (targets or [])[:25]:
+        sl = _query_slice(graph, t, hops=2)
+        br = _query_blast_radius(graph, t)
+        tests_set.update(sl.get("tests") or [])
+        tests_set.update(br.get("tests") or [])
+        sources.append(t)
+    tests_sorted = sorted(tests_set)
+    by_runner, hz_cmd = _group_tests_by_runner(tests_sorted, graph.get("stacks") or [])
+    return {
+        "ok": True,
+        "incomplete": bool(graph.get("incomplete")),
+        "repo": graph.get("repo"),
+        "tool_version": graph.get("tool_version", VERSION),
+        "target_count": len(sources),
+        "targets": sources[:40],
+        "affected_test_count": len(tests_sorted),
+        "affected_tests": tests_sorted,
+        "by_runner": by_runner,
+        "hz_command": hz_cmd,
+    }
+
+
+def _classify_protected_labels(
+    paths: list[str],
+    routes: list[dict],
+    tables: dict[str, dict],
+    rpcs: dict[str, dict],
+    risk_flags: list[str] | None = None,
+) -> list[str]:
+    """Deterministically classify protected review surfaces (auth/money/migration/workflow/service_role/rls_disabled/security_definer)."""
+    labels: set[str] = set()
+    for p in paths:
+        for lbl, rx in PROTECTED_LABEL_RULES:
+            if rx.search(p):
+                labels.add(lbl)
+    for rt in routes:
+        if rt.get("uses_service_role"):
+            labels.add("service_role")
+            labels.add("auth")
+        if rt.get("has_unguarded_method") or rt.get("auth_class") == "public-or-unclassified":
+            labels.add("auth")
+        rurl = str(rt.get("route") or "")
+        for lbl, rx in PROTECTED_LABEL_RULES:
+            if rx.search(rurl):
+                labels.add(lbl)
+    for tk, tv in tables.items():
+        if not tv.get("rls_enabled") and tv.get("dialect") != "sqlite":
+            labels.add("rls_disabled")
+        for lbl, rx in PROTECTED_LABEL_RULES:
+            if rx.search(tk):
+                labels.add(lbl)
+    for rk, rv in rpcs.items():
+        if str(rv.get("security", "")).upper() == "DEFINER":
+            labels.add("security_definer")
+            labels.add("auth")
+        for lbl, rx in PROTECTED_LABEL_RULES:
+            if rx.search(rk):
+                labels.add(lbl)
+    for rf in (risk_flags or []):
+        if rf == "migration_change":
+            labels.add("migration")
+        elif rf == "service_role_route":
+            labels.add("service_role")
+            labels.add("auth")
+        elif rf == "rls_disabled_table":
+            labels.add("rls_disabled")
+        elif rf == "security_definer_rpc":
+            labels.add("security_definer")
+        elif rf in ("unclassified_route", "unguarded_method_route"):
+            labels.add("auth")
+    return sorted(labels)
+
+
+def _build_pack(
+    graph: dict,
+    targets: list[str],
+    *,
+    diff_files: list[str] | None = None,
+    budget_tokens: int = 4000,
+) -> tuple[dict, str]:
+    """Build a single deterministic, token-budgeted context packet with protected labels & full top-to-bottom lineage."""
+    all_paths: set[str] = set()
+    all_routes: list[dict] = []
+    seen_rt_k: set[tuple[str, str]] = set()
+    all_tables: dict[str, dict] = {}
+    all_rpcs: dict[str, dict] = {}
+    all_ui: set[str] = set()
+    all_crons: dict[tuple[str, str, str], dict] = {}
+    all_docs: set[str] = set()
+    all_tests: set[str] = set()
+    all_risk_flags: set[str] = set()
+    sections: list[dict] = []
+
+    def _absorb_route(rt: dict) -> None:
+        rk = (str(rt.get("file", "")), str(rt.get("route", "")))
+        if rk not in seen_rt_k:
+            seen_rt_k.add(rk)
+            all_routes.append(rt)
+        all_ui.update(rt.get("ui_callers") or [])
+        for cc in rt.get("cron_callers") or []:
+            ck = (str(cc.get("source", "")), str(cc.get("schedule", "")), str(cc.get("path", "")))
+            all_crons[ck] = cc
+
+    di_out: dict | None = None
+    if diff_files is not None:
+        di_out = _query_diff_impact(graph, diff_files)
+        all_paths.update(diff_files)
+        all_risk_flags.update(di_out.get("risk_flags") or [])
+        all_docs.update(di_out.get("governing_docs") or [])
+        all_tests.update(di_out.get("affected_tests") or [])
+        all_ui.update(di_out.get("impacted_ui_callers") or [])
+        for cc in di_out.get("impacted_cron_callers") or []:
+            all_crons[(str(cc.get("source", "")), str(cc.get("schedule", "")), str(cc.get("path", "")))] = cc
+        for r in di_out.get("impacted_routes") or []:
+            _absorb_route(r)
+        for tk, tv in (di_out.get("impacted_tables") or {}).items():
+            all_tables[tk] = tv
+        for rk, rv in (di_out.get("impacted_rpcs") or {}).items():
+            all_rpcs[rk] = rv
+
+    for t in targets[:12]:
+        sl = _query_slice(graph, t, hops=2)
+        br = _query_blast_radius(graph, t)
+        all_paths.add(t)
+        all_paths.update(sl.get("matched_files") or [])
+        for r in (sl.get("routes") or []) + (br.get("api_routes") or []) + (br.get("transitive_api_routes") or []):
+            _absorb_route(r)
+        all_ui.update(sl.get("ui_callers") or [])
+        all_ui.update(br.get("ui_callers") or [])
+        for cc in (sl.get("cron_callers") or []) + (br.get("cron_callers") or []):
+            all_crons[(str(cc.get("source", "")), str(cc.get("schedule", "")), str(cc.get("path", "")))] = cc
+        for tk, tv in {**(sl.get("tables") or {}), **(br.get("tables") or {})}.items():
+            if isinstance(tv, dict):
+                all_tables[tk] = tv
+        for rk, rv in {**(sl.get("rpcs") or {}), **(br.get("rpcs") or {})}.items():
+            if isinstance(rv, dict):
+                all_rpcs[rk] = rv
+        all_docs.update(sl.get("governing_docs") or [])
+        all_docs.update(br.get("governing_docs") or [])
+        all_tests.update(sl.get("tests") or [])
+        all_tests.update(br.get("tests") or [])
+        sections.append({"target": t, "slice": sl, "blast_radius": br})
+
+    # Forward SQL-to-SQL closure: expand impacted RPCs -> callee RPCs -> referenced tables
+    g_tables = (graph.get("nodes") or {}).get("sql_tables") or {}
+    g_rpcs = (graph.get("nodes") or {}).get("sql_rpcs") or {}
+    seen_pr: set[str] = set(all_rpcs.keys())
+    q_pr: collections.deque[tuple[str, int]] = collections.deque((rk0, 0) for rk0 in sorted(all_rpcs.keys()))
+    while q_pr:
+        cur_rk, d_pr = q_pr.popleft()
+        rv_pr = g_rpcs.get(cur_rk) or all_rpcs.get(cur_rk)
+        if not isinstance(rv_pr, dict):
+            continue
+        for tk_hit in rv_pr.get("referenced_tables") or []:
+            if tk_hit in g_tables and tk_hit not in all_tables:
+                all_tables[tk_hit] = g_tables[tk_hit]
+        if d_pr >= 6:
+            continue
+        for nxt_rk in rv_pr.get("referenced_rpcs") or []:
+            if nxt_rk in g_rpcs and nxt_rk not in seen_pr:
+                seen_pr.add(nxt_rk)
+                all_rpcs[nxt_rk] = g_rpcs[nxt_rk]
+                q_pr.append((nxt_rk, d_pr + 1))
+
+    protected_labels = _classify_protected_labels(
+        sorted(all_paths), all_routes, all_tables, all_rpcs, sorted(all_risk_flags)
+    )
+    by_runner, hz_cmd = _group_tests_by_runner(sorted(all_tests), graph.get("stacks") or [])
+    payload: dict = {
+        "ok": True,
+        "incomplete": bool(graph.get("incomplete")),
+        "repo": graph.get("repo"),
+        "tool_version": graph.get("tool_version", VERSION),
+        "budget_tokens": budget_tokens,
+        "protected_labels": protected_labels,
+        "ui_callers": sorted(all_ui)[:40],
+        "cron_callers": list(all_crons.values())[:20],
+        "routes": all_routes[:40],
+        "tables": sorted(all_tables.keys())[:40],
+        "rpcs": sorted(all_rpcs.keys())[:40],
+        "governing_docs": sorted(all_docs)[:20],
+        "affected_test_count": len(all_tests),
+        "affected_tests": sorted(all_tests)[:40],
+        "by_runner": by_runner,
+        "hz_command": hz_cmd,
+        **({"diff_impact": di_out} if di_out is not None else {}),
+        "targets": sections,
+    }
+
+    lines = [
+        f"# Context Pack: `{graph.get('repo')}`",
+        f"- **Protected labels:** {', '.join(f'`{x}`' for x in protected_labels) if protected_labels else '`none`'}"
+        f" · **Routes:** `{len(all_routes)}` · **UI/Cron callers:** `{len(all_ui)}u/{len(all_crons)}c`"
+        f" · **Tables/RPCs:** `{len(all_tables)}/{len(all_rpcs)}` · **Tests:** `{len(all_tests)}`",
+    ]
+    if hz_cmd:
+        lines.append(f"- **Verify command:** `{hz_cmd}`")
+    if all_docs:
+        lines.append("- **Governing docs:** " + ", ".join(f"`{d}`" for d in sorted(all_docs)[:10]))
+    if all_ui:
+        lines.append("- **UI/Client callers:** " + ", ".join(f"`{u}`" for u in sorted(all_ui)[:12]))
+    if all_crons:
+        lines.append(
+            "- **Cron callers:** "
+            + ", ".join(f"`{c['path']}` ({c['source']})" for c in list(all_crons.values())[:8])
+        )
+    if all_routes:
+        lines.append("\n## API Routes")
+        for r in all_routes[:15]:
+            sr = " `service_role`" if r.get("uses_service_role") else ""
+            ug = " `UNGUARDED`" if r.get("has_unguarded_method") else ""
+            lines.append(f"- `{r.get('route')}` [{r.get('auth_class')}]{sr}{ug} — `{r.get('file')}`")
+    if all_tables:
+        lines.append("\n## SQL Tables")
+        for tk in sorted(all_tables)[:15]:
+            tv = all_tables[tk]
+            lines.append(f"- `{tk}` (rls={tv.get('rls_enabled')}, pol={tv.get('policy_count', 0)})")
+    if all_rpcs:
+        lines.append("\n## SQL RPCs")
+        for rk in sorted(all_rpcs)[:15]:
+            rv = all_rpcs[rk]
+            lines.append(f"- `{rk}` ({rv.get('security', 'INVOKER')})")
+    for sec in sections:
+        sl = sec["slice"]
+        lines.append(f"\n## Target `{sec['target']}`")
+        if sl.get("matched_files"):
+            lines.append("- **Matched files:** " + ", ".join(f"`{x}`" for x in sl["matched_files"][:6]))
+        if sl.get("calls_routes"):
+            lines.append("- **Calls routes:** " + ", ".join(f"`{x}`" for x in sl["calls_routes"][:10]))
+        if sl.get("callers_1hop"):
+            lines.append("- **Callers (1-hop):** " + ", ".join(f"`{x}`" for x in sl["callers_1hop"][:10]))
+        if sl.get("callees_1hop"):
+            lines.append("- **Callees (1-hop):** " + ", ".join(f"`{x}`" for x in sl["callees_1hop"][:10]))
+        if sl.get("cycles"):
+            lines.append("- **Cycles:** " + "; ".join(" -> ".join(c[:5]) for c in sl["cycles"][:3]))
+    if all_tests:
+        lines.append(f"\n## Affected Tests ({len(all_tests)})")
+        lines.append(", ".join(f"`{x}`" for x in sorted(all_tests)[:20]))
+
+    md = _markdown_text("\n".join(lines) + "\n")
+    char_budget = max(800, budget_tokens * 4)
+    if len(md) > char_budget:
+        md = md[: char_budget - 44].rstrip() + "\n\n_...truncated to pack token budget..._\n"
+    return payload, md
+
+
+def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
+    """Rank production files by composite risk (centrality x auth x SQL depth x untested x cycles x top-half exposure)."""
+    nodes = graph.get("nodes") or {}
+    files = nodes.get("files") or {}
+    routes = nodes.get("routes") or []
+    tables = nodes.get("sql_tables") or {}
+    rpcs = nodes.get("sql_rpcs") or {}
+    hub_pr = {h.get("file"): float(h.get("pagerank") or 0.0) for h in (graph.get("hubs") or []) if h.get("file")}
+    cycle_files: set[str] = set()
+    for cy in graph.get("cycles") or []:
+        if isinstance(cy, list):
+            cycle_files.update(str(x) for x in cy)
+
+    routes_by_file: dict[str, list[dict]] = collections.defaultdict(list)
+    for rt in routes:
+        rf = rt.get("file") or ""
+        if rf:
+            routes_by_file[rf].append(rt)
+        for hf in rt.get("handler_files") or []:
+            if hf and hf != rf:
+                routes_by_file[hf].append(rt)
+
+    scored: list[dict] = []
+    for rel, nd in sorted(files.items()):
+        if _is_test_file(rel) or nd.get("kind") in ("workflow", "sql-migration"):
+            continue
+        in_deg = len(nd.get("imported_by") or [])
+        pr = hub_pr.get(rel, 0.0)
+        f_routes = routes_by_file.get(rel, [])
+        f_tables = set(nd.get("sql_tables") or [])
+        f_rpcs = set(nd.get("sql_rpcs") or [])
+        ui_cnt = 0
+        cron_cnt = 0
+        has_sr = False
+        has_ug = False
+        has_unclass = False
+        for rt in f_routes:
+            f_tables.update(rt.get("tables") or [])
+            f_tables.update(rt.get("transitive_tables") or [])
+            f_rpcs.update(rt.get("rpcs") or [])
+            f_rpcs.update(rt.get("transitive_rpcs") or [])
+            ui_cnt += int(rt.get("ui_caller_count") or len(rt.get("ui_callers") or []))
+            cron_cnt += len(rt.get("cron_callers") or [])
+            if rt.get("uses_service_role"):
+                has_sr = True
+            if rt.get("has_unguarded_method"):
+                has_ug = True
+            if rt.get("auth_class") == "public-or-unclassified":
+                has_unclass = True
+
+        resolved_tables: set[str] = set()
+        for raw_t in f_tables:
+            if raw_t in tables:
+                resolved_tables.add(raw_t)
+            else:
+                dt, _ = _resolve_sql_table_ref(raw_t, tables)
+                resolved_tables.update(dt)
+        resolved_rpcs: set[str] = set()
+        for raw_r in f_rpcs:
+            if raw_r in rpcs:
+                resolved_rpcs.add(raw_r)
+            else:
+                dr, _ = _resolve_sql_rpc_ref(raw_r, rpcs)
+                resolved_rpcs.update(dr)
+        for rk_res in list(resolved_rpcs):
+            for tk_via in (rpcs.get(rk_res) or {}).get("referenced_tables") or []:
+                if tk_via in tables:
+                    resolved_tables.add(tk_via)
+        f_tables = resolved_tables
+        f_rpcs = resolved_rpcs
+
+        rls_off = sum(
+            1 for t in f_tables
+            if (tv := tables.get(t)) and not tv.get("rls_enabled") and tv.get("dialect") != "sqlite"
+        )
+        sec_def = sum(
+            1 for r in f_rpcs
+            if (rv := rpcs.get(r)) and str(rv.get("security", "")).upper() == "DEFINER"
+        )
+        tested = bool(nd.get("tested_by"))
+        in_cycle = rel in cycle_files
+
+        score = 0.0
+        reasons: list[str] = []
+        cent_pts = min(30.0, in_deg * 0.5 + (10.0 if pr >= 0.01 else (5.0 if pr > 0 else 0.0)))
+        if cent_pts > 0:
+            score += cent_pts
+            if in_deg >= 10:
+                reasons.append(f"hub(in={in_deg})")
+        if has_ug:
+            score += 25.0
+            reasons.append("unguarded_method")
+        if has_sr:
+            score += 20.0
+            reasons.append("service_role")
+        if has_unclass:
+            score += 15.0
+            reasons.append("unclassified_route")
+        sql_pts = min(25.0, len(f_tables) * 3.0 + len(f_rpcs) * 4.0 + rls_off * 10.0 + sec_def * 8.0)
+        if sql_pts > 0:
+            score += sql_pts
+            if rls_off:
+                reasons.append(f"rls_off({rls_off})")
+            if sec_def:
+                reasons.append(f"sec_def({sec_def})")
+            elif f_tables or f_rpcs:
+                reasons.append(f"sql({len(f_tables)}t/{len(f_rpcs)}r)")
+        if not tested and (in_deg >= 5 or f_routes or f_tables or f_rpcs):
+            score += 15.0
+            reasons.append("untested")
+        if in_cycle:
+            score += 15.0
+            reasons.append("runtime_cycle")
+        top_pts = min(10.0, ui_cnt * 1.0 + cron_cnt * 2.0)
+        if top_pts > 0:
+            score += top_pts
+            reasons.append(f"callers({ui_cnt}u/{cron_cnt}c)")
+        if score <= 0:
+            continue
+        scored.append({
+            "file": rel,
+            "score": round(score, 1),
+            "in_degree": in_deg,
+            "pagerank": round(pr, 5),
+            "route_count": len(f_routes),
+            "table_count": len(f_tables),
+            "rpc_count": len(f_rpcs),
+            "ui_callers": ui_cnt,
+            "cron_callers": cron_cnt,
+            "tested": tested,
+            "in_cycle": in_cycle,
+            "reasons": reasons,
+        })
+    scored.sort(key=lambda x: (-x["score"], -x["in_degree"], x["file"]))
+    limit = max(1, min(200, top_n))
+    return {
+        "ok": True,
+        "incomplete": bool(graph.get("incomplete")),
+        "repo": graph.get("repo"),
+        "tool_version": graph.get("tool_version", VERSION),
+        "total_scored": len(scored),
+        "top": scored[:limit],
+    }
+
+
 def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 * 1024) -> tuple[dict | None, str | None]:
     """Read an external JSON file strictly refusing symlinks, clean-room paths, FIFOs, and oversized files."""
     raw_str = str(path)
@@ -7471,7 +8260,7 @@ def _load_all_hydrated_graphs() -> dict[str, tuple[str, dict]]:
             fn_repo, fn_sha12 = m_fn.group(1), m_fn.group(2)
             if _match_cleanroom(fn_repo):
                 continue
-            valid_sha = _validate_ci_graph_obj(obj, fn_repo, fn_sha12)
+            valid_sha = _validate_ci_graph_obj(obj, fn_repo, fn_sha12, allow_prev_minor=True)
             if valid_sha is None:
                 continue
             sha = valid_sha[:12]
@@ -7508,6 +8297,9 @@ def _build_fleet_graph(
             "stacks": g.get("stacks", []),
             "files": st.get("indexed_code_files", 0),
             "api_routes": st.get("api_routes", 0),
+            "ui_linked_routes": st.get("ui_linked_routes", 0),
+            "cron_linked_routes": st.get("cron_linked_routes", 0),
+            "skipped_large_files": st.get("skipped_large_files", 0),
             "sql_tables": st.get("sql_tables", 0),
             "sql_rpcs": st.get("sql_rpcs", 0),
             "cycles": st.get("cycles", 0),
@@ -7576,6 +8368,26 @@ def _build_fleet_graph(
             if nd.get("exports") and not _is_test_file(frel):
                 vault_core_exports[frel] = nd["exports"]
 
+    design_catalogs: dict[str, dict] = {}
+    for rname, (_sha, g) in sorted(loaded.items()):
+        dc = g.get("design_catalog")
+        if isinstance(dc, dict) and dc.get("total_designs"):
+            design_catalogs[rname] = dc
+
+    ci_gate_consumers: dict[str, list[str]] = {}
+    for pin_name, pin_map in sorted(topo_pins.items()):
+        if not isinstance(pin_map, dict):
+            continue
+        repos_set: set[str] = set()
+        for _val, rlist in pin_map.items():
+            if isinstance(rlist, list):
+                for entry in rlist:
+                    r_id = str(entry).split(":", 1)[0].strip()
+                    if r_id and not _match_cleanroom(r_id):
+                        repos_set.add(r_id)
+        if repos_set:
+            ci_gate_consumers[pin_name] = sorted(repos_set)
+
     fg: dict = {
         "ok": topo_error is None,
         **({"error": topo_error} if topo_error else {}),
@@ -7594,6 +8406,8 @@ def _build_fleet_graph(
                 for pkg, cmap in sorted(pkg_consumers.items())
             },
             "openapi_providers": openapi_providers,
+            "design_catalogs": design_catalogs,
+            "ci_gate_consumers": ci_gate_consumers,
             "workflow_inventory": dict(sorted(ci_pin_consumers.items())),
             "topology_pins": topo_pins,
         },
@@ -7606,18 +8420,39 @@ def _build_fleet_graph(
         "",
         "## Hydrated Repo Graphs",
         "",
-        "| Repo | SHA | Stacks | Files | Routes | Tables | RPCs | Runtime Cycles |",
-        "|---|---|---|---:|---:|---:|---:|---:|",
+        "| Repo | SHA | Stacks | Files | Routes | UI/Cron Linked | Tables | RPCs | Runtime Cycles |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     for rname, rs in sorted(repos_summary.items()):
+        linked_str = f"{rs['ui_linked_routes']}u/{rs['cron_linked_routes']}c"
         md_lines.append(
-            f"| `{rname}` | `{rs['sha']}` | {', '.join(rs['stacks'])} | {rs['files']} | {rs['api_routes']} | {rs['sql_tables']} | {rs['sql_rpcs']} | {rs['cycles']} |"
+            f"| `{rname}` | `{rs['sha']}` | {', '.join(rs['stacks'])} | {rs['files']} | {rs['api_routes']} | {linked_str} | {rs['sql_tables']} | {rs['sql_rpcs']} | {rs['cycles']} |"
         )
     if fg["contracts"]["shared_packages"]:
         md_lines.extend(["", "## Shared Package Contracts", ""])
         for pkg, info in sorted(fg["contracts"]["shared_packages"].items()):
             c_summary = ", ".join(f"`{rn}` ({len(fl)} {'file' if len(fl) == 1 else 'files'})" for rn, fl in sorted(info["consumers"].items()))
             md_lines.append(f"- **`{pkg}`** (provider: `{info['provider_repo']}`) → {c_summary}")
+    if ci_gate_consumers:
+        md_lines.extend(["", "## CI Gate & Governance Pin Consumers", ""])
+        for pin_name, rlist in sorted(ci_gate_consumers.items()):
+            r_str = ", ".join(f"`{rn}`" for rn in rlist[:25])
+            extra = f" (+{len(rlist) - 25} more)" if len(rlist) > 25 else ""
+            md_lines.append(f"- **`{pin_name}`** (`{len(rlist)}` repos): {r_str}{extra}")
+    if openapi_providers:
+        md_lines.extend(["", "## OpenAPI Providers & Client Surfaces", ""])
+        for op_repo, op_info in sorted(openapi_providers.items()):
+            md_lines.append(
+                f"- **`{op_repo}`** — `{op_info['routes']}` routes, `{op_info['tables']}` tables, `{op_info['rpcs']}` RPCs"
+            )
+    if design_catalogs:
+        md_lines.extend(["", "## Design Library Catalogs", ""])
+        for dc_repo, dc_info in sorted(design_catalogs.items()):
+            apps = ", ".join(f"`{a}` ({c})" for a, c in list((dc_info.get("by_app") or {}).items())[:8])
+            md_lines.append(
+                f"- **`{dc_repo}`** (`{dc_info.get('source', 'designs.json')}`): `{dc_info.get('total_designs', 0)}` entries, `{dc_info.get('pieces_dirs', 0)}` piece dirs"
+                + (f" — apps: {apps}" if apps else "")
+            )
     md_lines.append("")
     return fg, _markdown_text("\n".join(md_lines))
 
@@ -8444,6 +9279,7 @@ def build_target_content(root_res: Path, target_rel: str, snap: dict, max_lines:
 SUBCOMMANDS = (
     "graph", "slice", "blast-radius", "diff-impact", "brief", "health", "hydrate",
     "fleet-graph", "fleet-impact", "overlay", "capabilities",
+    "tests-for", "pack", "risk-rank",
 )
 
 
@@ -8576,7 +9412,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     ap = argparse.ArgumentParser(prog=f"fleet-repo-map {cmd}")
     if cmd in ("slice", "blast-radius"):
         ap.add_argument("target", help="Repo-relative file path, API route, SQL table, or RPC name")
-    elif cmd == "brief":
+    elif cmd in ("brief", "tests-for", "pack"):
         ap.add_argument("targets", nargs="*", help="Optional files, routes, tables, or RPCs")
     ap.add_argument("--root", default=os.getcwd())
     ap.add_argument("--json", action="store_true")
@@ -8600,6 +9436,19 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--base", default="origin/main")
         ap.add_argument("--staged", action="store_true")
         ap.add_argument("--max-tokens", type=int, default=1500)
+    elif cmd == "tests-for":
+        ap.add_argument("--base", default="origin/main", help="Git base ref (default: origin/main)")
+        ap.add_argument("--staged", action="store_true", help="Inspect only staged git diff")
+        ap.add_argument("--files", default=None, help="Comma-separated explicit repo-relative files")
+        ap.add_argument("--cmd", action="store_true", help="Print only the runnable Hetzner hz verify command")
+    elif cmd == "pack":
+        ap.add_argument("--diff", action="store_true", help="Include git diff-impact lineage")
+        ap.add_argument("--base", default="origin/main")
+        ap.add_argument("--staged", action="store_true")
+        ap.add_argument("--files", default=None, help="Comma-separated explicit repo-relative files")
+        ap.add_argument("--budget", type=int, default=4000, help="Token budget for packed Markdown (default: 4000)")
+    elif cmd == "risk-rank":
+        ap.add_argument("--top", type=int, default=20, help="Number of highest-risk files to return (default: 20)")
     elif cmd == "overlay":
         ap.add_argument("--telemetry", required=True, help="Path to read-only runtime telemetry JSON")
         ap.add_argument("--min-window-days", type=int, default=30)
@@ -8610,13 +9459,13 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     check_cleanroom(raw_root=raw_root)
     if cmd in ("slice", "blast-radius") and _match_cleanroom(args.target):
         _refuse(f"target {args.target!r} matched clean-room token")
-    if cmd == "brief":
+    if cmd in ("brief", "tests-for", "pack"):
         for t in (args.targets or []):
             if _match_cleanroom(t):
                 _refuse(f"target {t!r} matched clean-room token")
-    if cmd in ("diff-impact", "brief") and getattr(args, "base", None):
+    if cmd in ("diff-impact", "brief", "tests-for", "pack") and getattr(args, "base", None):
         _check_path_cleanroom(args.base, "base")
-    if cmd == "diff-impact" and args.files:
+    if cmd in ("diff-impact", "tests-for", "pack") and getattr(args, "files", None):
         _check_path_cleanroom(args.files, "files")
     if cmd == "diff-impact" and getattr(args, "step_summary", None) is not None:
         raw_ss = os.environ.get("GITHUB_STEP_SUMMARY", "").strip() if args.step_summary == "__ENV__" else str(args.step_summary)
@@ -8655,6 +9504,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     use_staged_snap = (
         (cmd == "diff-impact" and bool(args.staged) and not args.files)
         or (cmd == "brief" and bool(args.diff) and bool(args.staged))
+        or (cmd == "tests-for" and bool(args.staged) and not args.files)
+        or (cmd == "pack" and bool(args.diff) and bool(args.staged) and not args.files)
     )
     if use_staged_snap:
         snap_g, snap_err = _build_staged_snapshot_graph(root_res)
@@ -8701,6 +9552,12 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             if res["routes"]:
                 for r in res["routes"][:5]:
                     print(f"  Route:       {r.get('route')} [{r.get('auth_class')}] sr={r.get('uses_service_role')} methods={r.get('methods')}")
+            if res.get("ui_callers"):
+                print("  UI callers: ", ", ".join(res["ui_callers"][:10]))
+            if res.get("cron_callers"):
+                print("  Crons:      ", ", ".join(f"{c['path']}({c['source']})" for c in res["cron_callers"][:6]))
+            if res.get("calls_routes"):
+                print("  Calls API:  ", ", ".join(res["calls_routes"][:10]))
             if res["callers_1hop"]:
                 print("  Callers(1): ", ", ".join(res["callers_1hop"][:10]))
             if res["callees_1hop"]:
@@ -8774,6 +9631,61 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             sys.stdout.write(md)
         return 0
 
+    if cmd == "tests-for":
+        tf_targets = list(args.targets or [])
+        tf_diff: list[str] | None = None
+        if args.files:
+            tf_diff = [x.strip() for x in args.files.split(",") if x.strip()]
+        elif args.staged or not tf_targets:
+            tf_diff, gerr = _git_changed_files(root_res, base_ref=args.base, staged=bool(args.staged))
+            if gerr:
+                sys.stderr.write(f"fleet-repo-map tests-for: {gerr}\n")
+                return 3
+        res = _query_tests_for(graph, targets=tf_targets, diff_files=tf_diff)
+        res["cache_hit"] = cache_hit
+        if args.cmd:
+            if res.get("hz_command"):
+                print(res["hz_command"])
+        elif args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            print(f"Tests-for in `{res['repo']}` (targets={res['target_count']}, tests={res['affected_test_count']}, cache_hit={cache_hit})")
+            for runner, tlist in sorted((res.get("by_runner") or {}).items()):
+                print(f"  {runner:11s} ({len(tlist)}): " + ", ".join(tlist[:10]))
+            if res.get("hz_command"):
+                print(f"  Command:    {res['hz_command']}")
+        return 0
+
+    if cmd == "pack":
+        pk_targets = list(args.targets or [])
+        pk_diff: list[str] | None = None
+        if args.files:
+            pk_diff = [x.strip() for x in args.files.split(",") if x.strip()]
+        elif args.diff:
+            pk_diff, gerr = _git_changed_files(root_res, base_ref=args.base, staged=bool(args.staged))
+            if gerr:
+                sys.stderr.write(f"fleet-repo-map pack: {gerr}\n")
+                return 3
+        payload, md = _build_pack(graph, pk_targets, diff_files=pk_diff, budget_tokens=max(200, args.budget))
+        payload["cache_hit"] = cache_hit
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            sys.stdout.write(md)
+        return 0
+
+    if cmd == "risk-rank":
+        res = _compute_risk_rank(graph, top_n=args.top)
+        res["cache_hit"] = cache_hit
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            print(f"Risk rank `{res['repo']}` (top {len(res['top'])} of {res['total_scored']} scored, cache_hit={cache_hit})")
+            for i, item in enumerate(res["top"], 1):
+                rsn = ", ".join(item["reasons"][:4])
+                print(f"  {i:2d}. [{item['score']:5.1f}] {item['file']} ({rsn})")
+        return 0
+
     if cmd == "overlay":
         extra_sl = [x for x in (args.safelist or "").split(",") if x.strip()]
         res = _compute_runtime_overlay(
@@ -8813,6 +9725,9 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             print(f"  Cycles:  {c['runtime_count']} runtime / {c['type_only_count']} type-only")
             if s["tables_total"] or s["rpcs_total"]:
                 print(f"  SQL:     tables={s['tables_total']} (route_linked={s['tables_route_linked']}, via_rpc={s['tables_via_rpc_linked']}, zero_callers={s['tables_zero_callers']}) | rpcs={s['rpcs_total']} (linked={s['rpcs_linked']}, zero={s['rpcs_zero_callers']}) | views={s['views_total']}")
+            th = res.get("top_half") or {}
+            if th.get("total_routes"):
+                print(f"  TopHalf: {th.get('linked_routes', 0)}/{th['total_routes']} ({th.get('linked_pct', 0.0)}%) linked (ui={th.get('ui_linked_routes', 0)}, cron={th.get('cron_linked_routes', 0)})")
             print(f"  Docs:    governing_docs={res['docs']['governing_docs_pct']}%")
             if a["unclassified_routes"]:
                 print("  Unclassified routes:", ", ".join(r["file"] for r in a["unclassified_routes"][:8]))
@@ -8841,6 +9756,10 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             print("  Migrations: ", ", ".join(res["migrations"][:8]))
         if res["api_routes"]:
             print("  API routes: ", ", ".join(f"{r['route']}[{r['auth_class']}]" for r in res["api_routes"][:10]))
+        if res.get("ui_callers"):
+            print("  UI callers: ", ", ".join(res["ui_callers"][:10]))
+        if res.get("cron_callers"):
+            print("  Crons:      ", ", ".join(f"{c['path']}({c['source']})" for c in res["cron_callers"][:6]))
         if res.get("service_files"):
             print("  Services:   ", ", ".join(res["service_files"][:10]))
         if res["server_actions"]:
@@ -8866,6 +9785,7 @@ def _split_subcommand_argv(raw_argv: list[str]) -> tuple[str | None, list[str]]:
         "--root", "--target", "--mode", "--max-lines", "--output", "--hops",
         "--base", "--files", "--max-tokens", "--repo", "--sha", "--artifact",
         "--topology", "--markdown-out", "--telemetry", "--min-window-days", "--safelist",
+        "--budget", "--top",
     }
     i = 0
     while i < len(raw_argv):

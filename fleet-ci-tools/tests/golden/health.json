@@ -53,5 +53,12 @@
     ]
   },
   "tool_version": "<version>",
+  "top_half": {
+    "cron_linked_routes": 0,
+    "linked_pct": 0.0,
+    "linked_routes": 0,
+    "total_routes": 1,
+    "ui_linked_routes": 0
+  },
   "ts_parser": "<parser>"
 }
