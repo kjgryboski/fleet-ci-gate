@@ -2162,9 +2162,11 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                     return None
                 if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
                     return None
-                stack: list[Path] = [rb]
+                # Carry the repository-relative directory through the walk. Each
+                # scandir name is a single component and symlinks still stop reuse.
+                stack = [(os.fspath(rb), rname)]
                 while stack:
-                    cur_dir = stack.pop()
+                    cur_dir, rel_dir = stack.pop()
                     try:
                         with os.scandir(cur_dir) as it:
                             entries = sorted(it, key=lambda e: e.name)
@@ -2179,14 +2181,13 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                             is_d = ent.is_dir(follow_symlinks=False)
                         except OSError:
                             return None
-                        ep = Path(ent.path)
-                        rel_e = str(ep.relative_to(root_res)).replace("\\", "/")
+                        rel_e = f"{rel_dir}/{ent.name}".replace("\\", "/")
                         if is_d:
                             if _match_cleanroom(rel_e):
                                 return None
                             if ent.name in route_prune:
                                 continue
-                            stack.append(ep)
+                            stack.append((ent.path, rel_e))
                             continue
                         if not ent.name.endswith(route_code_exts) or route_test_re.search(rel_e):
                             continue
