@@ -25,6 +25,6 @@ jobs:
     with:
       target: 'docs/generated/REPO-MAP.md'
       mode: 'structural'
-      tools_image: 'ghcr.io/kjgryboski/fleet-ci-gate-tools@sha256:b43b6e66362a1fb4759b14c0c6a2ad32319c699dd402a56db3a4ff06187402b4'
+      tools_image: 'ghcr.io/kjgryboski/fleet-ci-gate-tools@sha256:35dd3fe169945989905cc7cad7a029e9938c8aaee1eaa533fd79e9313e4aa796'
       runner: 'ubuntu-24.04'
       upload_graph_artifact: true
