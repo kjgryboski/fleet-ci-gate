@@ -5519,6 +5519,22 @@ def _hydrate_ci_graph(
             return {"ok": False, "error": f"gh api artifacts failed rc={r_list.returncode}: {r_list.stderr.strip()[:160]}"}
         data = json.loads(r_list.stdout)
         arts = [a for a in data.get("artifacts", []) if not a.get("expired")]
+        if not arts:
+            # Support run-scoped artifact names (e.g. repo-graph-<run_id> in inline workflows)
+            r_all = subprocess.run(
+                [gh_bin, "api", f"repos/{slug}/actions/artifacts?per_page=100"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if r_all.returncode == 0:
+                d_all = json.loads(r_all.stdout)
+                pref = artifact_name + "-"
+                arts = [
+                    a for a in d_all.get("artifacts", [])
+                    if not a.get("expired")
+                    and (a.get("name") == artifact_name or str(a.get("name") or "").startswith(pref))
+                ]
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         return {"ok": False, "error": f"artifact list error: {exc}"}
 
