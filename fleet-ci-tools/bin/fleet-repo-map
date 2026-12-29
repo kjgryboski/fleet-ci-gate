@@ -51,7 +51,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -1120,7 +1120,7 @@ def _inspect_python_swift_design(root_res: Path, files: list[str], stacks: list[
 # `slice` and `blast-radius` Subcommands.
 # ===========================================================================
 GRAPH_SCHEMA_VERSION = 1
-LIVE_CACHE_VERSION = 3
+LIVE_CACHE_VERSION = 4
 def _safe_int_env(key: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(key, "").strip()
     if not raw:
@@ -1139,6 +1139,7 @@ TS_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_TS_MAX_FILES", 25000, 1)
 GO_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_GO_MAX_FILES", 5000, 1)
 PY_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_PY_MAX_FILES", 5000, 1)
 RS_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_RS_MAX_FILES", 5000, 1)
+SWIFT_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_SWIFT_MAX_FILES", 5000, 1)
 TSCONFIG_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_TSCONFIG_MAX_FILES", 256, 1)
 WORKSPACE_PKG_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_WORKSPACE_PKG_MAX_FILES", 256, 1)
 GO_MOD_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_GO_MOD_MAX_FILES", 128, 1)
@@ -1150,6 +1151,64 @@ TS_GRAPH_NODE_SCRIPT = r"""
 const fs = require("fs");
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 const ts = require(input.ts_js_path);
+
+const SQL_INLINE_RE = /\b(?:FROM|INTO|UPDATE|JOIN)\s+(?:ONLY\s+)?(?:(?:["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\.)?["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?)/gi;
+const SQL_TBL_HELPER_RE = /\btbl\s*\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']\s*\)/g;
+const ORM_DEF_CALLEES = new Set(["sqliteTable", "pgTable", "mysqlTable"]);
+const DB_BOOTSTRAP_CALLEES = new Set(["drizzle", "initGatedClient"]);
+const DB_BOOTSTRAP_EXPORTS = new Set(["db", "client", "executeSQL", "executeSQLAll", "executeSQLGet", "executeSQLTransaction", "dbReady"]);
+
+function isTypeOnlyNode(node) {
+  if (!node) return false;
+  if (ts.isTypeNode(node)) return true;
+  const k = node.kind;
+  return (
+    k === ts.SyntaxKind.InterfaceDeclaration ||
+    k === ts.SyntaxKind.TypeAliasDeclaration ||
+    k === ts.SyntaxKind.TypeParameter
+  );
+}
+
+function collectBindingIdents(nameNode, outSet) {
+  if (!nameNode) return;
+  if (ts.isIdentifier(nameNode)) {
+    outSet.add(nameNode.text);
+  } else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+    for (const el of nameNode.elements) {
+      if (ts.isBindingElement(el)) collectBindingIdents(el.name, outSet);
+    }
+  }
+}
+
+function isOrmTableDefInit(initNode) {
+  if (!initNode) return false;
+  let cur = initNode;
+  while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur)) {
+    cur = cur.expression;
+  }
+  if (!ts.isCallExpression(cur)) return false;
+  const ex = cur.expression;
+  if (ts.isIdentifier(ex) && ORM_DEF_CALLEES.has(ex.text)) return true;
+  if (ts.isPropertyAccessExpression(ex) && ORM_DEF_CALLEES.has(ex.name.text)) return true;
+  return false;
+}
+
+function extractInlineSqlTables(text, outSet) {
+  if (!text) return;
+  if (!/\b(?:SELECT|INSERT|UPDATE|DELETE|FROM|INTO|JOIN)\b/i.test(text) && text.indexOf("tbl(") === -1) return;
+  SQL_INLINE_RE.lastIndex = 0;
+  let m;
+  while ((m = SQL_INLINE_RE.exec(text)) !== null) {
+    const s = (m[1] || "").toLowerCase();
+    const t = (m[2] || "").toLowerCase();
+    if (t) outSet.add(s ? (s + "." + t) : t);
+  }
+  SQL_TBL_HELPER_RE.lastIndex = 0;
+  while ((m = SQL_TBL_HELPER_RE.exec(text)) !== null) {
+    const t = (m[1] || "").toLowerCase();
+    if (t) outSet.add(t);
+  }
+}
 
 const out = {};
 for (const item of input.files) {
@@ -1177,6 +1236,36 @@ for (const item of input.files) {
     return hasModifier(node, ts.SyntaxKind.ExportKeyword);
   }
 
+  // Symbol-level tracking for non-test files (lightweight, exact AST attribution)
+  const wantSyms = !item.is_test;
+  const impSyms = {};           // mod -> Set<origName | "default" | "*">
+  const localToImp = new Map(); // localIdent -> { mod, orig }
+  const starReexports = [];     // mod[]
+  const namedReexports = {};    // mod -> Array<[orig, exp]>
+  const addImpSym = (mod, sym) => {
+    if (!wantSyms || !mod) return;
+    if (!impSyms[mod]) impSyms[mod] = new Set();
+    impSyms[mod].add(sym);
+  };
+
+  // Top-level declarations (each gets a declKey -> { nodes, exportNames, isInit })
+  const decls = new Map();
+  const identToDeclKey = new Map();
+  const ensureDecl = (key, isInit = false) => {
+    let d = decls.get(key);
+    if (!d) {
+      d = { nodes: [], exportNames: new Set(), isInit };
+      decls.set(key, d);
+    }
+    return d;
+  };
+  const drizzleDefSyms = new Set();
+  const moduleSchemaVars = new Map();
+  const moduleTableConsts = new Map();
+  let hasDbBootstrapCall = false;
+  let hasCreateTableDdl = false;
+  let declAnonCounter = 0;
+
   for (const st of sf.statements) {
     if (ts.isImportDeclaration(st) && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier)) {
       const mod = st.moduleSpecifier.text;
@@ -1191,9 +1280,33 @@ for (const item of input.files) {
         )
       );
       pushU(isTypeOnly ? typeSpecs : specs, mod, 128);
+      if (wantSyms && !isTypeOnly) {
+        if (!ic) {
+          addImpSym(mod, "*");
+        } else {
+          if (ic.name) {
+            addImpSym(mod, "default");
+            localToImp.set(ic.name.text, { mod, orig: "default" });
+          }
+          if (ic.namedBindings) {
+            if (ts.isNamespaceImport(ic.namedBindings)) {
+              addImpSym(mod, "*");
+              localToImp.set(ic.namedBindings.name.text, { mod, orig: "*" });
+            } else if (ts.isNamedImports(ic.namedBindings)) {
+              for (const el of ic.namedBindings.elements) {
+                if (el.isTypeOnly) continue;
+                const orig = el.propertyName ? el.propertyName.text : el.name.text;
+                addImpSym(mod, orig);
+                localToImp.set(el.name.text, { mod, orig });
+              }
+            }
+          }
+        }
+      }
     } else if (ts.isExportDeclaration(st)) {
-      if (st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier)) {
-        const mod = st.moduleSpecifier.text;
+      const hasMod = Boolean(st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier));
+      const mod = hasMod ? st.moduleSpecifier.text : null;
+      if (mod) {
         recordExt(mod);
         const isTypeOnly = Boolean(
           st.isTypeOnly ||
@@ -1202,22 +1315,121 @@ for (const item of input.files) {
            st.exportClause.elements.every((el) => el.isTypeOnly))
         );
         pushU(isTypeOnly ? typeSpecs : specs, mod, 128);
+        if (wantSyms && !isTypeOnly) {
+          if (!st.exportClause) {
+            if (!starReexports.includes(mod)) starReexports.push(mod);
+            addImpSym(mod, "*");
+          } else if (ts.isNamespaceExport(st.exportClause)) {
+            if (!namedReexports[mod]) namedReexports[mod] = [];
+            namedReexports[mod].push(["*", st.exportClause.name.text]);
+            addImpSym(mod, "*");
+          } else if (ts.isNamedExports(st.exportClause)) {
+            if (!namedReexports[mod]) namedReexports[mod] = [];
+            for (const el of st.exportClause.elements) {
+              if (el.isTypeOnly) continue;
+              const orig = el.propertyName ? el.propertyName.text : el.name.text;
+              namedReexports[mod].push([orig, el.name.text]);
+              addImpSym(mod, orig);
+            }
+          }
+        }
       }
       if (st.exportClause && ts.isNamedExports(st.exportClause)) {
-        for (const el of st.exportClause.elements) pushU(exps, el.name.text, 32);
+        for (const el of st.exportClause.elements) {
+          pushU(exps, el.name.text, 64);
+          if (wantSyms && !mod && !st.isTypeOnly && !el.isTypeOnly) {
+            const localName = el.propertyName ? el.propertyName.text : el.name.text;
+            const dKey = identToDeclKey.get(localName);
+            if (dKey) {
+              ensureDecl(dKey).exportNames.add(el.name.text);
+            } else if (localToImp.has(localName)) {
+              const info = localToImp.get(localName);
+              if (!namedReexports[info.mod]) namedReexports[info.mod] = [];
+              namedReexports[info.mod].push([info.orig, el.name.text]);
+            }
+          }
+        }
       } else if (st.exportClause && ts.isNamespaceExport(st.exportClause)) {
-        pushU(exps, st.exportClause.name.text, 32);
+        pushU(exps, st.exportClause.name.text, 64);
       }
-    } else if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isInterfaceDeclaration(st) ||
-                ts.isTypeAliasDeclaration(st) || ts.isEnumDeclaration(st)) && hasExport(st)) {
-      if (st.name) pushU(exps, st.name.text, 32);
-      if (!st.name || hasModifier(st, ts.SyntaxKind.DefaultKeyword)) pushU(exps, "default", 32);
-    } else if (ts.isVariableStatement(st) && hasExport(st)) {
-      for (const d of st.declarationList.declarations) {
-        if (ts.isIdentifier(d.name)) pushU(exps, d.name.text, 32);
+    } else if (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isEnumDeclaration(st)) {
+      const isExp = hasExport(st);
+      const isDef = hasModifier(st, ts.SyntaxKind.DefaultKeyword);
+      if (isExp) {
+        if (st.name) pushU(exps, st.name.text, 64);
+        if (!st.name || isDef) pushU(exps, "default", 64);
+      }
+      if (wantSyms) {
+        const dKey = st.name ? st.name.text : `__def_${++declAnonCounter}`;
+        const d = ensureDecl(dKey, false);
+        d.nodes.push(st);
+        if (st.name) identToDeclKey.set(st.name.text, dKey);
+        if (isExp) {
+          if (st.name) d.exportNames.add(st.name.text);
+          if (!st.name || isDef) d.exportNames.add("default");
+        }
+      }
+    } else if ((ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) && hasExport(st)) {
+      if (st.name) pushU(exps, st.name.text, 64);
+      if (!st.name || hasModifier(st, ts.SyntaxKind.DefaultKeyword)) pushU(exps, "default", 64);
+    } else if (ts.isVariableStatement(st)) {
+      const isExp = hasExport(st);
+      for (const vd of st.declarationList.declarations) {
+        if (isExp && ts.isIdentifier(vd.name)) pushU(exps, vd.name.text, 64);
+        if (wantSyms) {
+          const idents = new Set();
+          collectBindingIdents(vd.name, idents);
+          if (isOrmTableDefInit(vd.initializer)) {
+            for (const nm of idents) drizzleDefSyms.add(nm);
+            continue;
+          }
+          if (ts.isIdentifier(vd.name) && vd.initializer) {
+            let initM = vd.initializer;
+            while (ts.isParenthesizedExpression(initM) || ts.isAsExpression(initM) || ts.isSatisfiesExpression(initM)) initM = initM.expression;
+            if (ts.isCallExpression(initM) && ts.isPropertyAccessExpression(initM.expression) && initM.expression.name.text === "schema" && initM.arguments && initM.arguments.length >= 1) {
+              const saM = initM.arguments[0];
+              if (ts.isStringLiteral(saM) || ts.isNoSubstitutionTemplateLiteral(saM)) {
+                moduleSchemaVars.set(vd.name.text, saM.text.trim().toLowerCase());
+              }
+            } else if ((ts.isStringLiteral(initM) || ts.isNoSubstitutionTemplateLiteral(initM)) && /TABLE/.test(vd.name.text) && /^[a-z][a-z0-9_]*$/.test(initM.text)) {
+              moduleTableConsts.set(vd.name.text, initM.text.toLowerCase());
+            }
+          }
+          const dKey = ts.isIdentifier(vd.name) ? vd.name.text : `__var_${++declAnonCounter}`;
+          const d = ensureDecl(dKey, false);
+          if (vd.initializer) d.nodes.push(vd.initializer);
+          for (const nm of idents) {
+            identToDeclKey.set(nm, dKey);
+            if (isExp) d.exportNames.add(nm);
+          }
+        }
       }
     } else if (ts.isExportAssignment(st)) {
-      pushU(exps, "default", 32);
+      pushU(exps, "default", 64);
+      if (wantSyms) {
+        const d = ensureDecl(`__expdef_${++declAnonCounter}`, false);
+        d.nodes.push(st.expression);
+        d.exportNames.add("default");
+      }
+    } else if (wantSyms && !isTypeOnlyNode(st)) {
+      // Non-declaration top-level statement (module-init side effects)
+      const d = ensureDecl("__init__", true);
+      d.nodes.push(st);
+      d.exportNames.add("*");
+    }
+  }
+
+  // Second pass for local `export { foo }` statements that appeared BEFORE declaration (hoisted functions)
+  if (wantSyms) {
+    for (const st of sf.statements) {
+      if (ts.isExportDeclaration(st) && !st.moduleSpecifier && !st.isTypeOnly && st.exportClause && ts.isNamedExports(st.exportClause)) {
+        for (const el of st.exportClause.elements) {
+          if (el.isTypeOnly) continue;
+          const localName = el.propertyName ? el.propertyName.text : el.name.text;
+          const dKey = identToDeclKey.get(localName);
+          if (dKey) ensureDecl(dKey).exportNames.add(el.name.text);
+        }
+      }
     }
   }
 
@@ -1229,8 +1441,8 @@ for (const item of input.files) {
     }
   }
 
-  // Scan dynamic imports / require() and `/api/...` route strings & template expressions (for test -> route linkage)
-  function walk(node) {
+  // Walk AST for dynamic imports, require(), and test `/api/...` refs
+  function walkGlobal(node) {
     if (ts.isCallExpression(node) && node.arguments && node.arguments.length >= 1) {
       const a0 = node.arguments[0];
       if (ts.isStringLiteral(a0) || ts.isNoSubstitutionTemplateLiteral(a0)) {
@@ -1238,7 +1450,15 @@ for (const item of input.files) {
         if (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
             (ts.isIdentifier(node.expression) && node.expression.text === "require")) {
           pushU(specs, txt, 128);
+          addImpSym(txt, "*");
         }
+      }
+      if (wantSyms && ts.isIdentifier(node.expression) && DB_BOOTSTRAP_CALLEES.has(node.expression.text)) {
+        hasDbBootstrapCall = true;
+      }
+    } else if (wantSyms && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))) {
+      if (/\bCREATE\s+(?:TEMP\s+|TEMPORARY\s+)?(?:TABLE|TRIGGER)\b/i.test(node.text)) {
+        hasCreateTableDdl = true;
       }
     } else if (item.is_test && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))) {
       extractApiRef(node.text);
@@ -1249,10 +1469,204 @@ for (const item of input.files) {
       }
       extractApiRef(assembled);
     }
-    ts.forEachChild(node, walk);
+    ts.forEachChild(node, walkGlobal);
   }
-  walk(sf);
-  out[rel] = { specs, type_specs: typeSpecs, ext_pkgs: extPkgs, exports: exps, api_refs: apiRefs };
+  walkGlobal(sf);
+
+  const rec = { specs, type_specs: typeSpecs, ext_pkgs: extPkgs, exports: exps, api_refs: apiRefs };
+
+  if (wantSyms) {
+    // Walk each top-level declaration to record direct imported refs, sibling decl refs, and SQL .from()/.rpc()/inline refs
+    const declImpRefs = new Map();  // dKey -> Set<"mod\0orig">
+    const declSibRefs = new Map();  // dKey -> Set<otherDKey>
+    const declFroms = new Map();    // dKey -> Set<tableLower>
+    const declRpcs = new Map();     // dKey -> Set<rpcLower>
+
+    for (const [dKey, dObj] of decls.entries()) {
+      const iRefs = new Set();
+      const sRefs = new Set();
+      const fRefs = new Set();
+      const rRefs = new Set();
+      declImpRefs.set(dKey, iRefs);
+      declSibRefs.set(dKey, sRefs);
+      declFroms.set(dKey, fRefs);
+      declRpcs.set(dKey, rRefs);
+      const declSchemaVars = new Map(moduleSchemaVars);
+
+      function walkDecl(node, parent) {
+        if (node && ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+          let initE = node.initializer;
+          while (ts.isParenthesizedExpression(initE) || ts.isAsExpression(initE) || ts.isSatisfiesExpression(initE)) initE = initE.expression;
+          if (ts.isCallExpression(initE) && ts.isPropertyAccessExpression(initE.expression) && initE.expression.name.text === "schema" && initE.arguments && initE.arguments.length >= 1) {
+            const sa = initE.arguments[0];
+            if (ts.isStringLiteral(sa) || ts.isNoSubstitutionTemplateLiteral(sa)) {
+              declSchemaVars.set(node.name.text, sa.text.trim().toLowerCase());
+            }
+          }
+        }
+        if (!node || isTypeOnlyNode(node)) return;
+        if (ts.isIdentifier(node)) {
+          // Skip property access RHS (obj.prop), object literal non-shorthand keys ({ prop: val }), decl names
+          if (parent) {
+            if (ts.isPropertyAccessExpression(parent) && parent.name === node) return;
+            if (ts.isPropertyAssignment(parent) && parent.name === node) return;
+            if (ts.isMethodDeclaration(parent) && parent.name === node) return;
+            if (ts.isPropertyDeclaration(parent) && parent.name === node) return;
+            if (ts.isParameter(parent) && parent.name === node) return;
+            if (ts.isFunctionDeclaration(parent) && parent.name === node) return;
+            if (ts.isClassDeclaration(parent) && parent.name === node) return;
+            if (ts.isVariableDeclaration(parent) && parent.name === node) return;
+            if (ts.isBindingElement(parent) && (parent.propertyName === node || parent.name === node)) return;
+          }
+          const nm = node.text;
+          const imp = localToImp.get(nm);
+          if (imp) {
+            iRefs.add(imp.mod + "\0" + imp.orig);
+          } else {
+            const sib = identToDeclKey.get(nm);
+            if (sib && sib !== dKey) sRefs.add(sib);
+          }
+          return;
+        }
+        if (ts.isCallExpression(node)) {
+          if (ts.isPropertyAccessExpression(node.expression) && node.arguments && node.arguments.length >= 1) {
+            const mName = node.expression.name.text;
+            const a0 = node.arguments[0];
+            if ((mName === "from" || mName === "rpc") && (ts.isStringLiteral(a0) || ts.isNoSubstitutionTemplateLiteral(a0))) {
+              const rawRef = a0.text.trim().toLowerCase();
+              if (rawRef) {
+                let schQual = "";
+                const recv = node.expression.expression;
+                if (ts.isCallExpression(recv) && ts.isPropertyAccessExpression(recv.expression) && recv.expression.name.text === "schema" && recv.arguments && recv.arguments.length >= 1) {
+                  const sa0 = recv.arguments[0];
+                  if (ts.isStringLiteral(sa0) || ts.isNoSubstitutionTemplateLiteral(sa0)) schQual = sa0.text.trim().toLowerCase();
+                } else if (ts.isIdentifier(recv) && declSchemaVars.has(recv.text)) {
+                  schQual = declSchemaVars.get(recv.text);
+                }
+                const normRef = rawRef.includes(".") ? rawRef : (schQual ? (schQual + "." + rawRef) : rawRef);
+                if (mName === "from") fRefs.add(normRef);
+                else rRefs.add(normRef);
+              }
+            }
+          } else if (ts.isIdentifier(node.expression) && node.expression.text === "tbl" && node.arguments && node.arguments.length >= 1) {
+            const a0 = node.arguments[0];
+            if (ts.isStringLiteral(a0) || ts.isNoSubstitutionTemplateLiteral(a0)) {
+              const rawRef = a0.text.trim().toLowerCase();
+              if (rawRef) fRefs.add(rawRef);
+            }
+          } else if (node.arguments && node.arguments.length >= 1) {
+            const a0 = node.arguments[0];
+            if ((node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+                 (ts.isIdentifier(node.expression) && node.expression.text === "require")) &&
+                (ts.isStringLiteral(a0) || ts.isNoSubstitutionTemplateLiteral(a0))) {
+              iRefs.add(a0.text + "\0*");
+            }
+          }
+        } else if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+          extractInlineSqlTables(node.text, fRefs);
+        } else if (ts.isTemplateExpression(node)) {
+          let joined = node.head.text || "";
+          for (const sp of node.templateSpans) {
+            if (ts.isIdentifier(sp.expression) && moduleTableConsts.has(sp.expression.text)) {
+              joined += " " + moduleTableConsts.get(sp.expression.text) + " ";
+            } else {
+              joined += " ";
+            }
+            joined += (sp.literal.text || "");
+          }
+          extractInlineSqlTables(joined, fRefs);
+        }
+        ts.forEachChild(node, (ch) => walkDecl(ch, node));
+      }
+
+      for (const n of dObj.nodes) walkDecl(n, null);
+    }
+
+    // Intra-file transitive closure over sibling top-level declarations (bounded fixed-point)
+    let changed = true;
+    let iters = 0;
+    while (changed && iters < 30) {
+      changed = false;
+      iters += 1;
+      for (const [dKey, sRefs] of declSibRefs.entries()) {
+        if (sRefs.size === 0) continue;
+        const myI = declImpRefs.get(dKey);
+        const myF = declFroms.get(dKey);
+        const myR = declRpcs.get(dKey);
+        for (const sib of sRefs) {
+          const sibI = declImpRefs.get(sib);
+          if (sibI) {
+            for (const x of sibI) {
+              if (!myI.has(x)) { myI.add(x); changed = true; }
+            }
+          }
+          const sibF = declFroms.get(sib);
+          if (sibF) {
+            for (const x of sibF) {
+              if (!myF.has(x)) { myF.add(x); changed = true; }
+            }
+          }
+          const sibR = declRpcs.get(sib);
+          if (sibR) {
+            for (const x of sibR) {
+              if (!myR.has(x)) { myR.add(x); changed = true; }
+            }
+          }
+        }
+      }
+    }
+
+    // Invert into mod_dep_map[mod][orig] = [expNames], sql_from_exp[tbl] = [expNames], sql_rpc_exp[rpc] = [expNames]
+    const modDepMap = {};
+    const sqlFromExp = {};
+    const sqlRpcExp = {};
+    for (const [dKey, dObj] of decls.entries()) {
+      if (dObj.exportNames.size === 0) continue;
+      const expList = Array.from(dObj.exportNames);
+      for (const pair of declImpRefs.get(dKey)) {
+        const sep = pair.indexOf("\0");
+        const mod = pair.slice(0, sep);
+        const orig = pair.slice(sep + 1);
+        if (!modDepMap[mod]) modDepMap[mod] = {};
+        if (!modDepMap[mod][orig]) modDepMap[mod][orig] = new Set();
+        for (const en of expList) modDepMap[mod][orig].add(en);
+      }
+      for (const t of declFroms.get(dKey)) {
+        if (!sqlFromExp[t]) sqlFromExp[t] = new Set();
+        for (const en of expList) sqlFromExp[t].add(en);
+      }
+      for (const r of declRpcs.get(dKey)) {
+        if (!sqlRpcExp[r]) sqlRpcExp[r] = new Set();
+        for (const en of expList) sqlRpcExp[r].add(en);
+      }
+    }
+
+    const impSymsOut = {};
+    for (const [m, s] of Object.entries(impSyms)) impSymsOut[m] = Array.from(s);
+    const modDepOut = {};
+    for (const [m, om] of Object.entries(modDepMap)) {
+      modDepOut[m] = {};
+      for (const [o, es] of Object.entries(om)) modDepOut[m][o] = Array.from(es);
+    }
+    const sqlFromOut = {};
+    for (const [t, es] of Object.entries(sqlFromExp)) sqlFromOut[t] = Array.from(es);
+    const sqlRpcOut = {};
+    for (const [r, es] of Object.entries(sqlRpcExp)) sqlRpcOut[r] = Array.from(es);
+
+    const hasDbExp = exps.some((e) => DB_BOOTSTRAP_EXPORTS.has(e));
+    rec.imp_syms = impSymsOut;
+    rec.star_reexports = starReexports;
+    rec.named_reexports = namedReexports;
+    rec.mod_dep_map = modDepOut;
+    rec.sql_from_exp = sqlFromOut;
+    rec.sql_rpc_exp = sqlRpcOut;
+    if (drizzleDefSyms.size > 0) rec.drizzle_def_syms = Array.from(drizzleDefSyms);
+    if (hasDbBootstrapCall && hasDbExp) rec.is_db_bootstrap = true;
+    if (hasCreateTableDdl && drizzleDefSyms.size === 0 && (/(?:local-schema|schema|migration|setup-fts)/i.test(rel) || (hasDbBootstrapCall && hasDbExp))) {
+      rec.is_ddl_bootstrap = true;
+    }
+  }
+  out[rel] = rec;
 }
 process.stdout.write(JSON.stringify(out));
 """
@@ -1489,7 +1903,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
     env_cfg = os.environ.get('FLEET_CI_TOOLS_NODE_MODULES', '')
     h.update(f"v{VERSION}|c{LIVE_CACHE_VERSION}|g{GRAPH_SCHEMA_VERSION}|{kind}|{mode}|{target_rel}|{root_res}|{env_cfg}\n".encode("utf-8"))
     h.update(
-        f"caps:{TS_MAX_FILES}:{GO_MAX_FILES}:{PY_MAX_FILES}:{RS_MAX_FILES}:"
+        f"caps:{TS_MAX_FILES}:{GO_MAX_FILES}:{PY_MAX_FILES}:{RS_MAX_FILES}:{SWIFT_MAX_FILES}:"
         f"{TSCONFIG_MAX_FILES}:{WORKSPACE_PKG_MAX_FILES}:{GO_MOD_MAX_FILES}:"
         f"{TURSO_SCHEMA_MAX_FILES}:{TURSO_MIG_MAX_FILES}\n".encode("utf-8")
     )
@@ -1662,7 +2076,39 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
             route_prune = frozenset({"node_modules", ".next", ".git", "dist", "build", "__tests__", "__mocks__", "coverage", "e2e-fixtures"})
             route_code_exts = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
             route_test_re = re.compile(r"(?:^|/)(?:__tests__|__mocks__|e2e-fixtures)/|\.(?:test|spec|fixture)\.[cm]?[jt]sx?$")
-            for rname in ("src", "app"):
+            fp_route_roots: list[str] = ["src", "app"]
+            for mroot in ("web", "apps"):
+                mp = root_res / mroot
+                try:
+                    mst = os.lstat(str(mp))
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return None
+                if stat.S_ISLNK(mst.st_mode):
+                    return None
+                if not stat.S_ISDIR(mst.st_mode):
+                    continue
+                try:
+                    sub_names = sorted(os.listdir(mp))
+                except OSError:
+                    return None
+                for sname in sub_names:
+                    sp_sub = mp / sname
+                    try:
+                        sst = os.lstat(str(sp_sub))
+                    except OSError:
+                        return None
+                    if stat.S_ISLNK(sst.st_mode):
+                        return None
+                    if sname in route_prune or sname.startswith(".") or _match_cleanroom(sname):
+                        continue
+                    if not stat.S_ISDIR(sst.st_mode):
+                        continue
+                    for leaf in ("src", "app"):
+                        if os.path.lexists(sp_sub / leaf):
+                            fp_route_roots.append(f"{mroot}/{sname}/{leaf}")
+            for rname in fp_route_roots:
                 rb = root_res / rname
                 try:
                     rst = os.lstat(str(rb))
@@ -1949,7 +2395,25 @@ def _is_test_file(rel: str) -> bool:
         return True
     if "/__tests__/" in low or "/__mocks__/" in low or "/fixtures/" in low:
         return True
-    return bool(re.search(r"(?:^|/)(?:test_[^/]+|[^/]+\.(?:test|spec)|[^/]+_test)\.[a-z0-9]+$", low))
+    if re.search(r"(?:^|/)[A-Za-z0-9_]+Tests\.[A-Za-z0-9]+$", rel):
+        return True
+    return bool(re.search(r"(?:^|/)(?:test_[^/]+|[^/]+\.(?:test|spec)|[^/]+[-_.]tests|[^/]+_test)\.[a-z0-9]+$", low))
+
+
+def _is_nonprod_fixture_file(rel: str) -> bool:
+    """Detect non-production test fixtures / synthetic local harnesses (never counted as prod SQL callers)."""
+    low = rel.lower()
+    if "/static-rule-fixtures/" in low or low.startswith("config/static-rule-fixtures/"):
+        return True
+    if "/__fixtures__/" in low or low.startswith("__fixtures__/"):
+        return True
+    if any(seg in low for seg in ("/e2e-fixtures/", "/test-fixtures/")) or low.startswith(("e2e-fixtures/", "test-fixtures/")):
+        return True
+    if "/real-local/" in low or ".real-local." in low:
+        return True
+    if low.startswith(("src/test/", "src/tests/")) or "/src/test/" in low:
+        return True
+    return bool(re.search(r"(?:^|/)[^/]+[-_.]fixture\.[a-z0-9]+$", low))
 
 
 def _classify_file_kind(rel: str) -> str:
@@ -1962,7 +2426,7 @@ def _classify_file_kind(rel: str) -> str:
         or rel.startswith(("src/db/migrations/", "drizzle/"))
     ) and rel.lower().endswith(".sql"):
         return "sql-migration"
-    if rel.startswith(("src/app/api/", "app/api/")) and re.search(r"/route\.[cm]?[jt]sx?$", rel):
+    if re.match(r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?app/api/", rel) and re.search(r"/route\.[cm]?[jt]sx?$", rel):
         return "api-route"
     if rel.startswith(("src/app/", "app/", "src/components/", "components/", "apps/")) and rel.endswith((".tsx", ".jsx")):
         return "ui"
@@ -2668,6 +3132,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
     exports_map: dict[str, list[str]] = {}
     lang_map: dict[str, str] = {}
     test_api_refs: dict[str, set[str]] = collections.defaultdict(set)
+    ts_sym_info: dict[str, dict] = {}
     truncated_files = 0
 
     # Filter code files safely (skip cleanroom, d.ts, vendor, huge files >512KB)
@@ -2675,6 +3140,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
     go_files: list[str] = []
     py_files: list[str] = []
     rs_files: list[str] = []
+    swift_files: list[str] = []
     for rel in sorted(mat_set):
         if _match_cleanroom(rel):
             continue
@@ -2692,18 +3158,23 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
         elif rel.endswith(".rs"):
             rs_files.append(rel)
             lang_map[rel] = "rust"
+        elif rel.endswith(".swift"):
+            swift_files.append(rel)
+            lang_map[rel] = "swift"
 
     # Prioritize production files ahead of tests/fixtures if any ceiling is ever reached
     ts_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
     go_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
     py_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
     rs_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
+    swift_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
 
     truncated_files = (
         max(0, len(ts_files) - TS_MAX_FILES)
         + max(0, len(go_files) - GO_MAX_FILES)
         + max(0, len(py_files) - PY_MAX_FILES)
         + max(0, len(rs_files) - RS_MAX_FILES)
+        + max(0, len(swift_files) - SWIFT_MAX_FILES)
     )
     skipped_large_paths: set[str] = set()
     discovery_errors: list[str] = []
@@ -2827,6 +3298,44 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                         type_edges[rel].add(tgt)
             for ar in api_refs:
                 test_api_refs[rel].add(ar)
+            if rel in ts_parsed and not _is_test_file(rel):
+                rec_s = ts_parsed[rel]
+                imp_resolved: dict[str, set[str]] = collections.defaultdict(set)
+                for sp_m, syms_m in (rec_s.get("imp_syms") or {}).items():
+                    tgt_m = _resolve_ts_spec(rel, sp_m, files_set, ts_ctx)
+                    if tgt_m:
+                        imp_resolved[tgt_m].update(syms_m)
+                star_resolved: set[str] = set()
+                for sp_m in rec_s.get("star_reexports") or []:
+                    tgt_m = _resolve_ts_spec(rel, sp_m, files_set, ts_ctx)
+                    if tgt_m:
+                        star_resolved.add(tgt_m)
+                named_resolved: dict[str, list[tuple[str, str]]] = collections.defaultdict(list)
+                for sp_m, pairs_m in (rec_s.get("named_reexports") or {}).items():
+                    tgt_m = _resolve_ts_spec(rel, sp_m, files_set, ts_ctx)
+                    if tgt_m:
+                        for pair_m in pairs_m:
+                            if isinstance(pair_m, list) and len(pair_m) == 2:
+                                named_resolved[tgt_m].append((str(pair_m[0]), str(pair_m[1])))
+                mod_dep_resolved: dict[str, dict[str, set[str]]] = collections.defaultdict(
+                    lambda: collections.defaultdict(set)
+                )
+                for sp_m, orig_map in (rec_s.get("mod_dep_map") or {}).items():
+                    tgt_m = _resolve_ts_spec(rel, sp_m, files_set, ts_ctx)
+                    if tgt_m:
+                        for orig_k, exp_list in (orig_map or {}).items():
+                            mod_dep_resolved[tgt_m][str(orig_k)].update(str(x) for x in (exp_list or []))
+                ts_sym_info[rel] = {
+                    "imp_syms": dict(imp_resolved),
+                    "star_reexports": star_resolved,
+                    "named_reexports": dict(named_resolved),
+                    "mod_dep_map": {k: dict(v) for k, v in mod_dep_resolved.items()},
+                    "sql_from_exp": {str(k): set(v) for k, v in (rec_s.get("sql_from_exp") or {}).items()},
+                    "sql_rpc_exp": {str(k): set(v) for k, v in (rec_s.get("sql_rpc_exp") or {}).items()},
+                    "drizzle_def_syms": set(rec_s.get("drizzle_def_syms") or []),
+                    "is_db_bootstrap": bool(rec_s.get("is_db_bootstrap")),
+                    "is_ddl_bootstrap": bool(rec_s.get("is_ddl_bootstrap")),
+                }
 
     # 2. Go extraction (dynamic go.mod discovery across monorepos)
     if go_files:
@@ -3018,9 +3527,42 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                             edges[rel].add(cand)
                             break
 
-    # Ensure Python/Rust edges are counted in runtime_edges too
+    # 5. Swift extraction (type declarations + intra-module symbol-reference edges)
+    if swift_files:
+        swift_decl_re = re.compile(
+            r"(?m)^\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s+)*"
+            r"(?:(?:public|internal|open|fileprivate|final|indirect)\s+)*"
+            r"(?:struct|class|enum|protocol|actor)\s+([A-Z][A-Za-z0-9_]{2,})\b"
+        )
+        swift_sources: dict[str, str] = {}
+        swift_sym_to_file: dict[str, str] = {}
+        for rel in swift_files[:SWIFT_MAX_FILES]:
+            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+            if err == "too-large":
+                skipped_large_paths.add(rel)
+                continue
+            if err or txt is None:
+                continue
+            swift_sources[rel] = txt
+            exps = list(dict.fromkeys(m.group(1) for m in swift_decl_re.finditer(txt)))[:24]
+            if exps:
+                exports_map[rel] = exps
+                if not _is_test_file(rel):
+                    for sym_s in exps:
+                        swift_sym_to_file.setdefault(sym_s, rel)
+        if swift_sym_to_file:
+            swift_ident_re = re.compile(r"\b([A-Z][A-Za-z0-9_]{2,})\b")
+            for rel, txt in swift_sources.items():
+                # Strip single-line comments before matching symbol references
+                clean_s = re.sub(r"(?m)//[^\n]*$", "", txt)
+                for m in swift_ident_re.finditer(clean_s):
+                    tgt = swift_sym_to_file.get(m.group(1))
+                    if tgt and tgt != rel:
+                        edges[rel].add(tgt)
+
+    # Ensure Python/Rust/Swift edges are counted in runtime_edges too
     for f, tgts in edges.items():
-        if lang_map.get(f) in ("python", "rust"):
+        if lang_map.get(f) in ("python", "rust", "swift"):
             runtime_edges[f].update(tgts)
 
     # Rank production hubs with damped PageRank (excluding pure generated schema type files)
@@ -3114,6 +3656,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
         "ts_parser": ts_parser,
         "discovery_errors": discovery_errors,
         "ts_ctx": ts_ctx,
+        "ts_sym_info": ts_sym_info,
     }
 
 
@@ -3488,6 +4031,15 @@ def _extract_turso_tables(
             tn = qm.group(1).lower()
             if tn in tname_to_tkey:
                 hit_keys.add(tname_to_tkey[tn])
+        if "tbl(" in txt:
+            for tm in re.finditer(r"\btbl\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)", txt):
+                tn = tm.group(1).lower()
+                if tn in tname_to_tkey:
+                    hit_keys.add(tname_to_tkey[tn])
+        for cm in re.finditer(r"\bconst\s+[A-Z][A-Z0-9_]*TABLE[A-Z0-9_]*\s*=\s*['\"]([a-z][a-z0-9_]*)['\"]", txt):
+            tn = cm.group(1).lower()
+            if tn in tname_to_tkey:
+                hit_keys.add(tname_to_tkey[tn])
         if not hit_keys:
             continue
         summary = {
@@ -3838,6 +4390,7 @@ def _extract_service_and_go_sql_refs(
     active_sql_tables: dict[str, dict],
     active_sql_funcs: dict[str, dict],
     route_files: set[str],
+    ts_sym_info: dict[str, dict] | None = None,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     """Extract direct SQL table & RPC references from non-route TS/JS/Go service files."""
     if not active_sql_tables and not active_sql_funcs:
@@ -3855,14 +4408,26 @@ def _extract_service_and_go_sql_refs(
     file_tables: dict[str, set[str]] = collections.defaultdict(set)
     file_rpcs: dict[str, set[str]] = collections.defaultdict(set)
 
+    schema_def_files: set[str] = {
+        str(tv.get("file") or "")
+        for tv in active_sql_tables.values()
+        if tv.get("file") and lang_map.get(str(tv.get("file"))) in ("ts", "js")
+    }
+    sym_map = ts_sym_info or {}
+    for srel, sinfo in sym_map.items():
+        if sinfo.get("drizzle_def_syms") or sinfo.get("is_ddl_bootstrap"):
+            schema_def_files.add(srel)
     ts_cands = sorted(
         f for f in mat_set
         if lang_map.get(f) in ("ts", "js")
         and not _is_test_file(f)
+        and not _is_nonprod_fixture_file(f)
         and f not in route_files
+        and f not in schema_def_files
         and not _is_generated_type_file(f)
         and not _match_cleanroom(f)
     )
+    tbl_helper_re = re.compile(r"\btbl\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)")
     sql_from_inline_re = re.compile(
         r"\b(?:FROM|INTO|UPDATE|JOIN)\s+(?:ONLY\s+)?(?:(?:[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?\.)?[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?)",
         re.IGNORECASE,
@@ -4008,18 +4573,50 @@ def _extract_service_and_go_sql_refs(
                     for rk in def_rks:
                         file_rpcs[rel].add(rk)
         if sqlite_sym_to_key and ("/db/schema" in txt or "db/schema" in txt or "drizzle" in txt):
-            for sym, tk in sqlite_sym_to_key.items():
-                if sym in txt and re.search(rf"\b{re.escape(sym)}\b", txt):
-                    file_tables[rel].add(tk)
-        if known_table_names and any(kw in txt for kw in ("executeSQL", "SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM ")):
-            for sm in sql_from_inline_re.finditer(txt):
-                sch = (sm.group(1) or "").lower()
-                tname = sm.group(2).lower()
-                if tname in known_table_names:
-                    raw_ref = f"{sch}.{tname}" if sch else tname
-                    def_tks, _ = _resolve_sql_table_ref(raw_ref, active_sql_tables)
-                    for tk in def_tks:
-                        file_tables[rel].add(tk)
+            # Exclude schema-definition declarations (`export const x = sqliteTable(...)`) and pure import-only refs
+            rel_sinfo = sym_map.get(rel)
+            if rel_sinfo and rel_sinfo.get("is_db_bootstrap"):
+                pass  # Generic DB driver init imports `* as schema` for drizzle(client, { schema }), not table queries
+            else:
+                # Prefer AST mod_dep_map (handles `import { fooItems as items }` aliases and excludes unused imports!)
+                if rel_sinfo and rel_sinfo.get("mod_dep_map"):
+                    for _tgt_m, orig_deps in rel_sinfo["mod_dep_map"].items():
+                        for orig_sym in orig_deps:
+                            tk_hit = sqlite_sym_to_key.get(orig_sym)
+                            if tk_hit:
+                                file_tables[rel].add(tk_hit)
+                # Strip single- and multi-line import statements before regex fallback
+                non_imp_txt = re.sub(r"(?ms)^\s*import\b[^;]*?;", "", txt)
+                non_imp_txt = re.sub(r"(?m)^\s*import\b[^\n]*$", "", non_imp_txt)
+                for sym, tk in sqlite_sym_to_key.items():
+                    if sym in non_imp_txt and re.search(rf"\b{re.escape(sym)}\b", non_imp_txt):
+                        if not re.search(rf"\b{re.escape(sym)}\s*=\s*(?:sqliteTable|pgTable|mysqlTable)\s*\(", non_imp_txt):
+                            file_tables[rel].add(tk)
+        rel_sinfo_ddl = sym_map.get(rel)
+        if known_table_names and not (rel_sinfo_ddl and rel_sinfo_ddl.get("is_db_bootstrap")):
+            has_inline_sql = any(kw in txt for kw in ("executeSQL", "SELECT ", "SELECT\n", "INSERT INTO ", "INSERT INTO\n", "UPDATE ", "DELETE FROM ", "tbl("))
+            if has_inline_sql:
+                for sm in sql_from_inline_re.finditer(txt):
+                    sch = (sm.group(1) or "").lower()
+                    tname = sm.group(2).lower()
+                    if tname in known_table_names:
+                        raw_ref = f"{sch}.{tname}" if sch else tname
+                        def_tks, _ = _resolve_sql_table_ref(raw_ref, active_sql_tables)
+                        for tk in def_tks:
+                            file_tables[rel].add(tk)
+                if "tbl(" in txt:
+                    for tm in tbl_helper_re.finditer(txt):
+                        tname = tm.group(1).lower()
+                        if tname in known_table_names:
+                            def_tks, _ = _resolve_sql_table_ref(tname, active_sql_tables)
+                            for tk in def_tks:
+                                file_tables[rel].add(tk)
+                for cm in re.finditer(r"\bconst\s+[A-Z][A-Z0-9_]*TABLE[A-Z0-9_]*\s*=\s*['\"]([a-z][a-z0-9_]*)['\"]", txt):
+                    tname = cm.group(1).lower()
+                    if tname in known_table_names:
+                        def_tks, _ = _resolve_sql_table_ref(tname, active_sql_tables)
+                        for tk in def_tks:
+                            file_tables[rel].add(tk)
 
     go_cands = sorted(
         f for f in mat_set
@@ -4068,6 +4665,7 @@ def _propagate_transitive_sql_callers(
     active_sql_funcs: dict[str, dict] | None = None,
     files_set: set[str] | None = None,
     ts_ctx: dict | None = None,
+    ts_sym_info: dict[str, dict] | None = None,
     max_hops: int = 3,
 ) -> tuple[dict[str, list[dict]], dict[str, list[dict]], dict[str, set[str]], dict[str, set[str]]]:
     """Reverse-BFS 1..3 hops along imported_by from SQL-touching modules up to API routes/actions."""
@@ -4161,18 +4759,147 @@ def _propagate_transitive_sql_callers(
                         else:
                             deleg_edge_allowed[ek] = None
 
+        sym_map = ts_sym_info or {}
+
+        def _seed_active_syms(sf: str, key: str, is_rpc_key: bool) -> frozenset[str]:
+            if lang_map.get(sf) not in ("ts", "js"):
+                return frozenset({"*"})
+            sinfo = sym_map.get(sf)
+            if not sinfo:
+                return frozenset({"*"})
+            out_syms: set[str] = set()
+            if is_rpc_key:
+                r_sch_name = _sql_rpc_schema_name(key).lower()
+                rname = _sql_rpc_base_name(key).lower()
+                rpc_map = sinfo.get("sql_rpc_exp", {})
+                if r_sch_name in rpc_map:
+                    out_syms.update(rpc_map[r_sch_name])
+                if r_sch_name.startswith("public.") and rname in rpc_map:
+                    out_syms.update(rpc_map[rname])
+                elif not out_syms and rname in rpc_map:
+                    # Only use unqualified name if no other schema-qualified entry exists for this name
+                    if not any(k2.endswith("." + rname) and k2 != r_sch_name for k2 in rpc_map):
+                        out_syms.update(rpc_map[rname])
+            else:
+                trec = (active_sql_tables or {}).get(key) or {}
+                tsch = str(trec.get("schema") or (key.split(".", 1)[0] if "." in key else "public")).lower()
+                tname = str(trec.get("name") or key.split(".")[-1]).lower()
+                tqual = f"{tsch}.{tname}"
+                from_map = sinfo.get("sql_from_exp", {})
+                if tqual in from_map:
+                    out_syms.update(from_map[tqual])
+                if tsch in ("public", "sqlite") and tname in from_map:
+                    out_syms.update(from_map[tname])
+                elif not out_syms and tname in from_map:
+                    if not any(k2.endswith("." + tname) and k2 != tqual for k2 in from_map):
+                        out_syms.update(from_map[tname])
+                dsym = trec.get("symbol")
+                dfile = trec.get("file")
+                if dsym and dfile:
+                    out_syms.update(sinfo.get("mod_dep_map", {}).get(dfile, {}).get(dsym, set()))
+            # Conservative fallback: if AST didn't attribute to a specific export (e.g., computed SQL/dynamic table),
+            # keep wildcard `*` unless the file has explicit per-export SQL attributions for OTHER tables AND none for this one
+            # (meaning it was only referenced in an unexported/dead helper -> still fallback `*` if file has 0 attributed SQL).
+            if out_syms:
+                return frozenset(out_syms)
+            has_any_exp_sql = bool(sinfo.get("sql_rpc_exp") if is_rpc_key else sinfo.get("sql_from_exp"))
+            if has_any_exp_sql and not sinfo.get("star_reexports"):
+                # File has explicit per-export SQL attributions; if this table wasn't in any exported function,
+                # check whether any exported symbol exists at all — only return empty if truly unexported dead code,
+                # otherwise be safe for schema-qualified / dynamic cases!
+                return frozenset({"*"})
+            return frozenset({"*"})
+
+        def _propagate_syms_across_edge(
+            caller: str, cur: str, active_syms: frozenset[str]
+        ) -> tuple[bool, frozenset[str]]:
+            """Check if `caller` imports/re-exports any symbol in `active_syms` from `cur`.
+            Returns `(edge_matches, next_active_syms_of_caller)`."""
+            if lang_map.get(caller) not in ("ts", "js") or lang_map.get(cur) not in ("ts", "js"):
+                return True, frozenset({"*"})
+            cinfo = sym_map.get(caller)
+            if not cinfo:
+                return True, frozenset({"*"})
+            if cinfo.get("is_db_bootstrap") or cinfo.get("is_ddl_bootstrap"):
+                # Do not propagate internal schema/startup helpers through generic DB driver init to every route!
+                return False, frozenset()
+            caller_imps = cinfo.get("imp_syms", {}).get(cur, set())
+            is_star_reexp = cur in cinfo.get("star_reexports", set())
+            is_wild_active = "*" in active_syms
+            is_wild_imp = "*" in caller_imps
+            matched_syms: set[str] = set()
+            if is_wild_active:
+                if caller_imps or is_star_reexp:
+                    matched_syms = set(caller_imps) | ({"*"} if is_star_reexp else set())
+            elif is_wild_imp:
+                matched_syms = set(active_syms)
+            else:
+                matched_syms = set(active_syms & caller_imps)
+                if is_star_reexp:
+                    matched_syms.update(active_syms)
+            if not matched_syms:
+                return False, frozenset()
+
+            next_syms: set[str] = set()
+            if is_star_reexp:
+                # Exact symbol passthrough for `export * from cur` (NO wildcard blowup!)
+                next_syms.update(active_syms)
+            for orig_n, exp_n in cinfo.get("named_reexports", {}).get(cur, []):
+                if orig_n == "*" or is_wild_active or orig_n in active_syms:
+                    next_syms.add(exp_n)
+            dep_for_cur = cinfo.get("mod_dep_map", {}).get(cur, {})
+            for orig_n, exp_set in dep_for_cur.items():
+                if orig_n == "*" or is_wild_active or orig_n in active_syms:
+                    next_syms.update(exp_set)
+            # If caller imported via `import * as ns` (orig == "*") and dep_for_cur had no entry (e.g. dynamic/unknown),
+            # fallback only if caller is not a pure non-re-exporting leaf
+            if not next_syms and is_wild_imp and not dep_for_cur and not is_star_reexp and not cinfo.get("named_reexports", {}).get(cur):
+                next_syms.add("*")
+            return True, frozenset(next_syms)
+
+        def _is_define_api_route_dispatcher(rel_p: str) -> bool:
+            low = rel_p.lower()
+            return "define-api-route" in low or "define_api_route" in low
+
+        def _define_api_route_branch_allows(rt: dict, path: list[str]) -> bool:
+            """For defineApiRoute routes, prune conditional vaultAuth/queueTask branches (including via re-export barrels)."""
+            if not rt.get("define_api_route") or len(path) < 3:
+                return True
+            guards_low = [str(g).lower() for g in (rt.get("auth_guards") or [])]
+            for idx_p in range(1, len(path) - 1):
+                if not _is_define_api_route_dispatcher(path[idx_p]):
+                    continue
+                prev = path[idx_p - 1].lower()
+                if any(tok in prev for tok in ("vault-auth", "vault-session", "/vault/")):
+                    if not any(g.startswith("defineapiroute:vaultauth=") for g in guards_low):
+                        return False
+                elif any(tok in prev for tok in ("cron/task-runner", "task-runner")):
+                    if not any(g == "defineapiroute:queuetask" for g in guards_low):
+                        return False
+                elif "cron-auth" in prev:
+                    if not any(g in ("defineapiroute:queuetask", "defineapiroute:auth=cron") for g in guards_low):
+                        return False
+            return True
+
         for key, seed_files in sorted(sources_by_key.items()):
-            # Key visited/expanded states by incoming package (Go multi-handler routers) OR incoming module
-            # (non-route delegated TS siblings) so converging paths evaluate cleanly at the pre-enqueue edge gate!
+            # Key visited/expanded states by (file, incoming_context_or_syms) so symbol-scoped paths stay isolated!
             visited_states: set[tuple[str, str]] = set()
             expanded_states: set[tuple[str, str]] = set()
-            q: collections.deque[tuple[str, int, list[str]]] = collections.deque()
+            q: collections.deque[tuple[str, int, list[str], frozenset[str]]] = collections.deque()
             for sf in sorted(seed_files):
-                visited_states.add((sf, ""))
-                q.append((sf, 0, [sf]))
+                if sym_map.get(sf, {}).get("is_db_bootstrap") or sym_map.get(sf, {}).get("is_ddl_bootstrap"):
+                    continue
+                s_syms = _seed_active_syms(sf, key, is_rpc)
+                if not s_syms:
+                    continue
+                sym_sig = "*" if "*" in s_syms else ",".join(sorted(s_syms)[:16])
+                st_init = (sf, sym_sig)
+                if st_init not in visited_states:
+                    visited_states.add(st_init)
+                    q.append((sf, 0, [sf], s_syms))
             emitted_route_keys: set[tuple[str, str]] = set()
             while q:
-                cur, depth, path = q.popleft()
+                cur, depth, path, active_syms = q.popleft()
                 if cur in file_to_routes:
                     is_go_cur = lang_map.get(cur) == "go"
                     h_src = ""
@@ -4234,6 +4961,8 @@ def _propagate_transitive_sql_callers(
                                         break
                             if not any_match:
                                 continue
+                        if not _define_api_route_branch_allows(rt, path):
+                            continue
                         emitted_route_keys.add(rk_id)
                         route_file_to_keys[(rf, rpath)].add(key)
                         trans_by_key[key].append({
@@ -4248,13 +4977,19 @@ def _propagate_transitive_sql_callers(
                             "via": list(reversed(path)),
                         })
                 cur_is_deleg_sib = cur in deleg_sib_files
-                exp_key = (cur, path[-2] if (cur_is_deleg_sib and len(path) >= 2) else "")
-                if depth >= max_hops or exp_key in expanded_states:
+                cur_is_dar = _is_define_api_route_dispatcher(cur)
+                sym_sig_cur = "*" if "*" in active_syms else ",".join(sorted(active_syms)[:16])
+                if (cur_is_deleg_sib or cur_is_dar) and len(path) >= 2:
+                    exp_ctx = f"{path[-2]}|{sym_sig_cur}"
+                else:
+                    exp_ctx = sym_sig_cur
+                exp_key = (cur, exp_ctx)
+                if depth >= max_hops or not active_syms or exp_key in expanded_states:
                     continue
                 expanded_states.add(exp_key)
                 cur_pkg = Path(cur).parent.name
                 for caller in _importers_of(cur):
-                    if _is_test_file(caller):
+                    if _is_test_file(caller) or _is_nonprod_fixture_file(caller):
                         continue
                     # Pre-enqueue delegation boundary gate: blocked paths NEVER enter `caller` or expand upstream!
                     if (caller, cur) in deleg_edge_allowed:
@@ -4264,16 +4999,31 @@ def _propagate_transitive_sql_callers(
                         allowed_up = deleg_edge_allowed[(caller, cur)]
                         if allowed_up is not None and len(path) >= 2 and path[-2] not in allowed_up:
                             continue
+                    # Pre-enqueue defineApiRoute conditional branch gate (prevents rejected dispatcher edge from
+                    # poisoning visited_states for legitimate direct/sibling service edges!).
+                    if caller in file_to_routes and any(_is_define_api_route_dispatcher(p_el) for p_el in path[1:]):
+                        cand_path = path + [caller]
+                        if not any(_define_api_route_branch_allows(rt_c, cand_path) for rt_c in file_to_routes[caller]):
+                            continue
+                    edge_ok, next_syms = _propagate_syms_across_edge(caller, cur, active_syms)
+                    if not edge_ok:
+                        continue
+                    # Non-route caller with empty next_syms cannot pass tainted symbols upstream (dead/unexported use)
+                    if caller not in file_to_routes and not next_syms:
+                        continue
                     is_go_rt = lang_map.get(caller) == "go" and caller in file_to_routes
+                    next_sig = "*" if "*" in next_syms else ",".join(sorted(next_syms)[:16])
                     if is_go_rt:
                         st_key = (caller, cur_pkg)
-                    elif caller in deleg_sib_files:
-                        st_key = (caller, cur)
+                    elif caller in deleg_sib_files or _is_define_api_route_dispatcher(caller):
+                        st_key = (caller, f"{cur}|{next_sig}")
+                    elif caller in file_to_routes:
+                        st_key = (caller, f"{cur}|{next_sig}")
                     else:
-                        st_key = (caller, "")
+                        st_key = (caller, next_sig)
                     if st_key not in visited_states:
                         visited_states.add(st_key)
-                        q.append((caller, depth + 1, path + [caller]))
+                        q.append((caller, depth + 1, path + [caller], next_syms))
         return trans_by_key, route_file_to_keys
 
     key_to_tbl_files: dict[str, set[str]] = collections.defaultdict(set)
@@ -4459,6 +5209,22 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             if rf not in table_seen_files[tkey]:
                 table_seen_files[tkey].add(rf)
                 table_callers_by_key[tkey].append(rec_c)
+    # Attach direct SQLite/Turso tables back onto matching route items so forward diff-impact sees them
+    rf_to_sqlite_tks: dict[str, set[str]] = collections.defaultdict(set)
+    for tkey, clist in turso_callers.items():
+        for rec_c in clist:
+            rf = rec_c.get("file", "")
+            if rf:
+                rf_to_sqlite_tks[rf].add(tkey)
+    for it_r in routes_items:
+        rf = it_r.get("file", "")
+        extra_tks = rf_to_sqlite_tks.get(rf)
+        if extra_tks:
+            cur_t = list(it_r.get("tables") or [])
+            for tk in sorted(extra_tks):
+                if tk not in cur_t:
+                    cur_t.append(tk)
+            it_r["tables"] = cur_t
     for it in routes_items:
         f = it.get("file", "")
         rpath = it.get("route", "")
@@ -4523,6 +5289,7 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
         active_sql_tables,
         active_sql_funcs,
         next_route_files,
+        ts_sym_info=cg.get("ts_sym_info"),
     )
     trans_tbl_callers, trans_rpc_callers, route_trans_tbl, route_trans_rpc = _propagate_transitive_sql_callers(
         root_res,
@@ -4537,6 +5304,7 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
         active_sql_funcs=active_sql_funcs,
         files_set=set(materialized_files),
         ts_ctx=cg.get("ts_ctx"),
+        ts_sym_info=cg.get("ts_sym_info"),
         max_hops=3,
     )
     # Invert service files per table/RPC for blast-radius visibility
@@ -4603,6 +5371,107 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             node["governing_docs"] = gdocs
         file_nodes[rel] = node
 
+    # End-to-end SQL-to-SQL lineage: Route -> RPC -> (helper RPC*) -> SQL Table + Triggers + Views + FKs
+    sql_views_out: dict[str, dict] = {
+        vk: vrec
+        for vk, vrec in sorted((sql_dump.get("views") or {}).items())
+        if isinstance(vrec, dict)
+    }
+    rpc_called_by: dict[str, set[str]] = collections.defaultdict(set)
+    for rk_p, rrec_p in active_sql_funcs.items():
+        for rk_c in rrec_p.get("referenced_rpcs") or []:
+            if rk_c in active_sql_funcs and rk_c != rk_p:
+                rpc_called_by[rk_c].add(rk_p)
+
+    # Transitive RPC -> reachable (helper RPCs, SQL tables) bounded depth <= 6 (cycle-safe)
+    rpc_trans_tables: dict[str, set[str]] = {}
+    rpc_trans_callees: dict[str, set[str]] = {}
+    for rk_root in active_sql_funcs:
+        seen_r: set[str] = {rk_root}
+        q_r: collections.deque[tuple[str, int]] = collections.deque([(rk_root, 0)])
+        rt_acc: set[str] = set()
+        rc_acc: set[str] = set()
+        while q_r:
+            cur_r, d_r = q_r.popleft()
+            rec_r = active_sql_funcs.get(cur_r) or {}
+            for tk_r in rec_r.get("referenced_tables") or []:
+                if tk_r in active_sql_tables:
+                    rt_acc.add(tk_r)
+            if d_r >= 6:
+                continue
+            for nxt_r in rec_r.get("referenced_rpcs") or []:
+                if nxt_r in active_sql_funcs and nxt_r not in seen_r:
+                    seen_r.add(nxt_r)
+                    rc_acc.add(nxt_r)
+                    q_r.append((nxt_r, d_r + 1))
+        if rt_acc:
+            rpc_trans_tables[rk_root] = rt_acc
+        if rc_acc:
+            rpc_trans_callees[rk_root] = rc_acc
+
+    # Propagate Route -> RPC callers onto (a) helper RPCs and (b) referenced SQL tables (`via_rpc`)
+    rpc_via_rpc_callers: dict[str, list[dict]] = collections.defaultdict(list)
+    rpc_via_rpc_seen: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
+    tbl_via_rpc_callers: dict[str, list[dict]] = collections.defaultdict(list)
+    tbl_via_rpc_seen: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
+    for tk_s in active_sql_tables:
+        for c in table_callers_by_key.get(tk_s, []):
+            tbl_via_rpc_seen[tk_s].add((str(c.get("file", "")), str(c.get("route", ""))))
+        for c in trans_tbl_callers.get(tk_s, []):
+            tbl_via_rpc_seen[tk_s].add((str(c.get("file", "")), str(c.get("route", ""))))
+    for rk_s in active_sql_funcs:
+        for c in rpc_callers_by_key.get(rk_s, []):
+            rpc_via_rpc_seen[rk_s].add((str(c.get("file", "")), str(c.get("route", ""))))
+        for c in trans_rpc_callers.get(rk_s, []):
+            rpc_via_rpc_seen[rk_s].add((str(c.get("file", "")), str(c.get("route", ""))))
+
+    for rk_entry in sorted(active_sql_funcs):
+        entry_callers = list(rpc_callers_by_key.get(rk_entry, [])) + list(trans_rpc_callers.get(rk_entry, []))
+        if not entry_callers:
+            continue
+        for c in entry_callers:
+            c_pair = (str(c.get("file", "")), str(c.get("route", "")))
+            compact_c = {
+                "route": c.get("route"),
+                "file": c.get("file"),
+                "kind": c.get("kind"),
+                "via_rpc": rk_entry,
+                "methods": c.get("methods", []),
+                "auth_class": c.get("auth_class"),
+                "uses_service_role": bool(c.get("uses_service_role")),
+                "has_unguarded_method": bool(c.get("has_unguarded_method")),
+            }
+            for tk_hit in sorted(rpc_trans_tables.get(rk_entry, ())):
+                if c_pair not in tbl_via_rpc_seen[tk_hit]:
+                    tbl_via_rpc_seen[tk_hit].add(c_pair)
+                    tbl_via_rpc_callers[tk_hit].append(compact_c)
+            for rk_child in sorted(rpc_trans_callees.get(rk_entry, ())):
+                if c_pair not in rpc_via_rpc_seen[rk_child]:
+                    rpc_via_rpc_seen[rk_child].add(c_pair)
+                    rpc_via_rpc_callers[rk_child].append(compact_c)
+
+    # Trigger -> Trigger Function -> Touched SQL tables
+    fn_by_sn_map: dict[tuple[str, str], list[str]] = collections.defaultdict(list)
+    for rk_f, rrec_f in active_sql_funcs.items():
+        fn_by_sn_map[(str(rrec_f.get("schema", "public")), str(rrec_f.get("name", "")))].append(rk_f)
+    tbl_trigger_touches: dict[str, list[str]] = {}
+    for tk_t, trec_t in active_sql_tables.items():
+        touched_t: set[str] = set()
+        for trig in trec_t.get("triggers") or []:
+            fref = str(trig.get("function") or "").strip().split("(")[0].strip()
+            if not fref:
+                continue
+            if "." in fref:
+                fsch, fnm = [p.strip('"').lower() for p in fref.split(".", 1)]
+            else:
+                fsch, fnm = str(trec_t.get("schema", "public")), fref.strip('"').lower()
+            for matched_rk in fn_by_sn_map.get((fsch, fnm), []) or fn_by_sn_map.get(("public", fnm), []):
+                for hit_t in rpc_trans_tables.get(matched_rk, ()):
+                    if hit_t != tk_t:
+                        touched_t.add(hit_t)
+        if touched_t:
+            tbl_trigger_touches[tk_t] = sorted(touched_t)
+
     sql_rpcs_out: dict[str, dict] = {
         rkey: {
             **rec,
@@ -4610,6 +5479,16 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             **(
                 {"transitive_route_callers": trans_rpc_callers[rkey]}
                 if trans_rpc_callers.get(rkey)
+                else {}
+            ),
+            **(
+                {"rpc_route_callers": rpc_via_rpc_callers[rkey]}
+                if rpc_via_rpc_callers.get(rkey)
+                else {}
+            ),
+            **(
+                {"called_by_rpcs": sorted(rpc_called_by[rkey])}
+                if rpc_called_by.get(rkey)
                 else {}
             ),
             **(
@@ -4632,6 +5511,16 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             **(
                 {"transitive_route_callers": trans_tbl_callers[tkey]}
                 if trans_tbl_callers.get(tkey)
+                else {}
+            ),
+            **(
+                {"rpc_route_callers": tbl_via_rpc_callers[tkey]}
+                if tbl_via_rpc_callers.get(tkey)
+                else {}
+            ),
+            **(
+                {"trigger_touches_tables": tbl_trigger_touches[tkey]}
+                if tbl_trigger_touches.get(tkey)
                 else {}
             ),
             **(
@@ -4670,6 +5559,8 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             "sql_migrations": sql_dump.get("migration_count", 0),
             "sql_rpcs": len(sql_rpcs_out),
             "sql_tables": len(sql_tables_out),
+            "sql_views": len(sql_views_out),
+            "sql_tables_via_rpc_linked": sum(1 for v in sql_tables_out.values() if v.get("rpc_route_callers")),
             "workflows": len(workflows),
             "hubs": len(cg["hubs"]),
             "cycles": cg["cycle_count"],
@@ -4680,6 +5571,7 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             "routes": routes_items,
             "sql_rpcs": sql_rpcs_out,
             "sql_tables": sql_tables_out,
+            **({"sql_views": sql_views_out} if sql_views_out else {}),
             "workflows": workflows,
             "context_manifest_routes": manifest_routes,
         },
@@ -4688,6 +5580,33 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
         "cycles": cg["cycles"],
         "type_cycles": cg.get("type_cycles", []),
     }
+    if "designs.json" in set(materialized_files):
+        dj_obj = _safe_read_json_rel(root_res, "designs.json")
+        if isinstance(dj_obj, list) and dj_obj and isinstance(dj_obj[0], dict) and "id" in dj_obj[0]:
+            by_kind: dict[str, int] = collections.Counter()
+            by_app: dict[str, int] = collections.Counter()
+            for entry in dj_obj:
+                if not isinstance(entry, dict):
+                    continue
+                k_val = str(entry.get("kind") or "other")
+                by_kind[k_val] += 1
+                w_list = entry.get("where")
+                for w_ent in (w_list if isinstance(w_list, list) else []):
+                    if isinstance(w_ent, dict) and w_ent.get("app"):
+                        by_app[str(w_ent["app"])] += 1
+            piece_dirs = {
+                f.split("/")[1]
+                for f in files
+                if f.startswith("pieces/") and len(f.split("/")) >= 3
+            }
+            graph["design_catalog"] = {
+                "source": "designs.json",
+                "total_designs": len(dj_obj),
+                "pieces_dirs": len(piece_dirs),
+                "by_kind": dict(sorted(by_kind.items(), key=lambda kv: (-kv[1], kv[0]))),
+                "by_app": dict(sorted(by_app.items(), key=lambda kv: (-kv[1], kv[0]))),
+            }
+            graph["stats"]["design_catalog_entries"] = len(dj_obj)
     if sparse_info is not None:
         graph["sparse"] = sparse_info
 
@@ -4941,6 +5860,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
 
     service_files_set: set[str] = set()
     transitive_routes: list[dict] = []
+    via_rpc_routes: list[dict] = []
     seen_trans_rf: set[tuple[str, str]] = set()
     for obj in list(matched_tables.values()) + list(matched_rpcs.values()):
         for sf in obj.get("service_files", []):
@@ -4981,8 +5901,34 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
                 impacted_actions.append(rec)
             else:
                 impacted_routes.append(rec)
+        for vrc in obj.get("rpc_route_callers", []):
+            rf = vrc.get("file", "")
+            rurl = vrc.get("route", "")
+            if rf in seen_rf or (rf, rurl) in seen_trans_rf:
+                continue
+            seen_trans_rf.add((rf, rurl))
+            rec = {
+                "route": rurl,
+                "file": rf,
+                "kind": vrc.get("kind"),
+                "methods": vrc.get("methods", []),
+                "auth_class": vrc.get("auth_class"),
+                "uses_service_role": bool(vrc.get("uses_service_role")),
+                "has_unguarded_method": bool(vrc.get("has_unguarded_method")),
+                "via_rpc": vrc.get("via_rpc"),
+            }
+            if vrc.get("kind") == "server-action":
+                impacted_actions.append(rec)
+            else:
+                via_rpc_routes.append(rec)
+                impacted_routes.append(rec)
 
-    seed_files: set[str] = set(seen_rf) | service_files_set | {t["file"] for t in transitive_routes if t.get("file")}
+    seed_files: set[str] = (
+        set(seen_rf)
+        | service_files_set
+        | {t["file"] for t in transitive_routes if t.get("file")}
+        | {t["file"] for t in via_rpc_routes if t.get("file")}
+    )
     if q_rel in files_map:
         seed_files.add(q_rel)
 
@@ -5039,6 +5985,11 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
                 "file": v.get("file", ""),
                 "policy_count": len(v.get("policies", [])),
                 "trigger_count": len(v.get("triggers", [])),
+                **({"foreign_keys": v["foreign_keys"]} if v.get("foreign_keys") else {}),
+                **({"referenced_by_fks": v["referenced_by_fks"]} if v.get("referenced_by_fks") else {}),
+                **({"referenced_by_rpcs": v["referenced_by_rpcs"]} if v.get("referenced_by_rpcs") else {}),
+                **({"referenced_by_views": v["referenced_by_views"]} if v.get("referenced_by_views") else {}),
+                **({"trigger_touches_tables": v["trigger_touches_tables"]} if v.get("trigger_touches_tables") else {}),
             }
             for k, v in matched_tables.items()
         },
@@ -5051,11 +6002,15 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
                 "file": v.get("file", ""),
                 "line": v.get("line", 0),
                 "overloads": v.get("overloads", 1),
+                **({"referenced_tables": v["referenced_tables"]} if v.get("referenced_tables") else {}),
+                **({"referenced_rpcs": v["referenced_rpcs"]} if v.get("referenced_rpcs") else {}),
+                **({"called_by_rpcs": v["called_by_rpcs"]} if v.get("called_by_rpcs") else {}),
             }
             for k, v in matched_rpcs.items()
         },
         "api_routes": impacted_routes,
         "transitive_api_routes": transitive_routes,
+        "via_rpc_api_routes": via_rpc_routes,
         "service_files": sorted(service_files_set),
         "server_actions": impacted_actions,
         "ambiguous_routes": ambiguous_routes,
@@ -5339,6 +6294,7 @@ HYDRATION_CAP_ENV_KEYS = (
     "FLEET_REPO_MAP_GO_MAX_FILES",
     "FLEET_REPO_MAP_PY_MAX_FILES",
     "FLEET_REPO_MAP_RS_MAX_FILES",
+    "FLEET_REPO_MAP_SWIFT_MAX_FILES",
     "FLEET_REPO_MAP_TSCONFIG_MAX_FILES",
     "FLEET_REPO_MAP_WORKSPACE_PKG_MAX_FILES",
     "FLEET_REPO_MAP_TURSO_SCHEMA_MAX_FILES",
@@ -5888,13 +6844,32 @@ def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
             for rk in rt.get("transitive_rpcs", []):
                 impacted_rpc_keys.add(rk)
 
+    # Forward SQL-to-SQL closure: expand any impacted entry RPC into its callee RPCs & referenced tables
+    seen_fw_rpc: set[str] = set(impacted_rpc_keys)
+    q_fw_rpc: collections.deque[tuple[str, int]] = collections.deque((rk0, 0) for rk0 in sorted(impacted_rpc_keys))
+    while q_fw_rpc:
+        cur_rk, d_fw = q_fw_rpc.popleft()
+        rv_fw = sql_rpcs.get(cur_rk)
+        if not rv_fw:
+            continue
+        for tk_fw in rv_fw.get("referenced_tables") or []:
+            if tk_fw in sql_tables:
+                impacted_table_keys.add(tk_fw)
+        if d_fw >= 6:
+            continue
+        for nxt_rk in rv_fw.get("referenced_rpcs") or []:
+            if nxt_rk in sql_rpcs and nxt_rk not in seen_fw_rpc:
+                seen_fw_rpc.add(nxt_rk)
+                impacted_rpc_keys.add(nxt_rk)
+                q_fw_rpc.append((nxt_rk, d_fw + 1))
+
     for tk in sorted(impacted_table_keys):
         tv = sql_tables.get(tk)
         if not tv:
             continue
         if not tv.get("rls_enabled") and tv.get("dialect") != "sqlite":
             risk_flags.add("rls_disabled_table")
-        for rc in tv.get("route_callers", []) + tv.get("transitive_route_callers", []):
+        for rc in tv.get("route_callers", []) + tv.get("transitive_route_callers", []) + tv.get("rpc_route_callers", []):
             _add_route(rc)
 
     for rk in sorted(impacted_rpc_keys):
@@ -5903,15 +6878,34 @@ def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
             continue
         if str(rv.get("security", "")).upper() == "DEFINER":
             risk_flags.add("security_definer_rpc")
-        for rc in rv.get("route_callers", []) + rv.get("transitive_route_callers", []):
+        for rc in rv.get("route_callers", []) + rv.get("transitive_route_callers", []) + rv.get("rpc_route_callers", []):
             _add_route(rc)
 
     tests_sorted = sorted(tests_set)
+    untested_changed = sorted(
+        cf
+        for cf in norm_changed
+        if cf in files_map
+        and not _is_test_file(cf)
+        and not _is_nonprod_fixture_file(cf)
+        and files_map[cf].get("kind") not in ("doc", "config", "workflow", "sql-migration")
+        and not (files_map[cf].get("tested_by") or [])
+    )
+    touched_cycles = [
+        c for c in (graph.get("cycles") or []) if any(f in changed_set for f in c)
+    ]
+    if touched_cycles:
+        risk_flags.add("runtime_cycle_touched")
+
     return {
         "ok": True,
         "repo": graph["repo"],
         "incomplete": bool(graph.get("incomplete")),
         "changed_count": len(norm_changed),
+        "untested_changed_count": len(untested_changed),
+        "untested_changed_files": untested_changed[:30],
+        "touched_runtime_cycle_count": len(touched_cycles),
+        "touched_runtime_cycles": touched_cycles[:10],
         "changed_files": changed_details,
         "impacted_files_1hop": sorted(importers_1)[:80],
         "impacted_files_2hop": sorted(importers_2)[:80],
@@ -5941,6 +6935,233 @@ def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
         "affected_tests": tests_sorted[:60],
         "affected_test_count": len(tests_sorted),
         "hz_test_command": _suggest_hz_test_command(tests_sorted, graph.get("stacks", [])),
+    }
+
+
+def _render_diff_impact_markdown(res: dict) -> str:
+    """Render compact, bounded Markdown PR diff-impact briefing suitable for $GITHUB_STEP_SUMMARY."""
+    lines: list[str] = []
+    repo = res.get("repo", "repo")
+    lines.append(f"### Repo Map Diff Impact (`{repo}`)")
+    lines.append("")
+    flags = res.get("risk_flags") or []
+    routes = res.get("impacted_routes") or []
+    tables = res.get("impacted_tables") or {}
+    rpcs = res.get("impacted_rpcs") or {}
+    untested = res.get("untested_changed_files") or []
+    cycles = res.get("touched_runtime_cycles") or []
+    lines.append("| Signal | Value |")
+    lines.append("|---|---|")
+    lines.append(f"| Changed files | `{res.get('changed_count', 0)}` |")
+    lines.append(f"| Risk flags | {', '.join(f'`{f}`' for f in flags) if flags else '`none`'} |")
+    lines.append(f"| Impacted API routes | `{len(routes)}` |")
+    lines.append(f"| Impacted SQL tables / RPCs | `{len(tables)}` tables / `{len(rpcs)}` RPCs |")
+    lines.append(f"| Untested changed source files | `{res.get('untested_changed_count', len(untested))}` |")
+    lines.append(f"| Touched runtime cycles | `{res.get('touched_runtime_cycle_count', len(cycles))}` |")
+    lines.append(f"| Affected tests | `{res.get('affected_test_count', 0)}` |")
+    if routes:
+        lines.append("")
+        lines.append("**Touched API Routes (up to 15):**")
+        for r in routes[:15]:
+            sr = " · `service_role`" if r.get("uses_service_role") else ""
+            ug = " · `UNGUARDED_METHOD`" if r.get("has_unguarded_method") else ""
+            lines.append(f"- `{r.get('route')}` (`{r.get('auth_class')}`{sr}{ug}) — `{r.get('file')}`")
+    if tables:
+        lines.append("")
+        lines.append("**Impacted SQL Tables (up to 15):**")
+        for tk, tv in list(tables.items())[:15]:
+            lines.append(f"- `{tk}` (`rls={tv.get('rls_enabled')}`)")
+    if rpcs:
+        lines.append("")
+        lines.append("**Impacted SQL RPCs (up to 15):**")
+        for rk, rv in list(rpcs.items())[:15]:
+            lines.append(f"- `{rk}` (`{rv.get('security')}`)")
+    if untested:
+        lines.append("")
+        lines.append("**Untested Changed Files (up to 10):** " + ", ".join(f"`{u}`" for u in untested[:10]))
+    if cycles:
+        lines.append("")
+        lines.append("**Touched Runtime Cycles:**")
+        for cy in cycles[:5]:
+            lines.append("- " + " -> ".join(f"`{f}`" for f in cy))
+    if res.get("hz_test_command"):
+        lines.append("")
+        lines.append(f"**Suggested verify command:** `{res['hz_test_command']}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _append_step_summary_safe(summary_path: Path, markdown: str) -> None:
+    """Safely append Markdown to a regular non-symlink summary file (e.g. $GITHUB_STEP_SUMMARY)."""
+    _check_path_cleanroom(str(summary_path), "step_summary")
+    if ".." in summary_path.parts:
+        _refuse(f"step-summary path contains parent traversal: {summary_path}")
+    parent_fd = _open_dir_fd_no_symlink(summary_path.parent, create=False)
+    if parent_fd is None:
+        _refuse(f"step-summary parent directory missing or symlinked: {summary_path.parent}")
+    try:
+        o_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(summary_path.name, o_flags, 0o644, dir_fd=parent_fd)
+        except OSError as exc:
+            _refuse(f"step-summary target refused ({exc})")
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                _refuse(f"step-summary target is not a regular file: {summary_path}")
+            os.write(fd, markdown.encode("utf-8"))
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _compute_repo_health(graph: dict) -> dict:
+    """Compute actionable repository architecture, auth, SQL, cycle, and test-coverage health scorecard."""
+    nodes = graph.get("nodes") or {}
+    files = nodes.get("files") or {}
+    routes = nodes.get("routes") or []
+    tables = nodes.get("sql_tables") or {}
+    rpcs = nodes.get("sql_rpcs") or {}
+    views = nodes.get("sql_views") or {}
+    stats = graph.get("stats") or {}
+
+    auth_dist: dict[str, int] = {}
+    unclassified_routes: list[dict] = []
+    partial_unguarded_routes: list[dict] = []
+    untested_routes: list[str] = []
+    for rt in routes:
+        ac = str(rt.get("auth_class") or "public-or-unclassified")
+        auth_dist[ac] = auth_dist.get(ac, 0) + 1
+        rf = str(rt.get("file") or "")
+        if ac == "public-or-unclassified":
+            unclassified_routes.append({"route": rt.get("route"), "file": rf, "methods": rt.get("methods", [])})
+        if rt.get("has_unguarded_method"):
+            partial_unguarded_routes.append({
+                "route": rt.get("route"),
+                "file": rf,
+                "unguarded_methods": rt.get("unguarded_methods", []),
+            })
+        if rt.get("kind") == "api-route" and rf and not (files.get(rf, {}).get("tested_by") or []):
+            untested_routes.append(rf)
+
+    total_routes = len(routes)
+    classified_routes = total_routes - len(unclassified_routes)
+    auth_pct = round(classified_routes * 100.0 / total_routes, 1) if total_routes else None
+
+    hubs = graph.get("hubs") or []
+    untested_top15_hubs = [
+        {"file": h.get("file"), "in_degree": h.get("in_degree", 0), "pagerank": h.get("pagerank", 0)}
+        for h in hubs[:15]
+        if h.get("file") and not (files.get(h["file"], {}).get("tested_by") or [])
+    ]
+
+    api_route_count = sum(1 for rt in routes if rt.get("kind") == "api-route")
+    tested_files = sum(1 for fv in files.values() if fv.get("tested_by"))
+    gov_files = sum(1 for fv in files.values() if fv.get("governing_docs"))
+    gov_pct = round(gov_files * 100.0 / len(files), 1) if files else 100.0
+
+    # Dead-SQL candidates AFTER direct + transitive + via_rpc + RPC/view/service_files lineage
+    system_schemas = ("auth.", "storage.", "realtime.", "supabase_functions.", "extensions.", "vault.", "pgsodium.")
+    tables_route_linked = 0
+    tables_via_rpc_linked = 0
+    zero_caller_tables: list[str] = []
+    for tk, tv in sorted(tables.items()):
+        has_route = bool(tv.get("route_callers") or tv.get("transitive_route_callers") or tv.get("rpc_route_callers"))
+        if has_route:
+            tables_route_linked += 1
+        if tv.get("rpc_route_callers"):
+            tables_via_rpc_linked += 1
+        has_any = (
+            has_route
+            or bool(tv.get("service_files"))
+            or bool(tv.get("referenced_by_rpcs"))
+            or bool(tv.get("referenced_by_views"))
+        )
+        if not has_any and not tk.startswith(system_schemas):
+            zero_caller_tables.append(tk)
+
+    trigger_fn_sn: set[tuple[str, str]] = set()
+    for _tk, tv in tables.items():
+        tsch = str(tv.get("schema", "public"))
+        for trig in tv.get("triggers") or []:
+            fref = str(trig.get("function") or "").strip().split("(")[0].strip()
+            if not fref:
+                continue
+            if "." in fref:
+                fs, fn = [p.strip('"').lower() for p in fref.split(".", 1)]
+            else:
+                fs, fn = tsch.lower(), fref.strip('"').lower()
+            trigger_fn_sn.add((fs, fn))
+            if "." not in fref:
+                trigger_fn_sn.add(("public", fn))
+
+    rpcs_linked = 0
+    zero_caller_rpcs: list[str] = []
+    for rk, rv in sorted(rpcs.items()):
+        rsn = (str(rv.get("schema", "public")).lower(), str(rv.get("name", "")).lower())
+        has_any = bool(
+            rv.get("route_callers")
+            or rv.get("transitive_route_callers")
+            or rv.get("rpc_route_callers")
+            or rv.get("called_by_rpcs")
+            or rv.get("service_files")
+            or rsn in trigger_fn_sn
+        )
+        if has_any:
+            rpcs_linked += 1
+        elif not rk.startswith(system_schemas):
+            zero_caller_rpcs.append(rk)
+
+    runtime_cycles = graph.get("cycles") or []
+    type_cycles = graph.get("type_cycles") or []
+
+    return {
+        "ok": True,
+        "incomplete": bool(graph.get("incomplete")),
+        "repo": graph.get("repo"),
+        "tool_version": graph.get("tool_version", VERSION),
+        "ts_parser": stats.get("ts_parser", "none"),
+        "auth": {
+            "total": total_routes,
+            "classified": classified_routes,
+            "pct": auth_pct,
+            "by_class": dict(sorted(auth_dist.items())),
+            "unclassified_count": len(unclassified_routes),
+            "unclassified_routes": unclassified_routes[:30],
+            "partial_unguarded_count": len(partial_unguarded_routes),
+            "partial_unguarded_routes": partial_unguarded_routes[:20],
+        },
+        "tests": {
+            "indexed_files": len(files),
+            "tested_files": tested_files,
+            "api_routes_total": api_route_count,
+            "api_routes_untested": len(untested_routes),
+            "api_routes_untested_sample": sorted(untested_routes)[:25],
+            "top15_untested_hubs": untested_top15_hubs,
+        },
+        "cycles": {
+            "runtime_count": len(runtime_cycles),
+            "type_only_count": len(type_cycles),
+            "runtime_cycles": runtime_cycles[:20],
+        },
+        "sql": {
+            "tables_total": len(tables),
+            "tables_route_linked": tables_route_linked,
+            "tables_via_rpc_linked": tables_via_rpc_linked,
+            "tables_zero_callers": len(zero_caller_tables),
+            "tables_zero_callers_sample": zero_caller_tables[:25],
+            "rpcs_total": len(rpcs),
+            "rpcs_linked": rpcs_linked,
+            "rpcs_zero_callers": len(zero_caller_rpcs),
+            "rpcs_zero_callers_sample": zero_caller_rpcs[:25],
+            "views_total": len(views),
+        },
+        "docs": {
+            "governing_docs_pct": gov_pct,
+            "tracked_files": stats.get("tracked_files", 0),
+        },
+        **({"design_catalog": graph["design_catalog"]} if graph.get("design_catalog") else {}),
     }
 
 
@@ -7222,6 +8443,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--base", default="origin/main", help="Git base ref (default: origin/main)")
         ap.add_argument("--staged", action="store_true", help="Inspect only staged git diff")
         ap.add_argument("--files", default=None, help="Comma-separated explicit repo-relative files")
+        ap.add_argument("--markdown", action="store_true", help="Render compact Markdown table (suitable for PR summaries)")
+        ap.add_argument("--step-summary", nargs="?", const="__ENV__", default=None, help="Append Markdown summary to $GITHUB_STEP_SUMMARY or explicit path")
     elif cmd == "brief":
         ap.add_argument("--diff", action="store_true", help="Include git diff-impact section")
         ap.add_argument("--base", default="origin/main")
@@ -7245,6 +8468,10 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         _check_path_cleanroom(args.base, "base")
     if cmd == "diff-impact" and args.files:
         _check_path_cleanroom(args.files, "files")
+    if cmd == "diff-impact" and getattr(args, "step_summary", None) is not None:
+        raw_ss = os.environ.get("GITHUB_STEP_SUMMARY", "").strip() if args.step_summary == "__ENV__" else str(args.step_summary)
+        if raw_ss:
+            _check_path_cleanroom(raw_ss, "step_summary")
     if cmd == "overlay":
         _check_path_cleanroom(args.telemetry, "telemetry")
         if args.safelist:
@@ -7267,11 +8494,11 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             return 3
         graph, cache_hit = snap_g, False
     else:
-        use_live = (bool(args.live) or cmd in ("slice", "blast-radius", "diff-impact", "brief", "overlay")) and not bool(args.no_cache)
+        use_live = (bool(args.live) or cmd in ("slice", "blast-radius", "diff-impact", "brief", "overlay", "health")) and not bool(args.no_cache)
         graph, cache_hit = build_repo_graph(root_res, no_cache=bool(args.no_cache), use_live_cache=use_live)
 
     if cmd == "graph":
-        text = json.dumps(graph, indent=2, sort_keys=True) + "\n"
+        text = json.dumps(graph, separators=(",", ":"), sort_keys=True) + "\n"
         if args.output:
             out_p = Path(args.output)
             if not out_p.is_absolute():
@@ -7336,8 +8563,15 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             return 3
         res = _query_diff_impact(graph, cfiles)
         res["cache_hit"] = cache_hit
+        md_summary = _render_diff_impact_markdown(res) if (args.markdown or args.step_summary is not None) else ""
+        if args.step_summary is not None:
+            sp_raw = os.environ.get("GITHUB_STEP_SUMMARY", "").strip() if args.step_summary == "__ENV__" else str(args.step_summary).strip()
+            if sp_raw:
+                _append_step_summary_safe(Path(sp_raw), md_summary)
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
+        elif args.markdown:
+            sys.stdout.write(md_summary)
         else:
             print(f"Diff impact in `{res['repo']}` (changed={res['changed_count']}, cache_hit={cache_hit})")
             if res["risk_flags"]:
@@ -7393,6 +8627,32 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
                 print(f"  {k}: {v}")
         return 0 if res.get("ok") else 1
 
+    if cmd == "health":
+        res = _compute_repo_health(graph)
+        res["cache_hit"] = cache_hit
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            a = res["auth"]
+            t = res["tests"]
+            c = res["cycles"]
+            s = res["sql"]
+            print(f"Health `{res['repo']}` (v{res['tool_version']}, parser={res['ts_parser']}, cache_hit={cache_hit})")
+            if a["total"]:
+                print(f"  Auth:    {a['classified']}/{a['total']} ({a['pct']}%) classified | unclassified={a['unclassified_count']} partial_unguarded={a['partial_unguarded_count']} | {a['by_class']}")
+            print(f"  Tests:   {t['tested_files']}/{t['indexed_files']} indexed files tested | untested_api_routes={t['api_routes_untested']}/{t['api_routes_total']} | untested_top15_hubs={len(t['top15_untested_hubs'])}")
+            print(f"  Cycles:  {c['runtime_count']} runtime / {c['type_only_count']} type-only")
+            if s["tables_total"] or s["rpcs_total"]:
+                print(f"  SQL:     tables={s['tables_total']} (route_linked={s['tables_route_linked']}, via_rpc={s['tables_via_rpc_linked']}, zero_callers={s['tables_zero_callers']}) | rpcs={s['rpcs_total']} (linked={s['rpcs_linked']}, zero={s['rpcs_zero_callers']}) | views={s['views_total']}")
+            print(f"  Docs:    governing_docs={res['docs']['governing_docs_pct']}%")
+            if a["unclassified_routes"]:
+                print("  Unclassified routes:", ", ".join(r["file"] for r in a["unclassified_routes"][:8]))
+            if t["top15_untested_hubs"]:
+                print("  Untested top hubs:  ", ", ".join(f"{h['file']}(in={h['in_degree']})" for h in t["top15_untested_hubs"][:8]))
+            if c["runtime_cycles"]:
+                print("  Runtime cycles:     ", "; ".join(" -> ".join(cy[:4]) for cy in c["runtime_cycles"][:5]))
+        return 0
+
     # blast-radius
     res = _query_blast_radius(graph, args.target)
     res["cache_hit"] = cache_hit
@@ -7438,7 +8698,7 @@ def _split_subcommand_argv(raw_argv: list[str]) -> tuple[str | None, list[str]]:
         "--base", "--files", "--max-tokens", "--repo", "--sha", "--artifact",
         "--topology", "--markdown-out", "--telemetry", "--min-window-days", "--safelist",
     }
-    subcmds = ("graph", "slice", "blast-radius", "diff-impact", "brief", "hydrate", "fleet-graph", "fleet-impact", "overlay")
+    subcmds = ("graph", "slice", "blast-radius", "diff-impact", "brief", "health", "hydrate", "fleet-graph", "fleet-impact", "overlay")
     i = 0
     while i < len(raw_argv):
         tok = raw_argv[i]

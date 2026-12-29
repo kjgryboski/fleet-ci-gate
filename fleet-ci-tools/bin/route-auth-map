@@ -44,7 +44,7 @@ import time
 import uuid
 from pathlib import Path
 
-CACHE_VERSION = 5
+CACHE_VERSION = 6
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 GIT_ENV_STRIP = (
     "GIT_DIR",
@@ -118,6 +118,17 @@ AUTH_GUARDS = (
     "requireTradovateSetupReadGate",
     "verifyVaultPasswordFactorToken",
     "verifyAuthenticationResponse",
+    "withTrackerReportTarget",
+    "reconExportTokenMatches",
+    # kj-brain vault session wrapper
+    "withVaultSessionRoute",
+    # BookClub disaster-recovery receipt token
+    "verifyDrReceiptAuth",
+    # Ops-steward (web/ai-capacity) wrappers & guards
+    "requireOwner",
+    "desktopRequestAllowed",
+    "verifyConnectorRequest",
+    "verifyRegistration",
 )
 ORIGIN_GUARDS = (
     "requireTrustedMutatingOrigin",
@@ -150,9 +161,17 @@ CRON_OR_TOKEN_GUARDS = frozenset({
     "defineApiRoute:auth=webhook",
     "defineApiRoute:auth=token",
     "defineApiRoute:auth=service",
+    "verifyDrReceiptAuth",
+    "verifyConnectorRequest",
+    "verifyRegistration",
+    "hmacOrSecretVerify",
+    "capabilityTokenVerify",
+    "reconExportTokenMatches",
 })
 DEFINE_SESSION_AUTH_VALUES = frozenset({"admin", "staff", "user", "authenticated", "member", "owner"})
 DEFINE_CRON_AUTH_VALUES = frozenset({"cron", "webhook", "token", "service"})
+DEFINE_VAULT_AUTH_VALUES = frozenset({"unlocked", "base", "authenticated", "session", "required"})
+API_ROUTE_PREFIX_RE = re.compile(r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?app/api/")
 
 SESSION_CLIENTS = ("createClientTyped", "createServerSupabase", "createLiveRlsPgClient")
 SERVICE_ROLE_CLIENTS = (
@@ -879,7 +898,7 @@ def _parse_define_api_route(code: str) -> list[dict]:
         obj = code[pos + 1 : brace_close]
         top = _top_level_obj_fields(obj)
         spec: dict = {}
-        for sk in ("auth", "permission", "client"):
+        for sk in ("auth", "vaultAuth", "permission", "client"):
             raw = top.get(sk, "")
             sm = re.fullmatch(r"['\"]([^'\"]+)['\"]", raw)
             if sm:
@@ -916,6 +935,11 @@ def _guards_from_define_specs(def_specs: list[dict]) -> list[str]:
                 guards.append("defineApiRoute:public")
             elif val_low in DEFINE_SESSION_AUTH_VALUES or val_low in DEFINE_CRON_AUTH_VALUES:
                 guards.append(f"defineApiRoute:auth={val_low}")
+        vault_auth = sp.get("vaultAuth")
+        if vault_auth:
+            va_low = str(vault_auth).lower()
+            if va_low in DEFINE_VAULT_AUTH_VALUES:
+                guards.append(f"defineApiRoute:vaultAuth={va_low}")
         if sp.get("permission"):
             guards.append(f"defineApiRoute:{sp['permission']}")
         if sp.get("ownerOnly"):
@@ -1044,7 +1068,18 @@ def _classify_guards(guards: list[str]) -> str:
         for g in real
     ):
         return "cron-or-token"
-    public_markers = {"defineApiRoute:public", "authority:public", "authority:login_challenge", "projectOptionsRoute", "projectMethodNotAllowedRoute"}
+    public_markers = {
+        "defineApiRoute:public",
+        "authority:public",
+        "authority:login_challenge",
+        "projectOptionsRoute",
+        "projectMethodNotAllowedRoute",
+        "audit-coverage:exempt",
+        "public:health-probe",
+        "public:auth-entry",
+        "public:protocol-endpoint",
+        "public:documented-read",
+    }
     non_public = [g for g in real if g not in public_markers]
     if non_public:
         return "session-rbac"
@@ -1080,6 +1115,19 @@ def _scan_direct_guards(raw_code: str) -> tuple[list[str], list[str], list[dict]
     for stub in ("projectOptionsRoute", "projectMethodNotAllowedRoute"):
         if re.search(rf"\b{stub}\s*\(", masked) and stub not in guards:
             guards.append(stub)
+    # Cryptographic constant-time HMAC / token secret verification (webhooks, export tokens, gated e2e bridges)
+    if ("timingSafeEqual" in masked or "timingSafeHexEqual" in masked) and (
+        "createHmac" in masked
+        or "createHash" in masked
+        or "computePostbackSignature" in masked
+        or re.search(r"\b[A-Z0-9_]*(?:SECRET|TOKEN_SHA256|WEBHOOK)[A-Z0-9_]*\b", raw_code)
+    ):
+        if "hmacOrSecretVerify" not in guards:
+            guards.append("hmacOrSecretVerify")
+    # Signed/opaque capability-token verification schemas (unsubscribe / email verify endpoints)
+    if re.search(r"\b(?:emailCapabilityTokenSchema|planFollowUnsubscribeTokenSchema)\.safeParse\s*\(", masked):
+        if "capabilityTokenVerify" not in guards:
+            guards.append("capabilityTokenVerify")
     return list(dict.fromkeys(guards)), list(dict.fromkeys(origin_guards)), def_specs
 
 
@@ -2391,10 +2439,11 @@ def _extract_sibling_delegations(rel: str, code: str, methods: list[str]) -> dic
 
 def _route_url_from_rel(rel: str) -> str:
     p = rel.replace("\\", "/")
-    idx = p.find("/api/")
+    stripped = re.sub(r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?app(?=/api/)", "", p)
+    idx = stripped.find("/api/")
     if idx == -1:
         return p
-    sub = p[idx:]
+    sub = stripped[idx:]
     sub = re.sub(r"/route\.(ts|tsx|js|jsx|mjs|cjs)$", "", sub)
     parts = [seg for seg in sub.split("/") if seg and not (seg.startswith("(") and seg.endswith(")"))]
     return "/" + "/".join(parts)
@@ -2653,10 +2702,80 @@ def analyze_file(rel: str, src: str, is_api_route: bool) -> dict | None:
     else:
         auth_class = _classify_guards(guards)
 
+    route_url_val = _route_url_from_rel(rel) if is_api_route else f"action:{rel}"
+    # Conservative explicit-public classification: ONLY when ALL methods lack auth guards AND there are no pending
+    # delegations, and the route is an explicitly marked exempt stub, standard health/auth-entry/protocol endpoint,
+    # or explicitly documented public read-only catalog/metric endpoint. Unknown unguarded routes remain
+    # `public-or-unclassified` so real security gaps are NEVER hidden!
+    if auth_class == "public-or-unclassified" and not has_unguarded_method and not delegations and not sib_delegations:
+        pub_marker: str | None = None
+        is_read_only_methods = bool(methods) and all(m in ("GET", "HEAD", "OPTIONS") for m in methods)
+        is_post_only_methods = bool(methods) and all(m in ("POST", "HEAD", "OPTIONS") for m in methods)
+        is_get_or_post_methods = bool(methods) and all(m in ("GET", "POST", "HEAD", "OPTIONS") for m in methods)
+        if re.search(r"//\s*audit-coverage:\s*exempt\b", src, re.IGNORECASE):
+            pub_marker = "audit-coverage:exempt"
+        elif is_api_route and is_read_only_methods and route_url_val in (
+            "/api/health",
+            "/api/health/live",
+            "/api/health/deployment-identity",
+            "/api/ops/heartbeat-pulse",
+            "/api/release-readiness",
+        ):
+            pub_marker = "public:health-probe"
+        elif is_api_route and (
+            (is_read_only_methods and route_url_val in ("/api/auth/callback", "/api/auth/oidc/start"))
+            or (
+                is_post_only_methods
+                and route_url_val in (
+                    "/api/auth/login",
+                    "/api/auth/forgot-password",
+                    "/api/identity/passkeys/assertion/options",
+                    "/api/invites/redeem",
+                )
+            )
+            or (is_get_or_post_methods and route_url_val == "/api/auth/callback")
+        ):
+            pub_marker = "public:auth-entry"
+        elif is_api_route and (
+            (is_post_only_methods and route_url_val == "/api/csp-report")
+            or (is_read_only_methods and route_url_val == "/api/v1/openapi.json")
+        ):
+            pub_marker = "public:protocol-endpoint"
+        elif is_api_route and is_read_only_methods and (
+            re.search(r"(?://|\*)\s*Public(?:\s*[:,\-]|\s+read-only)", src)
+            or "getPublicServedFirmSummaries" in body_code
+            or "getPublicFirms" in body_code
+            or "loadPublicModelManifestToolDataUncached" in body_code
+            or route_url_val in ("/api/leaderboard/rankings", "/api/v1/catalog", "/api/v1/changes", "/api/v1/firms")
+            or route_url_val.startswith("/api/v1/firms/")
+        ):
+            pub_marker = "public:documented-read"
+        elif (
+            (not is_api_route)
+            and "/(public)/" in rel
+            and (
+                re.search(r"(?://|\*)\s*Public(?:\s*[:,\-]|\s+read-only)", src)
+                or (bool(exports) and all(ex.startswith("recordPublic") for ex in exports))
+            )
+        ):
+            pub_marker = "public:documented-read"
+        if pub_marker:
+            guards = list(dict.fromkeys(guards + [pub_marker]))
+            auth_class = "public-explicit"
+            for m_k, m_v in method_auth.items():
+                if m_v.get("auth_class") == "public-or-unclassified":
+                    m_v["auth_class"] = "public-explicit"
+                    m_v["auth_guards"] = list(dict.fromkeys(list(m_v.get("auth_guards") or []) + [pub_marker]))
+
     rec: dict = {
         "kind": "api-route" if is_api_route else "server-action",
-        "route": _route_url_from_rel(rel) if is_api_route else f"action:{rel}",
+        "route": route_url_val,
         "file": rel,
+        **(
+            {"app_prefix": "/".join(rel.split("/")[:2])}
+            if rel.startswith(("web/", "apps/")) and len(rel.split("/")) >= 3
+            else {}
+        ),
         "methods": methods,
         "exported_actions": [] if is_api_route else exports,
         "auth_class": auth_class,
@@ -3398,8 +3517,64 @@ def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list
     candidates: list[tuple[str, Path, bool]] = []
     read_errors: list[dict] = []
     root_res = root.resolve()
+    search_rel_names: list[str] = ["src", "app"]
+    for monorepo_root in ("web", "apps"):
+        mr = root_res / monorepo_root
+        if not os.path.lexists(mr):
+            continue
+        try:
+            mr_st = os.lstat(mr)
+        except OSError as exc:
+            read_errors.append({"file": monorepo_root, "error": str(exc)})
+            continue
+        if stat.S_ISLNK(mr_st.st_mode):
+            try:
+                tgt = os.readlink(mr)
+                _check_path_cleanroom(tgt, f"monorepo_root_link:{monorepo_root}")
+                _check_path_cleanroom(str(mr.resolve()), f"monorepo_root_resolved:{monorepo_root}")
+            except OSError as exc:
+                read_errors.append({"file": monorepo_root, "error": str(exc)})
+                continue
+            read_errors.append({"file": monorepo_root, "error": "refusing symlinked monorepo root"})
+            continue
+        if not stat.S_ISDIR(mr_st.st_mode):
+            continue
+        try:
+            sub_entries = sorted(os.listdir(mr))
+        except OSError as exc:
+            read_errors.append({"file": monorepo_root, "error": str(exc)})
+            continue
+        for sub_name in sub_entries:
+            sub_rel = f"{monorepo_root}/{sub_name}"
+            sub_dir = mr / sub_name
+            try:
+                sub_st = os.lstat(sub_dir)
+            except OSError as exc:
+                if sub_name not in PRUNE_DIRS and not sub_name.startswith("."):
+                    read_errors.append({"file": sub_rel, "error": str(exc)})
+                continue
+            if stat.S_ISLNK(sub_st.st_mode):
+                try:
+                    tgt = os.readlink(sub_dir)
+                    _check_path_cleanroom(tgt, f"subapp_link:{sub_rel}")
+                    _check_path_cleanroom(str(sub_dir.resolve()), f"subapp_resolved:{sub_rel}")
+                except OSError as exc:
+                    if sub_name not in PRUNE_DIRS and not sub_name.startswith("."):
+                        read_errors.append({"file": sub_rel, "error": str(exc)})
+                    continue
+                if sub_name not in PRUNE_DIRS and not sub_name.startswith("."):
+                    read_errors.append({"file": sub_rel, "error": "refusing symlinked subapp dir"})
+                continue
+            if sub_name in PRUNE_DIRS or sub_name.startswith(".") or _match_cleanroom(sub_name):
+                continue
+            if not stat.S_ISDIR(sub_st.st_mode):
+                continue
+            for leaf in ("src", "app"):
+                if os.path.lexists(sub_dir / leaf):
+                    search_rel_names.append(f"{monorepo_root}/{sub_name}/{leaf}")
+
     bases: list[Path] = []
-    for name in ("src", "app"):
+    for name in search_rel_names:
         b = root_res / name
         if not os.path.lexists(b):
             continue
@@ -3507,7 +3682,7 @@ def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list
                     continue
                 if _match_cleanroom(rel):
                     continue
-                is_api = (rel.startswith("src/app/api/") or rel.startswith("app/api/")) and bool(ROUTE_FILE_RE.fullmatch(fn))
+                is_api = bool(API_ROUTE_PREFIX_RE.match(rel)) and bool(ROUTE_FILE_RE.fullmatch(fn))
                 candidates.append((rel, fp, is_api))
     return candidates, read_errors
 
@@ -3634,7 +3809,7 @@ def _load_or_build(root: Path, force_rebuild: bool = False, no_cache: bool = Fal
         except OSError as exc:
             read_errors.append({"file": rel, "error": str(exc)})
             continue
-        if not is_api and (rel.startswith("src/app/api/") or rel.startswith("app/api/")):
+        if not is_api and bool(API_ROUTE_PREFIX_RE.match(rel)):
             stem = re.sub(r"\.[cm]?[jt]sx?$", "", rel)
             api_siblings_by_stem[stem] = (rel, src)
         rec = analyze_file(rel, src, is_api_route=is_api)

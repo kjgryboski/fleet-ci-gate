@@ -10,7 +10,7 @@ generated_by: fleet-repo-map
 <!-- fleet-repo-map:start -->
 ## Automated Repository Map — `fleet-ci-gate`
 
-- **Stacks:** `generic` · **Mode:** `structural` · **Workflows:** `5`
+- **Stacks:** `generic` · **Mode:** `structural` · **Workflows:** `6`
 - **Entry docs:** `README.md` · **`docs/INDEX.md`:** `absent`
 
 ### Top-Level Directories
@@ -25,6 +25,7 @@ generated_by: fleet-repo-map
 | `publish-tools.yml` | push, workflow_dispatch | `ubuntu-latest` |
 | `repo-map-refresh.yml` | push, workflow_dispatch | — |
 | `reusable-deps-admission-gate.yml` | workflow_call | `ubuntu-latest` |
+| `reusable-repo-map-check.yml` | workflow_call | `${{ inputs.runner }}` |
 | `reusable-repo-map-refresh.yml` | workflow_call | `${{ inputs.runner }}` |
 
 - **Quick queries:** `fleet-repo-map brief <path> --live` · `fleet-repo-map diff-impact --base origin/main --live` · `fleet-repo-map blast-radius <table|rpc|route|file> --live`
