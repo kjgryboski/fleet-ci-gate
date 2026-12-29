@@ -283,3 +283,22 @@ class MapCliTests(unittest.TestCase):
                     self.assertEqual(res.returncode, 2, f"expected exit 2, got {res.returncode}: {res.stderr!r}")
                     self.assertEqual(res.stdout, b"")
                     self.assertIn(b"refused", res.stderr.lower())
+
+        # Corrupt .git/config causes git config to exit 128; sql-rpc-map must fail closed with exit 2 on both --root and CWD.
+        bad_git = self.base / "bad-git-config"
+        bad_git.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=bad_git, env=self.git_env, check=True, capture_output=True)
+        (bad_git / ".git" / "config").write_text("[broken\n", encoding="utf-8")
+        safe_dir = self.base / "safe-non-git"
+        safe_dir.mkdir()
+        for cmd_args, run_cwd in (
+            (("dump", "--root", str(bad_git), "--json"), self.root),
+            (("dump", "--root", str(safe_dir), "--json"), bad_git),
+        ):
+            res = subprocess.run(
+                [sys.executable, str(BIN / "sql-rpc-map"), *cmd_args],
+                env=self.env, cwd=run_cwd, capture_output=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 2, f"expected exit 2 on broken git config, got {res.returncode}: {res.stderr!r}")
+            self.assertEqual(res.stdout, b"")
+            self.assertIn(b"refused", res.stderr.lower())

@@ -18,6 +18,8 @@ def _run(tool: Path, args: list[str], extra_env: dict[str, str] | None = None) -
     for k in list(env):
         if k.startswith(("GIT_", "TSGO_LSP_")) or k == "FLYWHEEL_BEAD":
             env.pop(k, None)
+    env.pop("ROUTE_AUTH_MAP_NO_CACHE", None)
+    env.pop("SQL_RPC_MAP_NO_CACHE", None)
     if extra_env:
         env.update(extra_env)
     return subprocess.run([str(tool), *args], env=env, capture_output=True, text=True, timeout=30)
