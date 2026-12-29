@@ -132,6 +132,27 @@ class MapCliTests(unittest.TestCase):
         self.assertEqual((failed.returncode, failed.stdout), (3, b""))
         self.assertIn(b"git ls-files", failed.stderr)
 
+    def test_capabilities_list_real_commands_without_building_a_graph(self):
+        tool = "fleet-repo-map"
+        (self.root / "README.md").write_text("demo\n")
+        self.commit()
+        (self.root / ".git/index").write_bytes(b"truncated")
+        cap = self.read_json(tool, "capabilities")
+        self.assertEqual(cap, self.read_json(tool, "--root", ".", "capabilities"))
+        self.assertEqual(cap["version"], self.cli(tool, "--version").stdout.decode().split()[-1])
+        self.assertEqual(set(cap["commands"]), {
+            "graph", "slice", "blast-radius", "diff-impact", "brief", "health", "hydrate",
+            "fleet-graph", "fleet-impact", "overlay", "capabilities",
+        })
+        self.assertEqual(cap["map_actions"], ["--stdout", "--write", "--check"])
+        self.assertEqual(set(cap["exit_codes"]), {"0", "1", "2", "3"})
+        self.assertIn("--target", cap["exit_codes"]["2"])
+        self.assertEqual(cap["clean_room"], {"exit_code": 2, "stdout": "empty", "stderr_contains": "refused"})
+        help_text = b" ".join(self.cli(tool, "--help").stdout.split())
+        self.assertIn(b"capabilities --json", help_text)
+        self.assertIn(b"diff-impact", help_text)
+        self.assertFalse((self.base / "state").exists())
+
     def test_method_guards_are_stable_across_hash_seeds_and_helper_depths(self):
         route = self.root / "app/api/report/route.ts"
         route.parent.mkdir(parents=True)

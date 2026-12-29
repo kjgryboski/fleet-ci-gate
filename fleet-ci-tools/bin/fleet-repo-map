@@ -8423,6 +8423,12 @@ def build_target_content(root_res: Path, target_rel: str, snap: dict, max_lines:
     return header + note + body + "\n"
 
 
+SUBCOMMANDS = (
+    "graph", "slice", "blast-radius", "diff-impact", "brief", "health", "hydrate",
+    "fleet-graph", "fleet-impact", "overlay", "capabilities",
+)
+
+
 def _parse_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
     """Suggest corrections without executing them. Syntax errors must stay fail-closed."""
     args, extra = parser.parse_known_args(argv)
@@ -8556,8 +8562,9 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("targets", nargs="*", help="Optional files, routes, tables, or RPCs")
     ap.add_argument("--root", default=os.getcwd())
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--live", action="store_true", help="Use bounded working-tree LRU cache + CI hydration")
-    ap.add_argument("--no-cache", action="store_true")
+    if cmd != "capabilities":
+        ap.add_argument("--live", action="store_true", help="Use bounded working-tree LRU cache + CI hydration")
+        ap.add_argument("--no-cache", action="store_true")
     if cmd == "graph":
         ap.add_argument("--output", default=None, help="Write unified repo-graph.json to path")
     if cmd in ("slice", "blast-radius"):
@@ -8607,6 +8614,25 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         sys.stderr.write(f"fleet-repo-map: root not found: {raw_root}\n")
         return 1
     root_res = root.resolve()
+
+    if cmd == "capabilities":
+        codes = {
+            "0": "success",
+            "1": "drift, invalid input or requested findings",
+            "2": "clean-room refusal, unsafe --target or other unsafe path, or invalid syntax",
+            "3": "Git operational error",
+        }
+        if args.json:
+            print(json.dumps({
+                "tool": "fleet-repo-map", "version": VERSION, "commands": SUBCOMMANDS,
+                "map_actions": ["--stdout", "--write", "--check"], "exit_codes": codes,
+                "clean_room": {"exit_code": 2, "stdout": "empty", "stderr_contains": "refused"},
+            }, sort_keys=True, indent=2))
+        else:
+            print(f"fleet-repo-map {VERSION} — " + ", ".join(SUBCOMMANDS))
+            for code, meaning in codes.items():
+                print(f"  {code}  {meaning}")
+        return 0
 
     use_staged_snap = (
         (cmd == "diff-impact" and bool(args.staged) and not args.files)
@@ -8823,13 +8849,12 @@ def _split_subcommand_argv(raw_argv: list[str]) -> tuple[str | None, list[str]]:
         "--base", "--files", "--max-tokens", "--repo", "--sha", "--artifact",
         "--topology", "--markdown-out", "--telemetry", "--min-window-days", "--safelist",
     }
-    subcmds = ("graph", "slice", "blast-radius", "diff-impact", "brief", "health", "hydrate", "fleet-graph", "fleet-impact", "overlay")
     i = 0
     while i < len(raw_argv):
         tok = raw_argv[i]
         if tok == "--":
             break
-        if tok in subcmds:
+        if tok in SUBCOMMANDS:
             return tok, raw_argv[:i] + raw_argv[i + 1 :]
         if tok in val_flags:
             i += 2
@@ -8847,7 +8872,11 @@ def main(argv: list[str] | None = None) -> int:
     if sub_cmd is not None:
         return _run_subcommand(sub_cmd, sub_rest)
 
-    ap = argparse.ArgumentParser(description="Deterministic polyglot repository map generator, code graph & manifest verifier")
+    ap = argparse.ArgumentParser(
+        description="Deterministic polyglot repository map generator, code graph & manifest verifier",
+        epilog="Commands: " + ", ".join(SUBCOMMANDS) +
+               ". Run fleet-repo-map capabilities --json for commands and exit codes.",
+    )
     ap.add_argument("--version", action="version", version=f"fleet-repo-map {VERSION}")
     ap.add_argument("--root", default=os.getcwd())
     ap.add_argument("--target", default="docs/generated/REPO-MAP.md")
