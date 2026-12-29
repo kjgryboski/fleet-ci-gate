@@ -18,6 +18,8 @@ def _run(tool: Path, args: list[str], extra_env: dict[str, str] | None = None) -
     for k in list(env):
         if k.startswith(("GIT_", "TSGO_LSP_")) or k == "FLYWHEEL_BEAD":
             env.pop(k, None)
+    env.pop("ROUTE_AUTH_MAP_NO_CACHE", None)
+    env.pop("SQL_RPC_MAP_NO_CACHE", None)
     if extra_env:
         env.update(extra_env)
     return subprocess.run([str(tool), *args], env=env, capture_output=True, text=True, timeout=30)
@@ -254,25 +256,35 @@ export async function POST(req: Request) {
                 encoding="utf-8",
             )
             env_xdg = {"XDG_RUNTIME_DIR": str(xdg)}
-            # First run builds v3 cache so we can locate its exact cache file key
+            # First run builds the current cache so we can locate its exact key.
             r1 = _run(RAM, ["audit", "--root", str(repo), "--json"], env_xdg)
             self.assertEqual(r1.returncode, 0, r1.stderr)
             cfiles = list((xdg / "route-auth-map").glob("*.json"))
             self.assertEqual(len(cfiles), 1)
             payload = json.loads(cfiles[0].read_text(encoding="utf-8"))
-            self.assertEqual(payload["version"], 6)
+            self.assertEqual(payload["version"], 8)
             # Overwrite with stale v2 payload containing excluded delegation target
             payload["version"] = 2
             payload["entries"][0]["delegates_to"] = ["src/app/api/ledgercheck-sync/route"]
             payload["entries"][0]["delegated_from"] = ["src/app/api/ledgercheck-sync/route:GET"]
             cfiles[0].write_text(json.dumps(payload), encoding="utf-8")
 
-            # Default run (without --no-cache) MUST reject v2 cache and rebuild v3 cleanly
+            # The default run must reject v2 and rebuild the current cache.
             r2 = _run(RAM, ["audit", "--root", str(repo), "--json"], env_xdg)
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertNotIn("ledgercheck", r2.stdout.lower())
             rebuilt = json.loads(cfiles[0].read_text(encoding="utf-8"))
-            self.assertEqual(rebuilt["version"], 6)
+            self.assertEqual(rebuilt["version"], 8)
+            self.assertFalse(json.loads(r2.stdout)["cache_hit"])
+
+            # Pre-workspace (v6) and pre-reexport-fix (v7) caches must be invalidated too.
+            for stale_ver in (6, 7):
+                rebuilt["version"] = stale_ver
+                cfiles[0].write_text(json.dumps(rebuilt), encoding="utf-8")
+                r3 = _run(RAM, ["audit", "--root", str(repo), "--json"], env_xdg)
+                self.assertEqual(r3.returncode, 0, r3.stderr)
+                self.assertFalse(json.loads(r3.stdout)["cache_hit"])
+                self.assertEqual(json.loads(cfiles[0].read_text(encoding="utf-8"))["version"], 8)
 
     def test_sql_rpc_map_benign_excluded_dir_symlink_keeps_complete_under_strict(self):
         with tempfile.TemporaryDirectory() as td:

@@ -1,0 +1,57 @@
+{
+  "auth": {
+    "by_class": {
+      "session-rbac": 1
+    },
+    "classified": 1,
+    "partial_unguarded_count": 0,
+    "partial_unguarded_routes": [],
+    "pct": 100.0,
+    "total": 1,
+    "unclassified_count": 0,
+    "unclassified_routes": []
+  },
+  "cache_hit": false,
+  "cycles": {
+    "runtime_count": 0,
+    "runtime_cycles": [],
+    "type_only_count": 0
+  },
+  "docs": {
+    "governing_docs_pct": 0.0,
+    "tracked_files": 4
+  },
+  "incomplete": false,
+  "ok": true,
+  "repo": "workspace",
+  "sql": {
+    "rpcs_linked": 1,
+    "rpcs_total": 1,
+    "rpcs_zero_callers": 0,
+    "rpcs_zero_callers_sample": [],
+    "tables_route_linked": 1,
+    "tables_total": 1,
+    "tables_via_rpc_linked": 1,
+    "tables_zero_callers": 0,
+    "tables_zero_callers_sample": [],
+    "views_total": 0
+  },
+  "tests": {
+    "api_routes_total": 1,
+    "api_routes_untested": 1,
+    "api_routes_untested_sample": [
+      "app/api/feed/route.ts"
+    ],
+    "indexed_files": 2,
+    "tested_files": 0,
+    "top15_untested_hubs": [
+      {
+        "file": "app/api/feed/route.ts",
+        "in_degree": 0,
+        "pagerank": 1.0
+      }
+    ]
+  },
+  "tool_version": "<version>",
+  "ts_parser": "<parser>"
+}

@@ -1,0 +1,29 @@
+{
+  "contracts": {
+    "openapi_providers": {},
+    "shared_packages": {},
+    "topology_pins": {},
+    "workflow_inventory": {}
+  },
+  "ok": true,
+  "repo_count": 1,
+  "repos": {
+    "workspace": {
+      "api_routes": 1,
+      "cycles": 0,
+      "files": 2,
+      "sha": "<head>",
+      "sql_rpcs": 1,
+      "sql_tables": 1,
+      "stacks": [
+        "nextjs-supabase"
+      ],
+      "tool_version": "<version>",
+      "top_hubs": [
+        "app/api/feed/route.ts"
+      ]
+    }
+  },
+  "schema_version": 1,
+  "tool_version": "<version>"
+}

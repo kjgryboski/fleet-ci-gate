@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import bisect
 from dataclasses import dataclass
+import difflib
 import errno
 import hashlib
 import json
@@ -44,7 +45,7 @@ import time
 import uuid
 from pathlib import Path
 
-CACHE_VERSION = 6
+CACHE_VERSION = 8
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 GIT_ENV_STRIP = (
     "GIT_DIR",
@@ -172,6 +173,7 @@ DEFINE_SESSION_AUTH_VALUES = frozenset({"admin", "staff", "user", "authenticated
 DEFINE_CRON_AUTH_VALUES = frozenset({"cron", "webhook", "token", "service"})
 DEFINE_VAULT_AUTH_VALUES = frozenset({"unlocked", "base", "authenticated", "session", "required"})
 API_ROUTE_PREFIX_RE = re.compile(r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?app/api/")
+LIB_PREFIX_RE = re.compile(r"^(?:(?:web|apps)/[^/]+/)?lib/")
 
 SESSION_CLIENTS = ("createClientTyped", "createServerSupabase", "createLiveRlsPgClient")
 SERVICE_ROLE_CLIENTS = (
@@ -234,10 +236,10 @@ RATE_LIMIT_CALL_RE = re.compile(r"\b(?:rateLimit|rateLimitedResponse|withRateLim
 DEFINE_ROUTE_IDENT_RE = re.compile(r"\bdefineApiRoute\b")
 KJ_AUTHORITY_WRAPPER_RE = re.compile(r"\b(?:withRateLimit|withErrorHandler|declareRoute|withResearchProjectRoute)\b")
 SIBLING_IMPORT_RE = re.compile(
-    r"""import\s*\{([^}]+)\}\s*from\s*['"](\./[^/'"\s]+(?:\.[cm]?[jt]sx?)?)['"]"""
+    r"""\bimport\s*\{([^}]+)\}\s*from\s*['"](\.\.?/[^'"\s\\]+)['"]"""
 )
 SIBLING_REEXPORT_RE = re.compile(
-    r"""export\s*\{([^}]+)\}\s*from\s*['"](\./[^/'"\s]+(?:\.[cm]?[jt]sx?)?)['"]"""
+    r"""\bexport\s*\{([^}]+)\}\s*from\s*['"](\.\.?/[^'"\s\\]+)['"]"""
 )
 EXPORT_FN_RE = re.compile(r"\bexport\s+(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 EXPORT_CONST_RE = re.compile(r"\bexport\s+const\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=")
@@ -326,6 +328,7 @@ def _check_git_cleanroom(root: Path) -> None:
             env=env,
             capture_output=True,
             text=True,
+            errors="surrogateescape",
             timeout=5,
         )
         if r.returncode == 0:
@@ -336,7 +339,7 @@ def _check_git_cleanroom(root: Path) -> None:
                     _refuse(f"git:rev-parse matched {hit!r}")
         elif has_git:
             _refuse("git:rev-parse failed on git repository")
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         if has_git:
             _refuse(f"git:rev-parse error ({type(exc).__name__})")
     if not has_git and not git_discovered:
@@ -351,6 +354,7 @@ def _check_git_cleanroom(root: Path) -> None:
                 env=env,
                 capture_output=True,
                 text=True,
+                errors="surrogateescape",
                 timeout=5,
             )
             if r.returncode == 0:
@@ -360,7 +364,7 @@ def _check_git_cleanroom(root: Path) -> None:
                         _refuse(f"git:{args[0]} matched {hit!r}")
             elif r.returncode not in (0, 1):
                 _refuse(f"git:{args[0]} unexpected exit {r.returncode}")
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
             _refuse(f"git:{args[0]} error ({type(exc).__name__})")
 
 
@@ -2382,8 +2386,8 @@ def _extract_delegations(rel: str, code: str, methods: list[str]) -> dict[str, t
     return delegations
 
 
-def _extract_sibling_delegations(rel: str, code: str, methods: list[str]) -> dict[str, tuple[str, str]]:
-    """Map exported HTTP method -> (same-dir sibling stem, symbol) e.g. `export const GET = job.GET;`."""
+def _extract_sibling_delegations(rel: str, code: str, blocks: dict[str, str]) -> dict[str, tuple[str, str]]:
+    """Map each static method export to its relative module stem and imported binding."""
     sib_aliases: dict[str, tuple[str, str]] = {}
     imp_matches = list(SIBLING_IMPORT_RE.finditer(code))
     reexp_matches = list(SIBLING_REEXPORT_RE.finditer(code))
@@ -2422,13 +2426,14 @@ def _extract_sibling_delegations(rel: str, code: str, methods: list[str]) -> dic
                 orig = exp_name = tok
             if exp_name in HTTP_METHODS:
                 delegations[exp_name] = (target, orig)
-    for method in methods:
+    for method, block in blocks.items():
         if method in delegations:
             continue
-        dm = re.search(
-            rf"\bexport\s+const\s+{method}\s*(?::[^=\n]+)?=\s*([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\s*(?:;|$)",
-            masked_code,
-            re.M,
+        # Match the entire token-delimited initializer. A conditional expression
+        # starting with the imported name is not a static delegation.
+        dm = re.fullmatch(
+            rf"\s*export\s+const\s+{method}\s*(?::[^=\n]+)?=\s*([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\s*;?\s*",
+            block,
         )
         if dm and dm.group(1) in sib_aliases:
             t_stem, orig_sym = sib_aliases[dm.group(1)]
@@ -2449,13 +2454,15 @@ def _route_url_from_rel(rel: str) -> str:
     return "/" + "/".join(parts)
 
 
-def _extract_exports(code: str) -> list[str]:
+def _extract_exports(code: str, include_reexports: bool = True) -> list[str]:
     names: set[str] = set()
     for m in EXPORT_FN_RE.finditer(code):
         names.add(m.group(1))
     for m in EXPORT_CONST_RE.finditer(code):
         names.add(m.group(1))
     for m in EXPORT_BRACE_RE.finditer(code):
+        if not include_reexports and re.match(r"\s*from\b", code[m.end():]):
+            continue
         for item in m.group(1).split(","):
             tok = item.strip()
             if not tok or tok.startswith("type "):
@@ -2480,7 +2487,7 @@ def analyze_file(rel: str, src: str, is_api_route: bool) -> dict | None:
     methods = [m for m in HTTP_METHODS if m in exports] if is_api_route else []
     export_bindings = _extract_named_export_bindings(masked_body) if is_api_route else {}
     delegations = _extract_delegations(rel, code, methods) if is_api_route else {}
-    sib_delegations = _extract_sibling_delegations(rel, code, methods) if is_api_route else {}
+    sib_delegations: dict[str, tuple[str, str]] = {}
     if delegations:
         delegations = {m: (t, tm) for m, (t, tm) in delegations.items() if not _match_cleanroom(t)}
 
@@ -2495,13 +2502,14 @@ def analyze_file(rel: str, src: str, is_api_route: bool) -> dict | None:
         )
         helper_name_set = set(helpers.keys())
         helper_guards: dict[str, list[str]] = {}
-        helper_refs: dict[str, set[str]] = {}
+        helper_refs: dict[str, list[str]] = {}
         for hname, hbody in helpers.items():
             hg, _, _ = _scan_direct_guards(hbody)
             helper_guards[hname] = hg
-            helper_refs[hname] = _collect_free_helper_refs(
+            # Guard lists preserve first encounter, so visit callees in a stable order.
+            helper_refs[hname] = sorted(_collect_free_helper_refs(
                 hbody, helper_name_set, skip_outer_decl=True, exclude_name=hname
-            )
+            ))
         # Propagate local helper -> local helper guards (bounded depth 4)
         for _ in range(4):
             changed = False
@@ -2524,13 +2532,15 @@ def analyze_file(rel: str, src: str, is_api_route: bool) -> dict | None:
             tokens=body_tokens,
             token_starts=body_token_starts,
         )
+        sib_delegations = _extract_sibling_delegations(rel, code, blocks)
         for method in methods:
             if method in delegations:
                 mg: list[str] = []
                 mc = "delegated"
             elif method in blocks:
                 mg, _, _ = _scan_direct_guards(blocks[method])
-                for callee in _collect_free_helper_refs(blocks[method], helper_name_set, skip_outer_decl=True):
+                refs = _collect_free_helper_refs(blocks[method], helper_name_set, skip_outer_decl=True)
+                for callee in sorted(refs):
                     for cg in helper_guards.get(callee, ()):
                         if cg not in mg:
                             mg.append(cg)
@@ -3135,7 +3145,7 @@ def _resolve_sibling_delegations(
     entries: list[dict],
     api_siblings_by_stem: dict[str, tuple[str, str]],
 ) -> None:
-    """Resolve same-directory sibling helper delegations (e.g. `export const GET = job.GET` -> `./job.ts`).
+    """Resolve helper delegations from discovered relative modules only.
 
     Strictly preserves per-method isolation for BOTH auth guards AND metadata (service-role,
     rate-limit, db_clients, rpcs, tables): unrelated sibling exports in the same file never leak
@@ -3155,6 +3165,14 @@ def _resolve_sibling_delegations(
             if not sib:
                 continue
             sib_rel, sib_src = sib
+            if Path(sib_rel).parent != Path(e["file"]).parent:
+                # Do not infer a guard from a private helper with a matching name or re-export alias.
+                exports = _extract_exports(
+                    mask_ts_string_literals(strip_ts_comments(sib_src)),
+                    include_reexports=False,
+                )
+                if sym_label.split(".", 1)[0] not in exports:
+                    continue
             if target_stem not in sib_cache:
                 sib_cache[target_stem] = analyze_file(sib_rel, sib_src, is_api_route=True)
             srec = sib_cache[target_stem]
@@ -3510,14 +3528,14 @@ def _git_head(root: Path) -> str:
 
 
 def _cache_key(root: Path) -> str:
-    return hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16] + ".json"
+    return hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:16] + ".json"
 
 
 def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list[dict]]:
     candidates: list[tuple[str, Path, bool]] = []
     read_errors: list[dict] = []
     root_res = root.resolve()
-    search_rel_names: list[str] = ["src", "app"]
+    search_rel_names: list[str] = ["src", "app", "lib"]
     for monorepo_root in ("web", "apps"):
         mr = root_res / monorepo_root
         if not os.path.lexists(mr):
@@ -3569,7 +3587,7 @@ def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list
                 continue
             if not stat.S_ISDIR(sub_st.st_mode):
                 continue
-            for leaf in ("src", "app"):
+            for leaf in ("src", "app", "lib"):
                 if os.path.lexists(sub_dir / leaf):
                     search_rel_names.append(f"{monorepo_root}/{sub_name}/{leaf}")
 
@@ -3699,7 +3717,7 @@ def _fingerprint(root: Path, git_head: str, candidates: list[tuple[str, Path, bo
                 continue
             readable = 1 if os.access(fp, os.R_OK) else 0
             h.update(
-                f"{rel}|{int(is_api)}|{st.st_mtime_ns}|{st.st_ctime_ns}|{st.st_size}|{stat.S_IMODE(st.st_mode)}|{st.st_uid}|{st.st_gid}|{readable}\n".encode("utf-8")
+                os.fsencode(f"{rel}|{int(is_api)}|{st.st_mtime_ns}|{st.st_ctime_ns}|{st.st_size}|{stat.S_IMODE(st.st_mode)}|{st.st_uid}|{st.st_gid}|{readable}\n")
             )
         except OSError as exc:
             errs.append({"file": rel, "error": str(exc)})
@@ -3802,20 +3820,35 @@ def _load_or_build(root: Path, force_rebuild: bool = False, no_cache: bool = Fal
 
     entries: list[dict] = []
     api_siblings_by_stem: dict[str, tuple[str, str]] = {}
+    wanted: set[str] = set()
+    ambiguous: set[str] = set()
     read_errors: list[dict] = list(disc_errors) + list(fp_errors)
-    for rel, fp_path, is_api in candidates:
+    # Read routes first. Imports select from the already checked, fingerprinted
+    # candidate set and never directly supply a filesystem path.
+    for rel, fp_path, is_api in sorted(candidates, key=lambda item: not item[2]):
+        stem = os.path.splitext(rel)[0]
+        helper_only = LIB_PREFIX_RE.match(rel)
+        if helper_only and stem not in wanted:
+            continue
         try:
             src = _read_regular_nonblock(fp_path)
         except OSError as exc:
             read_errors.append({"file": rel, "error": str(exc)})
             continue
-        if not is_api and bool(API_ROUTE_PREFIX_RE.match(rel)):
-            stem = re.sub(r"\.[cm]?[jt]sx?$", "", rel)
-            api_siblings_by_stem[stem] = (rel, src)
+        if not is_api and stem in wanted:
+            if stem in api_siblings_by_stem:
+                ambiguous.add(stem)
+            else:
+                api_siblings_by_stem[stem] = (rel, src)
+        if helper_only:
+            continue
         rec = analyze_file(rel, src, is_api_route=is_api)
         if rec is not None:
             entries.append(rec)
+            wanted.update(target for target, _ in rec.get("_sibling_delegations", {}).values())
 
+    for stem in ambiguous:
+        api_siblings_by_stem.pop(stem, None)
     _resolve_sibling_delegations(entries, api_siblings_by_stem)
     _resolve_delegations(entries)
     entries.sort(key=lambda r: (0 if r["kind"] == "api-route" else 1, r["route"], r["file"]))
@@ -3918,6 +3951,12 @@ def _fmt_entry(e: dict) -> str:
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(errors="backslashreplace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Stateless Next.js route/action -> auth/client -> RPC/table map (v2)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("route", "rpc", "table"):
@@ -3938,7 +3977,19 @@ def main() -> int:
         sp.add_argument("--root", default=os.environ.get("TSGO_LSP_ROOT") or os.getcwd())
         sp.add_argument("--json", action="store_true")
         sp.add_argument("--no-cache", action="store_true")
-    args = ap.parse_args()
+    args, extra = ap.parse_known_args()
+    if extra:
+        parser = sub.choices[args.cmd]
+        token = extra[0].split("=", 1)[0]
+        hint = " Use --root PATH for the repository."
+        if token.startswith("-"):
+            options = re.findall(r"--[\w-]+", parser.format_usage())
+            if token in options:
+                hint = f" Put {token} after the subcommand '{args.cmd}'."
+            else:
+                match = difflib.get_close_matches(token, options, n=1, cutoff=0.7)
+                hint = f" Did you mean {match[0]}?" if match else ""
+        parser.error(f"unrecognized arguments: {' '.join(extra)}{hint}")
 
     no_cache = bool(args.no_cache or os.environ.get("ROUTE_AUTH_MAP_NO_CACHE") == "1")
     raw_root = args.root

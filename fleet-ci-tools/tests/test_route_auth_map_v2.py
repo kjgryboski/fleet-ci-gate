@@ -1893,6 +1893,86 @@ export async function GET(req: Request) {
             self.assertEqual(by_f["src/app/api/unguarded-bug/route.ts"]["auth_class"], "public-or-unclassified")
 
 
+    def test_delegated_monitor_tracks_only_the_imported_binding_and_invalidates_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo"
+            app = root / "web/ai-capacity"
+            route = app / "app/api/monitor/route.ts"
+            handler = app / "lib/hosted-monitor.ts"
+            route.parent.mkdir(parents=True)
+            handler.parent.mkdir()
+            route.write_text(
+                'import { hostedMonitor } from "../../../lib/hosted-monitor";\n'
+                'export const GET = hostedMonitor;\n'
+                'export async function POST(req: Request) { return requireOwner(req); }\n'
+            )
+            unrelated = 'export function other() { requireAdmin(); return db.rpc("unrelated"); }\n'
+            handler.write_text(
+                'import { timingSafeEqual } from "node:crypto";\n'
+                'export async function hostedMonitor(req: Request) {\n'
+                '  const secret = process.env.CRON_SECRET ?? "";\n'
+                '  const supplied = Buffer.from(req.headers.get("authorization") ?? "");\n'
+                '  const expected = Buffer.from("Bearer " + secret);\n'
+                '  if (!secret || supplied.length !== expected.length || !timingSafeEqual(supplied, expected))\n'
+                '    return new Response(null, { status: 401 });\n'
+                '  return Response.json({ status: "checked" });\n'
+                '}\n' + unrelated
+            )
+            env = {"XDG_RUNTIME_DIR": td}
+
+            def audit():
+                p = self._run("audit", "--root", str(root), "--json", env_extra=env)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                result = json.loads(p.stdout)
+                self.assertFalse(result["incomplete"], result["read_errors"])
+                self.assertEqual(result["count"], 1)
+                return result["items"][0], result["cache_hit"]
+
+            item, hit = audit()
+            self.assertFalse(hit)
+            self.assertEqual(item["method_auth"]["GET"]["auth_class"], "cron-or-token")
+            self.assertEqual(item["method_auth"]["GET"]["auth_guards"], ["hmacOrSecretVerify"])
+            self.assertEqual(item["method_auth"]["POST"]["auth_guards"], ["requireOwner"])
+            self.assertFalse(item["has_unguarded_method"])
+            self.assertEqual(item["rpcs"], [])
+            self.assertEqual(item["delegated_from"], ["web/ai-capacity/lib/hosted-monitor:hostedMonitor"])
+            self.assertEqual(audit(), (item, True))
+
+            handler.write_text('export const hostedMonitor = () => checked();\n' + unrelated)
+            unguarded, hit = audit()
+            self.assertFalse(hit)
+            self.assertTrue(unguarded["has_unguarded_method"])
+            self.assertEqual(unguarded["unguarded_methods"], ["GET"])
+            self.assertEqual(unguarded["method_auth"]["GET"]["auth_guards"], [])
+            self.assertEqual(unguarded["rpcs"], [])
+
+    def test_cross_directory_delegation_requires_an_unambiguous_static_export(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = root / "apps/admin/src"
+            route = app / "app/api/status/route.ts"
+            route.parent.mkdir(parents=True)
+            (app / "lib").mkdir()
+            (app / "lib/status.ts").write_text(
+                'export function read() { return requireOwner(); }\n'
+                'function hidden() { return requireAdmin(); }\n'
+            )
+            for ext in ("ts", "js"):
+                (app / f"lib/ambiguous.{ext}").write_text("export function run() { return requireUser(); }\n")
+            route.write_text(
+                'import { read as status, hidden } from "../../../lib/status";\n'
+                'import { run } from "../../../lib/ambiguous";\n'
+                'export const GET = status;\n'
+                'export const POST = status\n  ? alternate : fallback;\n'
+                'export const DELETE = hidden;\n'
+                'export const PUT = run;\n'
+            )
+            p = self._run("audit", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            item, = json.loads(p.stdout)["items"]
+            self.assertEqual(item["method_auth"]["GET"]["auth_guards"], ["requireOwner"])
+            self.assertEqual(set(item["unguarded_methods"]), {"POST", "DELETE", "PUT"})
+
     def test_v23_r1_review_regressions_vaultauth_monorepo_sibs_methods_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "demo-ram-r2"
