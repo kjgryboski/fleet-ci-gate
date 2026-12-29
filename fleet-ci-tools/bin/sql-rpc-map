@@ -2913,6 +2913,9 @@ def main() -> int:
         raw_root = args.root or os.getcwd()
         root = Path(raw_root).resolve()
         check_cleanroom(root, raw_root=raw_root)
+        if not root.is_dir():
+            sys.stderr.write(f"sql-rpc-map: expected a directory for --root, got {raw_root!r}\n")
+            return 1
 
         if args.cmd == "rebuild":
             idx, dt = build_index(root)

@@ -40,6 +40,18 @@ class MapCliTests(unittest.TestCase):
         self.assertFalse(obj.get("incomplete"), obj.get("errors") or obj.get("read_errors"))
         return obj
 
+    def test_sql_commands_reject_missing_and_non_directory_roots(self):
+        (self.root / "README.md").write_text("# Workspace\n")
+        for cmd in ("dump", "status", "rebuild", "find", "rpc", "table"):
+            args = ("items",) if cmd in ("find", "rpc", "table") else ()
+            for path in ("missing", "README.md"):
+                with self.subTest(cmd=cmd, path=path):
+                    p = self.cli("sql-rpc-map", cmd, *args, "--root", path, "--json")
+                    self.assertEqual(p.returncode, 1, p.stderr)
+                    self.assertEqual(p.stdout, b"")
+                    self.assertIn(b"--root", p.stderr)
+                    self.assertIn(path.encode(), p.stderr)
+
     def test_method_guards_are_stable_across_hash_seeds_and_helper_depths(self):
         route = self.root / "app/api/report/route.ts"
         route.parent.mkdir(parents=True)
