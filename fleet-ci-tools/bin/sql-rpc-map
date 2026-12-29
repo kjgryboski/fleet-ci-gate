@@ -427,6 +427,7 @@ def _git_probe(root: Path, args: list[str]) -> str:
             env=clean_git_env(),
             capture_output=True,
             text=True,
+            errors="surrogateescape",
             timeout=5,
         )
         return r.stdout.strip() if r.returncode == 0 else ""
@@ -542,7 +543,7 @@ def open_verified_private_dir_safe(d: Path, create: bool = True) -> int | None:
 
 
 def cache_path_for(root: Path, base_dir: Path) -> Path:
-    h = hashlib.sha1(str(root.resolve()).encode("utf-8")).hexdigest()[:16]
+    h = hashlib.sha1(os.fsencode(root.resolve())).hexdigest()[:16]
     return base_dir / f"{h}.json"
 
 
@@ -997,7 +998,7 @@ def compute_fingerprint(root: Path, migs: list[tuple[str, Path]]) -> tuple[str, 
             finally:
                 os.close(fd)
             h.update(
-                f"\n{rel}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_ctime_ns}:{fst.st_mtime_ns}:{fst.st_size}".encode("utf-8")
+                os.fsencode(f"\n{rel}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_ctime_ns}:{fst.st_mtime_ns}:{fst.st_size}")
             )
         except OSError as e:
             fp_errors.append({"file": rel, "error": str(e)})

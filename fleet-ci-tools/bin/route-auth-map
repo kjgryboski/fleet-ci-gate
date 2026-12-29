@@ -327,6 +327,7 @@ def _check_git_cleanroom(root: Path) -> None:
             env=env,
             capture_output=True,
             text=True,
+            errors="surrogateescape",
             timeout=5,
         )
         if r.returncode == 0:
@@ -3518,7 +3519,7 @@ def _git_head(root: Path) -> str:
 
 
 def _cache_key(root: Path) -> str:
-    return hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16] + ".json"
+    return hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:16] + ".json"
 
 
 def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list[dict]]:
@@ -3707,7 +3708,7 @@ def _fingerprint(root: Path, git_head: str, candidates: list[tuple[str, Path, bo
                 continue
             readable = 1 if os.access(fp, os.R_OK) else 0
             h.update(
-                f"{rel}|{int(is_api)}|{st.st_mtime_ns}|{st.st_ctime_ns}|{st.st_size}|{stat.S_IMODE(st.st_mode)}|{st.st_uid}|{st.st_gid}|{readable}\n".encode("utf-8")
+                os.fsencode(f"{rel}|{int(is_api)}|{st.st_mtime_ns}|{st.st_ctime_ns}|{st.st_size}|{stat.S_IMODE(st.st_mode)}|{st.st_uid}|{st.st_gid}|{readable}\n")
             )
         except OSError as exc:
             errs.append({"file": rel, "error": str(exc)})

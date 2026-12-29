@@ -157,6 +157,7 @@ def _check_git_cleanroom(root: Path) -> None:
             env=env,
             capture_output=True,
             text=True,
+            errors="surrogateescape",
             timeout=5,
         )
         if r.returncode == 0:
@@ -1939,7 +1940,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
     """Fast (<20ms) working-tree fingerprint from git HEAD + status + dirty file stats."""
     h = hashlib.sha256()
     env_cfg = os.environ.get('FLEET_CI_TOOLS_NODE_MODULES', '')
-    h.update(f"v{VERSION}|c{LIVE_CACHE_VERSION}|g{GRAPH_SCHEMA_VERSION}|{kind}|{mode}|{target_rel}|{root_res}|{env_cfg}\n".encode("utf-8"))
+    h.update(os.fsencode(f"v{VERSION}|c{LIVE_CACHE_VERSION}|g{GRAPH_SCHEMA_VERSION}|{kind}|{mode}|{target_rel}|{root_res}|{env_cfg}\n"))
     h.update(
         f"caps:{TS_MAX_FILES}:{GO_MAX_FILES}:{PY_MAX_FILES}:{RS_MAX_FILES}:{SWIFT_MAX_FILES}:"
         f"{TSCONFIG_MAX_FILES}:{WORKSPACE_PKG_MAX_FILES}:{GO_MOD_MAX_FILES}:"
@@ -1963,7 +1964,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
             except OSError:
                 pass
     try:
-        r_top = subprocess.run(_git_cmd(root_res, ["rev-parse", "--show-toplevel"]), env=_sanitized_git_env(), capture_output=True, text=True, timeout=5)
+        r_top = subprocess.run(_git_cmd(root_res, ["rev-parse", "--show-toplevel"]), env=_sanitized_git_env(), capture_output=True, text=True, errors="surrogateescape", timeout=5)
         git_top = Path(r_top.stdout.strip()).resolve() if (r_top.returncode == 0 and r_top.stdout.strip()) else root_res
         r_head = subprocess.run(_git_cmd(root_res, ["rev-parse", "HEAD"]), env=_sanitized_git_env(), capture_output=True, text=True, timeout=5)
         head = r_head.stdout.strip() if r_head.returncode == 0 else "no-head"
@@ -1999,11 +2000,11 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                 # `_check_contained_path` always validates current resolved destinations fresh!
                 return None
         h.update(b"lsfiles:" + hashlib.sha256(r_ls.stdout).hexdigest().encode("utf-8") + b"\n")
-        r_st = subprocess.run(_git_cmd(root_res, ["status", "--porcelain=v1", "-z", "-uall"]), env=_sanitized_git_env(), capture_output=True, text=True, timeout=10)
+        r_st = subprocess.run(_git_cmd(root_res, ["status", "--porcelain=v1", "-z", "-uall"]), env=_sanitized_git_env(), capture_output=True, timeout=10)
         if r_st.returncode != 0:
             return None
         h.update(f"head:{head}\n".encode("utf-8"))
-        raw = r_st.stdout
+        raw = os.fsdecode(r_st.stdout)
         if raw:
             toks = raw.split("\0")
             i = 0
@@ -2019,7 +2020,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                 if _match_cleanroom(rel):
                     # Dirty/type-changed clean-room-named path (e.g. symlink replacement) must run fresh!
                     return None
-                h.update(f"st:{xy}:{rel}\n".encode("utf-8"))
+                h.update(os.fsencode(f"st:{xy}:{rel}\n"))
                 p = git_top / rel
                 try:
                     lst = os.lstat(p)
@@ -2104,7 +2105,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                         return None
                     rel_sql = str(fp_ent.relative_to(root_res)).replace("\\", "/")
                     h.update(
-                        f"sql:{rel_sql}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}\n".encode("utf-8")
+                        os.fsencode(f"sql:{rel_sql}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}\n")
                     )
             if walk_failed:
                 return None
@@ -2193,7 +2194,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                         if not stat.S_ISREG(fst.st_mode) or not os.access(ent.path, os.R_OK):
                             return None
                         h.update(
-                            f"rt:{rel_e}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}\n".encode("utf-8")
+                            os.fsencode(f"rt:{rel_e}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}\n")
                         )
         # Direct fixed config/manifest/schema paths read outside git ls-files (ancestor-checked!).
         # Any symlinked/unreadable ancestor or target (e.g. ignored `tsconfig.json -> cleanroom`)
@@ -2275,7 +2276,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                     if not stat.S_ISREG(fst.st_mode) or not os.access(ent.path, os.R_OK):
                         return None
                     h.update(
-                        f"nf:{rel_e}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}\n".encode("utf-8")
+                        os.fsencode(f"nf:{rel_e}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}\n")
                     )
         return h.hexdigest()
     except (OSError, subprocess.TimeoutExpired):
@@ -2283,7 +2284,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
 
 
 def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: str) -> dict | None:
-    key = hashlib.sha256(f"{root_res}|{kind}|{mode}|{target_rel}".encode("utf-8")).hexdigest()[:24]
+    key = hashlib.sha256(os.fsencode(f"{root_res}|{kind}|{mode}|{target_rel}")).hexdigest()[:24]
     fname = f"{kind}-{key}.json.gz"
     for cdir in _candidate_cache_dirs():
         dfd = _open_verified_private_dir_safe(cdir, create=False)
@@ -2349,7 +2350,7 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
 
 
 def _live_cache_save(root_res: Path, kind: str, mode: str, target_rel: str, fp: str, payload: dict) -> None:
-    key = hashlib.sha256(f"{root_res}|{kind}|{mode}|{target_rel}".encode("utf-8")).hexdigest()[:24]
+    key = hashlib.sha256(os.fsencode(f"{root_res}|{kind}|{mode}|{target_rel}")).hexdigest()[:24]
     fname = f"{kind}-{key}.json.gz"
     blob_raw = json.dumps(
         {
@@ -6329,7 +6330,7 @@ def _git_head_and_dirty(root_res: Path) -> tuple[str | None, list[str] | None]:
             if not entry or len(entry) < 4:
                 continue
             code = entry[:2].decode("utf-8", errors="replace")
-            rel = entry[3:].decode("utf-8", errors="replace").replace("\\", "/")
+            rel = os.fsdecode(entry[3:]).replace("\\", "/")
             if any(ch in code for ch in ("D", "R", "C", "U", "T")):
                 return head_sha, None
             dirty.append(rel)
@@ -6666,7 +6667,7 @@ def _build_staged_snapshot_graph(root_res: Path) -> tuple[dict | None, str | Non
             if not ent or b"\t" not in ent:
                 continue
             meta_b, path_b = ent.split(b"\t", 1)
-            rel = path_b.decode("utf-8", errors="replace").replace("\\", "/")
+            rel = os.fsdecode(path_b).replace("\\", "/")
             if _match_cleanroom(rel):
                 _refuse(f"staged index entry matched clean-room token: {rel!r}")
             parts = meta_b.decode("ascii", errors="replace").split()
@@ -6721,7 +6722,7 @@ def _git_changed_files(root_res: Path, base_ref: str = "origin/main", staged: bo
                 return [], r.stderr.decode("utf-8", errors="replace").strip()[:160]
             for p_b in r.stdout.split(b"\x00"):
                 if p_b:
-                    changed.add(p_b.decode("utf-8", errors="replace").replace("\\", "/"))
+                    changed.add(os.fsdecode(p_b).replace("\\", "/"))
         else:
             r1 = subprocess.run(
                 _git_cmd(root_res, ["diff", "--name-only", "-z", f"{base_ref}...HEAD"]),
@@ -6733,7 +6734,7 @@ def _git_changed_files(root_res: Path, base_ref: str = "origin/main", staged: bo
                 return [], f"git diff failed for base {base_ref!r}: {r1.stderr.decode('utf-8', errors='replace').strip()[:160]}"
             for p_b in r1.stdout.split(b"\x00"):
                 if p_b:
-                    changed.add(p_b.decode("utf-8", errors="replace").replace("\\", "/"))
+                    changed.add(os.fsdecode(p_b).replace("\\", "/"))
             r2 = subprocess.run(
                 _git_cmd(root_res, ["status", "--porcelain=v1", "-z", "-uall"]),
                 capture_output=True,
@@ -6748,7 +6749,7 @@ def _git_changed_files(root_res: Path, base_ref: str = "origin/main", staged: bo
                 ent = raw_parts[i]
                 i += 1
                 if len(ent) >= 4:
-                    rel = ent[3:].decode("utf-8", errors="replace").replace("\\", "/")
+                    rel = os.fsdecode(ent[3:]).replace("\\", "/")
                     changed.add(rel)
                     if ent[:1] in (b"R", b"C") and i < len(raw_parts):
                         i += 1
@@ -7009,6 +7010,11 @@ def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
     }
 
 
+def _markdown_text(text: str) -> str:
+    """Escape undecodable filesystem characters consistently for display, write and check."""
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
 def _render_diff_impact_markdown(res: dict) -> str:
     """Render compact, bounded Markdown PR diff-impact briefing suitable for $GITHUB_STEP_SUMMARY."""
     lines: list[str] = []
@@ -7072,7 +7078,7 @@ def _render_diff_impact_markdown(res: dict) -> str:
         lines.append("")
         lines.append(f"**Suggested verify command:** `{res['hz_test_command']}`")
     lines.append("")
-    return "\n".join(lines)
+    return _markdown_text("\n".join(lines))
 
 
 def _append_step_summary_safe(summary_path: Path, markdown: str) -> None:
@@ -8866,7 +8872,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(snap, indent=2, sort_keys=True))
         return 0
 
-    rendered = build_target_content(root_res, target_rel, snap, max_lines=max(40, args.max_lines))
+    rendered = _markdown_text(build_target_content(root_res, target_rel, snap, max_lines=max(40, args.max_lines)))
 
     if args.stdout or (not args.write and not args.check):
         sys.stdout.write(rendered)
