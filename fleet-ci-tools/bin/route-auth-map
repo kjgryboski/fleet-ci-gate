@@ -44,7 +44,7 @@ import time
 import uuid
 from pathlib import Path
 
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 GIT_ENV_STRIP = (
     "GIT_DIR",
@@ -98,6 +98,8 @@ AUTH_GUARDS = (
     "withAdminMutation",
     "withAdminRead",
     "getAdminSessionIdentity",
+    "getAuthenticatedUser",
+    "defineCronJob",
     "authorizeRulesExport",
     "verifyFirmStatementDkim",
     "verifyPlanFollow",
@@ -106,7 +108,12 @@ AUTH_GUARDS = (
     "runScopedQueueTask",
     "requireScannerWorker",
     "getVaultBaseAuth",
+    "getAuthContextWithBearer",
     "requireClassifierOwner",
+    "requireClassifierAdmin",
+    "verifyDesktopAuth",
+    "authenticateDesktopIngestAdapter",
+    "verifyGmailPushAuthorization",
     "requireTradovateSetupMutationGate",
     "requireTradovateSetupReadGate",
     "verifyVaultPasswordFactorToken",
@@ -131,6 +138,14 @@ CRON_OR_TOKEN_GUARDS = frozenset({
     "verifyWebhookSignature",
     "verifyFirmStatementDkim",
     "verifyPlanFollow",
+    "defineCronJob",
+    "workerAuth",
+    "verifyDesktopAuth",
+    "authenticateDesktopIngestAdapter",
+    "verifyGmailPushAuthorization",
+    "authority:cron_identity",
+    "authority:vault_token",
+    "defineApiRoute:queueTask",
     "defineApiRoute:auth=cron",
     "defineApiRoute:auth=webhook",
     "defineApiRoute:auth=token",
@@ -196,8 +211,15 @@ FUNC_PARAM_HDR_RE = re.compile(
 )
 PARAM_IDENT_RE = re.compile(r"^\s*(?:\.\.\.)?([A-Za-z_$][A-Za-z0-9_$]*)")
 STRIPE_WH_RE = re.compile(r"\bwebhooks\s*\.\s*constructEvent\b")
-RATE_LIMIT_CALL_RE = re.compile(r"\b(?:rateLimit|rateLimitedResponse|withRateLimitUnavailable|checkRateBudget|rateBudgetRefusal)\s*\(")
+RATE_LIMIT_CALL_RE = re.compile(r"\b(?:rateLimit|rateLimitedResponse|withRateLimit|withRateLimitUnavailable|checkRateBudget|rateBudgetRefusal)\s*\(")
 DEFINE_ROUTE_IDENT_RE = re.compile(r"\bdefineApiRoute\b")
+KJ_AUTHORITY_WRAPPER_RE = re.compile(r"\b(?:withRateLimit|withErrorHandler|declareRoute|withResearchProjectRoute)\b")
+SIBLING_IMPORT_RE = re.compile(
+    r"""import\s*\{([^}]+)\}\s*from\s*['"](\./[^/'"\s]+(?:\.[cm]?[jt]sx?)?)['"]"""
+)
+SIBLING_REEXPORT_RE = re.compile(
+    r"""export\s*\{([^}]+)\}\s*from\s*['"](\./[^/'"\s]+(?:\.[cm]?[jt]sx?)?)['"]"""
+)
 EXPORT_FN_RE = re.compile(r"\bexport\s+(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 EXPORT_CONST_RE = re.compile(r"\bexport\s+const\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=")
 EXPORT_BRACE_RE = re.compile(r"\bexport\s*\{([^}]+)\}")
@@ -337,8 +359,11 @@ def check_cleanroom(root: Path | None = None, raw_root: str | None = None, extra
         cwd = os.getcwd()
     except OSError:
         cwd = ""
+    cwd_path: Path | None = None
     if cwd:
         _check_path_cleanroom(cwd, "cwd")
+        cwd_path = Path(cwd)
+        _check_git_cleanroom(cwd_path)
     if root is not None:
         try:
             rr = str(root.resolve())
@@ -347,7 +372,12 @@ def check_cleanroom(root: Path | None = None, raw_root: str | None = None, extra
         hit = _match_cleanroom(rr)
         if hit:
             _refuse(f"resolved_root matched {hit!r}")
-        _check_git_cleanroom(root)
+        try:
+            same_as_cwd = cwd_path is not None and root.resolve() == cwd_path.resolve()
+        except OSError:
+            same_as_cwd = False
+        if not same_as_cwd:
+            _check_git_cleanroom(root)
 
 
 @dataclass(frozen=True, slots=True)
@@ -775,6 +805,24 @@ def _top_level_obj_fields(obj: str) -> dict[str, str]:
             break
         m = re.match(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*:", masked[i:])
         if not m:
+            m_meth = re.match(r"(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>{}()\n]*>)?\s*\(", masked[i:])
+            if m_meth:
+                mkey = m_meth.group(1)
+                popen = i + m_meth.end() - 1
+                pclose = _find_matching_delim(obj, popen, "(", ")", masked=masked)
+                if pclose != -1:
+                    bopen = _skip_return_type_to_body_brace(obj, pclose + 1, masked=masked)
+                    if bopen != -1:
+                        bclose = _find_matching_brace(obj, bopen, masked=masked)
+                        if bclose != -1:
+                            fields[mkey] = obj[i : bclose + 1].strip()
+                            i = bclose + 1
+                            continue
+            m_sh = re.match(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,|$)", masked[i:])
+            if m_sh:
+                fields[m_sh.group(1)] = m_sh.group(1)
+                i += m_sh.end()
+                continue
             # Skip unexpected token to next top-level comma
             depth = 0
             while i < n:
@@ -840,6 +888,9 @@ def _parse_define_api_route(code: str) -> list[dict]:
             raw = top.get(flag, "")
             if raw == "true":
                 spec[flag] = True
+        qt_raw = top.get("queueTask", "").strip()
+        if qt_raw and qt_raw not in ("false", "undefined", "null"):
+            spec["queueTask"] = True
         for rk in ("rateLimit", "rateBudget"):
             raw = top.get(rk, "")
             if not raw:
@@ -873,18 +924,131 @@ def _guards_from_define_specs(def_specs: list[dict]) -> list[str]:
             guards.append("defineApiRoute:ownerOrCpa")
         if sp.get("authenticatedOnly"):
             guards.append("defineApiRoute:authenticatedOnly")
+        if sp.get("queueTask"):
+            guards.append("defineApiRoute:queueTask")
     return list(dict.fromkeys(guards))
+
+
+def _split_top_level_csv(text: str) -> list[str]:
+    """Split comma-separated JS/TS args or array items at bracket/brace/paren depth 0 (string-aware)."""
+    parts: list[str] = []
+    masked = mask_ts_string_literals(text)
+    depth = 0
+    start = 0
+    for i, ch in enumerate(masked):
+        if ch in "{[(":
+            depth += 1
+        elif ch in "}])":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            seg = text[start:i].strip()
+            if seg:
+                parts.append(seg)
+            start = i + 1
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_kj_route_authority(code: str) -> list[str]:
+    """Parse declarative `{ authority: { accepts: [...] } }` from kj-brain route wrappers."""
+    if "authority" not in code or "accepts" not in code:
+        return []
+    masked = mask_ts_string_literals(code)
+    guards: list[str] = []
+    allowed_str_policies = {
+        "public",
+        "login_challenge",
+        "authenticated_session",
+        "privileged_session",
+        "cron_identity",
+        "vault_token",
+    }
+    for m in KJ_AUTHORITY_WRAPPER_RE.finditer(masked):
+        pos = _skip_ws(code, m.end())
+        if pos < len(code) and code[pos] == "<":
+            after_gen = _skip_ts_generics(code, pos)
+            if after_gen == pos:
+                continue
+            pos = _skip_ws(code, after_gen)
+        if pos >= len(code) or code[pos] != "(":
+            continue
+        pclose = _find_matching_delim(code, pos, "(", ")", masked=masked)
+        if pclose == -1:
+            continue
+        args_str = code[pos + 1 : pclose]
+        for arg in _split_top_level_csv(args_str):
+            a_trim = arg.strip()
+            if not a_trim.startswith("{"):
+                continue
+            bclose = _find_matching_brace(a_trim, 0)
+            if bclose == -1:
+                continue
+            top = _top_level_obj_fields(a_trim[1:bclose])
+            auth_raw = top.get("authority", "").strip()
+            if not auth_raw.startswith("{"):
+                continue
+            abclose = _find_matching_brace(auth_raw, 0)
+            if abclose == -1:
+                continue
+            auth_fields = _top_level_obj_fields(auth_raw[1:abclose])
+            acc_raw = auth_fields.get("accepts", "").strip()
+            if not acc_raw.startswith("["):
+                continue
+            aclose = _find_matching_delim(acc_raw, 0, "[", "]")
+            if aclose == -1:
+                continue
+            for item in _split_top_level_csv(acc_raw[1:aclose]):
+                it = item.strip()
+                sm = re.fullmatch(r"['\"]([A-Za-z0-9_:-]+)['\"]", it)
+                if sm:
+                    val = sm.group(1)
+                    if val in allowed_str_policies:
+                        guards.append(f"authority:{val}")
+                    continue
+                if it.startswith("{"):
+                    ibc = _find_matching_brace(it, 0)
+                    if ibc != -1:
+                        ifields = _top_level_obj_fields(it[1:ibc])
+                        if "scopedApiKey" in ifields:
+                            sval = ifields["scopedApiKey"].strip()
+                            ssm = re.fullmatch(r"['\"]([A-Za-z0-9_:.-]+)['\"]", sval)
+                            guards.append(
+                                f"authority:scopedApiKey:{ssm.group(1)}"
+                                if ssm
+                                else "authority:scopedApiKey"
+                            )
+    return list(dict.fromkeys(guards))
+
+
+def _is_cron_or_token_guard(g: str) -> bool:
+    return g in CRON_OR_TOKEN_GUARDS or g.startswith("authority:scopedApiKey")
 
 
 def _classify_guards(guards: list[str]) -> str:
     # Provenance tags (delegated:*) are never auth guards.
     real = [g for g in guards if not g.startswith("delegated:")]
-    if any(g in CRON_OR_TOKEN_GUARDS for g in real):
+    # Declarative kj-brain authority: if `"public"` is explicitly accepted (even alongside
+    # authenticated_session for optional-auth endpoints), unauthenticated callers are admitted.
+    if "authority:public" in real:
+        return "public-explicit"
+    has_authority_session = (
+        "authority:authenticated_session" in real or "authority:privileged_session" in real
+    )
+    # Classic non-authority cron/token guards retain precedence; authority token/scopedApiKey
+    # combined with authenticated_session classifies as session-rbac (both require auth).
+    if any(
+        _is_cron_or_token_guard(g)
+        and not (has_authority_session and g.startswith("authority:"))
+        for g in real
+    ):
         return "cron-or-token"
-    non_public = [g for g in real if g != "defineApiRoute:public"]
+    public_markers = {"defineApiRoute:public", "authority:public", "authority:login_challenge", "projectOptionsRoute", "projectMethodNotAllowedRoute"}
+    non_public = [g for g in real if g not in public_markers]
     if non_public:
         return "session-rbac"
-    if "defineApiRoute:public" in real:
+    if any(g in public_markers for g in real):
         return "public-explicit"
     return "public-or-unclassified"
 
@@ -904,10 +1068,18 @@ def _scan_direct_guards(raw_code: str) -> tuple[list[str], list[str], list[dict]
         guards.append("stripe.webhooks.constructEvent")
     if "getUser" in masked and AUTH_GET_USER_RE.search(masked):
         guards.append("auth.getUser")
+    if "workerAuth" in masked and re.search(r"\bworkerAuth\s*\(", masked):
+        guards.append("workerAuth")
     def_specs = _parse_define_api_route(raw_code)
     for g in _guards_from_define_specs(def_specs):
         if g not in guards:
             guards.append(g)
+    for g in _parse_kj_route_authority(raw_code):
+        if g not in guards:
+            guards.append(g)
+    for stub in ("projectOptionsRoute", "projectMethodNotAllowedRoute"):
+        if re.search(rf"\b{stub}\s*\(", masked) and stub not in guards:
+            guards.append(stub)
     return list(dict.fromkeys(guards)), list(dict.fromkeys(origin_guards)), def_specs
 
 
@@ -1757,6 +1929,7 @@ def _collect_free_helper_refs(
     *,
     skip_outer_decl: bool = False,
     exclude_name: str | None = None,
+    member_refs_out: set[tuple[str, str]] | None = None,
 ) -> set[str]:
     """Resolve free identifier references to `helper_names` using a lexical scope stack over tokens."""
     if not helper_names:
@@ -1782,7 +1955,7 @@ def _collect_free_helper_refs(
         j = 0
         if toks[j].kind == "ID" and toks[j].text == "export":
             j += 1
-        if j < n and toks[j].kind == "ID" and toks[j].text == "const":
+        if j < n and toks[j].kind == "ID" and toks[j].text in ("const", "let", "var"):
             j += 1
             if j < n and toks[j].kind == "ID":
                 j += 1
@@ -1793,21 +1966,29 @@ def _collect_free_helper_refs(
         else:
             if j < n and toks[j].kind == "ID" and toks[j].text == "async":
                 j += 1
-            if j < n and toks[j].kind == "ID" and toks[j].text == "function":
+            is_fn_kw = j < n and toks[j].kind == "ID" and toks[j].text == "function"
+            if is_fn_kw:
                 j += 1
                 if j < n and toks[j].kind == "ID":
                     j += 1
+            elif j < n and toks[j].kind == "ID" and j + 1 < n and toks[j + 1].kind == "OP" and toks[j + 1].text in ("(", "<"):
+                # Object-literal method shorthand: `async DELETE(req) { ... }`
+                j += 1
+                is_fn_kw = True
+            if is_fn_kw:
+                cand_params: set[str] = set()
                 if j < n and toks[j].kind == "OP" and toks[j].text == "<":
                     k = _skip_tok_type_annotation(toks, j + 1, frozenset({"("}))
                     j = k
                 if j < n and toks[j].kind == "OP" and toks[j].text == "(":
                     cidx = _find_matching_tok(toks, j, "(", ")")
                     if cidx != -1:
-                        pending_params.update(_extract_tok_binding_names(toks, j + 1, cidx))
+                        cand_params = _extract_tok_binding_names(toks, j + 1, cidx)
                         j = cidx + 1
                 if j < n and toks[j].kind == "OP" and toks[j].text == ":":
                     j = _find_fn_body_brace(toks, j, n)
                 if j < n and toks[j].kind == "OP" and toks[j].text == "{":
+                    pending_params.update(cand_params)
                     pending_fn_body = True
                     i = j
 
@@ -1961,6 +2142,15 @@ def _collect_free_helper_refs(
             )
             if not is_prop and not is_obj_key and t.text in helper_names and not is_shadowed(t.text):
                 free_refs.add(t.text)
+                if (
+                    member_refs_out is not None
+                    and next_t is not None
+                    and next_t.kind == "OP"
+                    and next_t.text in (".", "?.")
+                    and i + 2 < n
+                    and toks[i + 2].kind == "ID"
+                ):
+                    member_refs_out.add((t.text, toks[i + 2].text))
         i += 1
     return free_refs
 
@@ -2144,6 +2334,61 @@ def _extract_delegations(rel: str, code: str, methods: list[str]) -> dict[str, t
     return delegations
 
 
+def _extract_sibling_delegations(rel: str, code: str, methods: list[str]) -> dict[str, tuple[str, str]]:
+    """Map exported HTTP method -> (same-dir sibling stem, symbol) e.g. `export const GET = job.GET;`."""
+    sib_aliases: dict[str, tuple[str, str]] = {}
+    imp_matches = list(SIBLING_IMPORT_RE.finditer(code))
+    reexp_matches = list(SIBLING_REEXPORT_RE.finditer(code))
+    if not imp_matches and not reexp_matches:
+        return {}
+    masked_code = mask_ts_string_literals(code)
+    for m in imp_matches:
+        if masked_code[m.start() : m.start() + 6] != "import":
+            continue
+        target = _resolve_relative_route(rel, m.group(2))
+        if not target or target.endswith("/route") or target == "route":
+            continue
+        for item in m.group(1).split(","):
+            tok = item.strip()
+            if not tok or tok.startswith("type "):
+                continue
+            if " as " in tok:
+                orig, local = [x.strip() for x in tok.split(" as ", 1)]
+            else:
+                orig = local = tok
+            sib_aliases[local] = (target, orig)
+    delegations: dict[str, tuple[str, str]] = {}
+    for m in reexp_matches:
+        if masked_code[m.start() : m.start() + 6] != "export":
+            continue
+        target = _resolve_relative_route(rel, m.group(2))
+        if not target or target.endswith("/route") or target == "route":
+            continue
+        for item in m.group(1).split(","):
+            tok = item.strip()
+            if not tok or tok.startswith("type "):
+                continue
+            if " as " in tok:
+                orig, exp_name = [x.strip() for x in tok.split(" as ", 1)]
+            else:
+                orig = exp_name = tok
+            if exp_name in HTTP_METHODS:
+                delegations[exp_name] = (target, orig)
+    for method in methods:
+        if method in delegations:
+            continue
+        dm = re.search(
+            rf"\bexport\s+const\s+{method}\s*(?::[^=\n]+)?=\s*([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\s*(?:;|$)",
+            masked_code,
+            re.M,
+        )
+        if dm and dm.group(1) in sib_aliases:
+            t_stem, orig_sym = sib_aliases[dm.group(1)]
+            prop = dm.group(2)
+            delegations[method] = (t_stem, f"{orig_sym}.{prop}" if prop else orig_sym)
+    return delegations
+
+
 def _route_url_from_rel(rel: str) -> str:
     p = rel.replace("\\", "/")
     idx = p.find("/api/")
@@ -2186,6 +2431,7 @@ def analyze_file(rel: str, src: str, is_api_route: bool) -> dict | None:
     methods = [m for m in HTTP_METHODS if m in exports] if is_api_route else []
     export_bindings = _extract_named_export_bindings(masked_body) if is_api_route else {}
     delegations = _extract_delegations(rel, code, methods) if is_api_route else {}
+    sib_delegations = _extract_sibling_delegations(rel, code, methods) if is_api_route else {}
     if delegations:
         delegations = {m: (t, tm) for m, (t, tm) in delegations.items() if not _match_cleanroom(t)}
 
@@ -2429,7 +2675,468 @@ def analyze_file(rel: str, src: str, is_api_route: bool) -> dict | None:
     if delegations:
         rec["_delegations"] = {m: [t, tm] for m, (t, tm) in delegations.items()}
         rec["delegates_to"] = sorted({t for t, _ in delegations.values()})
+    if sib_delegations:
+        safe_sibs = {m: [t, sym] for m, (t, sym) in sib_delegations.items() if not _match_cleanroom(t)}
+        if safe_sibs:
+            rec["_sibling_delegations"] = safe_sibs
     return rec
+
+
+def _find_top_level_assign_eq(decl_blk: str) -> int:
+    """Return index of the top-level initializer `=` in a `const name[: Type] = expr` declaration.
+
+    Skips nested `()`, `[]`, `{}`, `<>` (type annotations containing `=>`), handles compact
+    generic annotations such as `Record<string, (r: Request) => Promise<Response>>= { ... }`,
+    and never matches `=>`, `==`, `===`, `!=`, `<=`, or `>=`. Returns -1 if none found.
+    """
+    masked = mask_ts_string_literals(decl_blk)
+    depth = 0
+    angle = 0
+    just_closed_angle = False
+    i = 0
+    n = len(masked)
+    while i < n:
+        ch = masked[i]
+        if ch in "([{":
+            depth += 1
+            just_closed_angle = False
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            just_closed_angle = False
+        elif ch == "<" and depth == 0:
+            angle += 1
+            just_closed_angle = False
+        elif ch == ">" and depth == 0:
+            if i > 0 and masked[i - 1] == "=":
+                just_closed_angle = False  # part of `=>` inside type annotation
+            elif angle > 0:
+                angle -= 1
+                just_closed_angle = (angle == 0)
+            else:
+                just_closed_angle = False
+        elif ch == "=" and depth == 0 and angle == 0:
+            prev_ch = masked[i - 1] if i > 0 else ""
+            next_ch = masked[i + 1] if i + 1 < n else ""
+            if next_ch not in (">", "=") and (prev_ch not in ("!", "<", ">", "=") or just_closed_angle):
+                return i
+            just_closed_angle = False
+        else:
+            just_closed_angle = False
+        i += 1
+    return -1
+
+
+def _extract_sibling_binding_analysis(sib_src: str, sym_label: str) -> tuple[list[str], bool, str]:
+    """Extract guards and reachable source strictly from the binding named by `sym_label` + its transitive helpers.
+
+    Parses ALL top-level declarations uniformly (exported OR local `function`, `const`, `let`, `var`),
+    so local plain objects (`const shared = { ... }`), local alias chains (`const alias = shared`),
+    and compact typed handler maps (`Record<...> = { ... }` / `Record<...>>= { ... }`) are all resolved
+    with strict per-property isolation. Returns `(guards, resolved, reachable_src)`.
+    """
+    code = strip_ts_comments(sib_src)
+    body_code = IMPORT_STMT_RE.sub("", code)
+    masked_body, toks, tok_starts = tokenize_ts_masked(body_code)
+    if "." in sym_label:
+        base_sym, prop_name = [x.strip() for x in sym_label.split(".", 1)]
+    else:
+        base_sym, prop_name = sym_label.strip(), ""
+    if not base_sym:
+        return [], False, ""
+
+    helpers = _extract_local_helpers(body_code, masked_body=masked_body, tokens=toks, token_starts=tok_starts)
+    decl_blocks: dict[str, str] = {}
+    decl_head_re = re.compile(
+        r"(?m)^[ \t]*(?:export\s+)?(?:(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\b|(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b)"
+    )
+    # Keep ONLY top-level (brace_depth == 0) declarations via a single O(N) linear scan of masked_body.
+    raw_matches = list(decl_head_re.finditer(masked_body))
+    top_matches: list[re.Match[str]] = []
+    scan_pos = 0
+    b_depth = 0
+    for m in raw_matches:
+        mstart = m.start()
+        while scan_pos < mstart:
+            c = masked_body[scan_pos]
+            if c == "{":
+                b_depth += 1
+            elif c == "}":
+                b_depth = max(0, b_depth - 1)
+            scan_pos += 1
+        if b_depth == 0:
+            top_matches.append(m)
+
+    for i, m in enumerate(top_matches):
+        name = m.group(1) or m.group(2)
+        start = m.start()
+        next_start = top_matches[i + 1].start() if i + 1 < len(top_matches) else len(body_code)
+        if m.group(1):
+            popen = masked_body.find("(", m.end() - 1)
+            if popen != -1 and popen < next_start:
+                pclose = _find_matching_delim(body_code, popen, "(", ")", masked=masked_body)
+                if pclose != -1:
+                    bopen = _skip_return_type_to_body_brace(body_code, pclose + 1, masked=masked_body)
+                    if bopen != -1 and bopen < next_start:
+                        bclose = _find_matching_brace(body_code, bopen, masked=masked_body)
+                        if bclose != -1:
+                            decl_blocks[name] = body_code[start : bclose + 1]
+                            continue
+        else:
+            slice_seg = body_code[start:next_start]
+            eq_rel = _find_top_level_assign_eq(slice_seg)
+            if eq_rel != -1:
+                rhs = _skip_ws(body_code, start + eq_rel + 1)
+                if rhs < next_start:
+                    end = _scan_expr_end_tokens(toks, tok_starts, rhs, next_start)
+                    decl_blocks[name] = body_code[start:end]
+                    continue
+        decl_blocks[name] = body_code[start:next_start]
+
+    all_bindings = {**helpers, **decl_blocks}
+    export_bindings = _extract_named_export_bindings(body_code)
+    if base_sym not in all_bindings and base_sym in export_bindings:
+        base_sym = export_bindings[base_sym]
+    if base_sym not in all_bindings:
+        return [], False, ""
+
+    def _strip_top_level_type_assertion(expr: str) -> str:
+        """Strip trailing top-level `as <Type>` / `satisfies <Type>` from an expression without touching nested code."""
+        m_expr = mask_ts_string_literals(expr)
+        depth = 0
+        angle = 0
+        i_e = 0
+        n_e = len(m_expr)
+        while i_e < n_e:
+            ch = m_expr[i_e]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif ch == "<" and depth == 0:
+                angle += 1
+            elif ch == ">" and depth == 0:
+                if i_e > 0 and m_expr[i_e - 1] == "=":
+                    pass
+                elif angle > 0:
+                    angle -= 1
+            elif depth == 0 and angle == 0 and ch in ("a", "s"):
+                prev_ok = i_e == 0 or not (m_expr[i_e - 1].isalnum() or m_expr[i_e - 1] in ("_", "$", "."))
+                if prev_ok:
+                    for kw in ("satisfies", "as"):
+                        kw_end = i_e + len(kw)
+                        if m_expr[i_e:kw_end] == kw and (kw_end >= n_e or not (m_expr[kw_end].isalnum() or m_expr[kw_end] in ("_", "$"))):
+                            return expr[:i_e].strip()
+            i_e += 1
+        return expr
+
+    def _unwrap_transparent_rhs(expr: str) -> str:
+        """Unwrap parenthesized expressions, `as ...` / `satisfies ...` assertions, and `Object.freeze(...)`."""
+        cur = expr.strip().rstrip(";").strip()
+        for _ in range(8):
+            prev = cur
+            cur = _strip_top_level_type_assertion(cur).strip().rstrip(";").strip()
+            if cur.startswith("("):
+                c_end = _find_matching_delim(cur, 0, "(", ")")
+                if c_end == len(cur) - 1:
+                    cur = cur[1:-1].strip()
+                    continue
+            m_fr = re.match(r"^Object\.freeze\b", cur)
+            if m_fr:
+                m_cur = mask_ts_string_literals(cur)
+                pos_fr = _skip_ws(m_cur, m_fr.end())
+                if pos_fr < len(m_cur) and m_cur[pos_fr] == "<":
+                    after_g = _skip_balanced_generic(m_cur, pos_fr)
+                    if after_g != -1:
+                        pos_fr = _skip_ws(m_cur, after_g)
+                if pos_fr < len(m_cur) and m_cur[pos_fr] == "(":
+                    c_end = _find_matching_delim(cur, pos_fr, "(", ")", masked=m_cur)
+                    if c_end == len(cur) - 1:
+                        inner_arg = cur[pos_fr + 1 : c_end].strip()
+                        if inner_arg.endswith(","):
+                            inner_arg = inner_arg[:-1].strip()
+                        cur = inner_arg
+                        continue
+            if cur == prev:
+                break
+        return cur
+
+    # Classify each binding's RHS: direct/wrapped plain object literal `{ ... }` vs simple identifier alias `const a = b`
+    plain_obj_fields: dict[str, dict[str, str]] = {}
+    alias_target: dict[str, str] = {}
+    for bname, btxt in all_bindings.items():
+        eq_idx = _find_top_level_assign_eq(btxt)
+        if eq_idx == -1:
+            continue
+        rhs_pos = _skip_ws(btxt, eq_idx + 1)
+        if rhs_pos >= len(btxt):
+            continue
+        rhs_unwrapped = _unwrap_transparent_rhs(btxt[rhs_pos:])
+        if rhs_unwrapped.startswith("{"):
+            bclose = _find_matching_brace(rhs_unwrapped, 0)
+            if bclose != -1 and not rhs_unwrapped[bclose + 1 :].strip():
+                plain_obj_fields[bname] = _top_level_obj_fields(rhs_unwrapped[1:bclose])
+        elif re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", rhs_unwrapped) and rhs_unwrapped in all_bindings:
+            alias_target[bname] = rhs_unwrapped
+
+    def _resolve_alias_root(name: str) -> str:
+        cur = name
+        visited_a: set[str] = set()
+        while cur in alias_target and cur not in visited_a:
+            visited_a.add(cur)
+            cur = alias_target[cur]
+        return cur
+
+    # Any binding that IS a plain object literal OR aliases one must NEVER be enqueued whole!
+    plain_obj_or_alias: set[str] = {
+        b for b in all_bindings if _resolve_alias_root(b) in plain_obj_fields
+    }
+
+    def _resolve_binding_entry(name: str, prop: str) -> tuple[str, bool]:
+        root_b = _resolve_alias_root(name)
+        if root_b in plain_obj_fields:
+            if not prop:
+                return "", False
+            fields = plain_obj_fields[root_b]
+            if prop in fields:
+                return fields[prop], True
+            return "", False
+        return all_bindings[root_b], True
+
+    entry_blk, ok_entry = _resolve_binding_entry(base_sym, prop_name)
+    if not ok_entry:
+        return [], True, ""
+
+    guards: list[str] = []
+    seen_pairs: set[tuple[str, str]] = {(_resolve_alias_root(base_sym), prop_name)}
+    queue: list[str] = [entry_blk]
+    reachable_blks: list[str] = []
+    all_names = set(all_bindings.keys())
+    outer_decl_re = re.compile(
+        r"^\s*(?:export\s+)?(?:(?:async\s+)?function\b|(?:const|let|var)\b|(?:async\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*(?:<[^>{}()\n]*>)?\s*\()"
+    )
+    while queue:
+        blk = queue.pop(0)
+        reachable_blks.append(blk)
+        g_list, _, _ = _scan_direct_guards(blk)
+        for g in g_list:
+            if g not in guards:
+                guards.append(g)
+        member_refs: set[tuple[str, str]] = set()
+        skip_outer = bool(outer_decl_re.match(blk))
+        refs = _collect_free_helper_refs(
+            blk,
+            all_names,
+            skip_outer_decl=skip_outer,
+            member_refs_out=member_refs,
+        )
+        for obj_name, sub_prop in sorted(member_refs):
+            if obj_name in plain_obj_or_alias:
+                root_obj = _resolve_alias_root(obj_name)
+                pk = (root_obj, sub_prop)
+                if pk not in seen_pairs:
+                    seen_pairs.add(pk)
+                    sub_blk, ok_p = _resolve_binding_entry(root_obj, sub_prop)
+                    if ok_p and sub_blk:
+                        queue.append(sub_blk)
+        for ref_name in sorted(refs):
+            if ref_name in plain_obj_or_alias:
+                continue
+            root_ref = _resolve_alias_root(ref_name)
+            pk = (root_ref, "")
+            if pk not in seen_pairs and root_ref in all_bindings:
+                seen_pairs.add(pk)
+                queue.append(all_bindings[root_ref])
+    # Preserve original source declaration order across all reachable blocks so module-level schema
+    # bindings (`const db = sb.schema(...)`) always precede transitive helpers and entry blocks!
+    def _orig_pos(b: str) -> int:
+        idx = body_code.find(b)
+        return idx if idx != -1 else len(body_code)
+
+    ordered_blks = [b for _, b in sorted(enumerate(reachable_blks), key=lambda pair: (_orig_pos(pair[1]), pair[0]))]
+    return guards, True, "\n\n".join(ordered_blks)
+
+
+def _extract_sibling_binding_guards(sib_src: str, sym_label: str) -> tuple[list[str], bool]:
+    """Compatibility wrapper returning `(guards, resolved)` for a sibling binding."""
+    guards, ok, _ = _extract_sibling_binding_analysis(sib_src, sym_label)
+    return guards, ok
+
+
+def _extract_reachable_import_specs(sib_src: str, reachable_src: str) -> list[str]:
+    """Return import module specifiers in `sib_src` whose imported bindings are referenced in `reachable_src`."""
+    code = strip_ts_comments(sib_src)
+    masked_reach = mask_ts_string_literals(strip_ts_comments(reachable_src))
+    reach_idents = set(re.findall(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b", masked_reach))
+    specs: list[str] = []
+    # 1. `import <clause> from "spec"` (skip `import type ...`)
+    imp_from_re = re.compile(r"(?ms)^\s*import\s+(?!type\b)([^;]+?)\s+from\s+['\"]([^'\"]+)['\"]")
+    for m in imp_from_re.finditer(code):
+        clause = m.group(1).strip()
+        spec = m.group(2).strip()
+        if not spec or _match_cleanroom(spec):
+            continue
+        local_names: set[str] = set()
+        # Handle `{ a, b as c, type T }`
+        bm = re.search(r"\{([^}]*)\}", clause)
+        if bm:
+            for item in bm.group(1).split(","):
+                tok = item.strip()
+                if not tok or tok.startswith("type "):
+                    continue
+                if " as " in tok:
+                    local_names.add(tok.split(" as ", 1)[1].strip())
+                else:
+                    local_names.add(tok)
+            clause = clause[: bm.start()] + " " + clause[bm.end() :]
+        # Handle `* as ns`
+        nsm = re.search(r"\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)", clause)
+        if nsm:
+            local_names.add(nsm.group(1))
+            clause = clause[: nsm.start()] + " " + clause[nsm.end() :]
+        # Handle default import identifier
+        for dm in re.finditer(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b", clause):
+            local_names.add(dm.group(1))
+        if local_names & reach_idents:
+            if spec not in specs:
+                specs.append(spec)
+    # 2. Side-effect `import "spec"`
+    for m in re.finditer(r"(?m)^\s*import\s+['\"]([^'\"]+)['\"]", code):
+        spec = m.group(1).strip()
+        if spec and not _match_cleanroom(spec) and spec not in specs:
+            specs.append(spec)
+    # 3. Dynamic `import("spec")` / `require("spec")` inside reachable_src
+    for m in re.finditer(r"\b(?:import|require)\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", strip_ts_comments(reachable_src)):
+        spec = m.group(1).strip()
+        if spec and not _match_cleanroom(spec) and spec not in specs:
+            specs.append(spec)
+    return sorted(specs)
+
+
+def _resolve_sibling_delegations(
+    entries: list[dict],
+    api_siblings_by_stem: dict[str, tuple[str, str]],
+) -> None:
+    """Resolve same-directory sibling helper delegations (e.g. `export const GET = job.GET` -> `./job.ts`).
+
+    Strictly preserves per-method isolation for BOTH auth guards AND metadata (service-role,
+    rate-limit, db_clients, rpcs, tables): unrelated sibling exports in the same file never leak
+    guards or SQL/client metadata into the delegated route.
+    """
+    sib_cache: dict[str, dict | None] = {}
+    for e in entries:
+        sdelegs = e.pop("_sibling_delegations", None)
+        if not sdelegs or e["kind"] != "api-route":
+            continue
+        provenance: list[str] = list(e.get("delegated_from", []))
+        reach_imps_by_stem: dict[str, set[str]] = {}
+        unresolved_stems: set[str] = set()
+        changed = False
+        for method, (target_stem, sym_label) in sdelegs.items():
+            sib = api_siblings_by_stem.get(target_stem)
+            if not sib:
+                continue
+            sib_rel, sib_src = sib
+            if target_stem not in sib_cache:
+                sib_cache[target_stem] = analyze_file(sib_rel, sib_src, is_api_route=True)
+            srec = sib_cache[target_stem]
+            if not srec:
+                continue
+            prov_tag = f"{target_stem}:{sym_label}"
+            if prov_tag not in provenance:
+                provenance.append(prov_tag)
+
+            b_guards, b_resolved, reachable_src = _extract_sibling_binding_analysis(sib_src, sym_label)
+            cur_ma = e.get("method_auth", {}).get(method)
+            if cur_ma is None or cur_ma.get("auth_class") in ("public-or-unclassified", "delegated"):
+                s_ma_map = srec.get("method_auth", {})
+                # 1. Prefer alias-aware top-level binding analysis whenever resolved; fall back to sibling method_auth.
+                if b_resolved:
+                    s_guards = [g for g in b_guards if not g.startswith("delegated:")]
+                elif sym_label in HTTP_METHODS and sym_label in s_ma_map:
+                    s_guards = [g for g in s_ma_map[sym_label].get("auth_guards", []) if not g.startswith("delegated:")]
+                else:
+                    s_guards = []
+                new_cls = _classify_guards(s_guards)
+                prev_ma = e.get("method_auth", {}).get(method)
+                if prev_ma is None or prev_ma.get("auth_class") != new_cls or prev_ma.get("auth_guards") != s_guards:
+                    e.setdefault("method_auth", {})[method] = {
+                        "auth_class": new_cls,
+                        "auth_guards": s_guards,
+                    }
+                    changed = True
+                for g in s_guards:
+                    if g not in e["auth_guards"]:
+                        e["auth_guards"].append(g)
+                        changed = True
+
+            # Scope metadata + downstream import reachability strictly to reachable blocks when resolved!
+            if b_resolved:
+                reach_imps_by_stem.setdefault(target_stem, set()).update(
+                    _extract_reachable_import_specs(sib_src, reachable_src)
+                )
+                meta_rec = analyze_file(sib_rel, reachable_src, is_api_route=True) if reachable_src.strip() else None
+            else:
+                unresolved_stems.add(target_stem)
+                meta_rec = None
+
+            if meta_rec:
+                if meta_rec.get("uses_service_role") and not e["uses_service_role"]:
+                    e["uses_service_role"] = True
+                    changed = True
+                if meta_rec.get("rate_limited") and not e["rate_limited"]:
+                    e["rate_limited"] = True
+                    changed = True
+                for c in meta_rec.get("db_clients", []):
+                    if c not in e.setdefault("db_clients", []):
+                        e["db_clients"].append(c)
+                        changed = True
+                for r in meta_rec.get("rpcs", []):
+                    if r not in e["rpcs"]:
+                        e["rpcs"].append(r)
+                        changed = True
+                for t in meta_rec.get("tables", []):
+                    if t not in e["tables"]:
+                        e["tables"].append(t)
+                        changed = True
+        if provenance:
+            e["delegated_from"] = provenance
+        safe_reach_map = {
+            st: sorted(sps)
+            for st, sps in reach_imps_by_stem.items()
+            if st not in unresolved_stems
+        }
+        if safe_reach_map:
+            e["delegated_reachable_imports"] = safe_reach_map
+        if changed:
+            e["rpcs"] = sorted(set(e["rpcs"]))
+            e["tables"] = sorted(set(e["tables"]))
+            if "db_clients" in e:
+                e["db_clients"] = sorted(set(e["db_clients"]))
+            methods = e["methods"]
+            if methods and e.get("method_auth"):
+                classes = {
+                    e["method_auth"].get(m, {}).get("auth_class", "public-or-unclassified")
+                    for m in methods
+                }
+                if "cron-or-token" in classes:
+                    e["auth_class"] = "cron-or-token"
+                elif "session-rbac" in classes:
+                    e["auth_class"] = "session-rbac"
+                elif "public-explicit" in classes:
+                    e["auth_class"] = "public-explicit"
+                else:
+                    e["auth_class"] = "public-or-unclassified"
+                resolved_non_del = [m for m in methods if e["method_auth"].get(m, {}).get("auth_class") != "delegated"]
+                if len(resolved_non_del) >= 2:
+                    unguarded = [
+                        m for m in resolved_non_del
+                        if e["method_auth"].get(m, {}).get("auth_class") == "public-or-unclassified"
+                    ]
+                    e["unguarded_methods"] = unguarded
+                    e["has_unguarded_method"] = bool(unguarded) and len(unguarded) < len(resolved_non_del)
+                else:
+                    e["unguarded_methods"] = []
+                    e["has_unguarded_method"] = False
 
 
 def _resolve_delegations(entries: list[dict]) -> None:
@@ -2919,6 +3626,7 @@ def _load_or_build(root: Path, force_rebuild: bool = False, no_cache: bool = Fal
                 os.close(cfd)
 
     entries: list[dict] = []
+    api_siblings_by_stem: dict[str, tuple[str, str]] = {}
     read_errors: list[dict] = list(disc_errors) + list(fp_errors)
     for rel, fp_path, is_api in candidates:
         try:
@@ -2926,10 +3634,14 @@ def _load_or_build(root: Path, force_rebuild: bool = False, no_cache: bool = Fal
         except OSError as exc:
             read_errors.append({"file": rel, "error": str(exc)})
             continue
+        if not is_api and (rel.startswith("src/app/api/") or rel.startswith("app/api/")):
+            stem = re.sub(r"\.[cm]?[jt]sx?$", "", rel)
+            api_siblings_by_stem[stem] = (rel, src)
         rec = analyze_file(rel, src, is_api_route=is_api)
         if rec is not None:
             entries.append(rec)
 
+    _resolve_sibling_delegations(entries, api_siblings_by_stem)
     _resolve_delegations(entries)
     entries.sort(key=lambda r: (0 if r["kind"] == "api-route" else 1, r["route"], r["file"]))
     incomplete = bool(read_errors)

@@ -1280,5 +1280,555 @@ export async function GET(req: Request) {
             by_r = {x["route"]: x for x in json.loads(r2.stdout)["items"]}
             self.assertEqual(by_r["/api/arrow-alias"]["tables"], ["archive.orders"])
 
+
+    def test_v22_kj_brain_authority_wrappers_and_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-kj"
+            # 1. authenticated_session via withRateLimit
+            f1 = root / "src/app/api/auth/2fa/status/route.ts"
+            f1.parent.mkdir(parents=True, exist_ok=True)
+            f1.write_text(
+                'import { withRateLimit } from "@/lib/api-handler";\n'
+                'export const GET = withRateLimit("settings", async () => Response.json({}), {\n'
+                '  authority: { accepts: ["authenticated_session"] },\n'
+                '});\n',
+                encoding="utf-8",
+            )
+            # 2. public + authenticated_session -> public-explicit (unauthenticated callers admitted!)
+            f2 = root / "src/app/api/health/route.ts"
+            f2.parent.mkdir(parents=True, exist_ok=True)
+            f2.write_text(
+                'import { withRateLimit } from "@/lib/api-handler";\n'
+                'export const GET = withRateLimit("health", async () => Response.json({}), {\n'
+                '  authority: { accepts: ["authenticated_session", "public"] },\n'
+                '});\n',
+                encoding="utf-8",
+            )
+            # 3. cron_identity -> cron-or-token
+            f3 = root / "src/app/api/cron/tick/route.ts"
+            f3.parent.mkdir(parents=True, exist_ok=True)
+            f3.write_text(
+                'import { withErrorHandler } from "@/lib/api-handler";\n'
+                'export const POST = withErrorHandler(async () => Response.json({}), {\n'
+                '  authority: { accepts: ["cron_identity"] },\n'
+                '});\n',
+                encoding="utf-8",
+            )
+            # 4. session + scopedApiKey -> session-rbac
+            f4 = root / "src/app/api/search/route.ts"
+            f4.parent.mkdir(parents=True, exist_ok=True)
+            f4.write_text(
+                'import { withRateLimit } from "@/lib/api-handler";\n'
+                'export const GET = withRateLimit("search", async () => Response.json({}), {\n'
+                '  authority: { accepts: ["authenticated_session", { scopedApiKey: "vault:search" }] },\n'
+                '});\n',
+                encoding="utf-8",
+            )
+            # 5. withResearchProjectRoute + projectOptionsRoute / projectMethodNotAllowedRoute -> session-rbac, no fake unguarded
+            f5 = root / "src/app/api/research-projects/route.ts"
+            f5.parent.mkdir(parents=True, exist_ok=True)
+            f5.write_text(
+                'import { withResearchProjectRoute, projectOptionsRoute, projectMethodNotAllowedRoute } from "./route-helpers";\n'
+                'export const OPTIONS = projectOptionsRoute(["GET"]);\n'
+                'export const DELETE = projectMethodNotAllowedRoute(["GET"]);\n'
+                'export const GET = withResearchProjectRoute("rp", async () => Response.json({}), {\n'
+                '  authority: { accepts: ["authenticated_session"] },\n'
+                '});\n',
+                encoding="utf-8",
+            )
+            # 6. pure scopedApiKey without session -> cron-or-token
+            f6 = root / "src/app/api/machine/route.ts"
+            f6.parent.mkdir(parents=True, exist_ok=True)
+            f6.write_text(
+                'import { declareRoute } from "@/lib/api-handler";\n'
+                'export const POST = declareRoute(async () => Response.json({}), {\n'
+                '  authority: { accepts: [{ scopedApiKey: "ingest:write" }] },\n'
+                '});\n',
+                encoding="utf-8",
+            )
+            r = self._run("audit", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            by_r = {x["route"]: x for x in json.loads(r.stdout)["items"]}
+            self.assertEqual(by_r["/api/auth/2fa/status"]["auth_class"], "session-rbac")
+            self.assertTrue(by_r["/api/auth/2fa/status"]["rate_limited"])
+            self.assertEqual(by_r["/api/health"]["auth_class"], "public-explicit")
+            self.assertEqual(by_r["/api/cron/tick"]["auth_class"], "cron-or-token")
+            self.assertEqual(by_r["/api/search"]["auth_class"], "session-rbac")
+            self.assertEqual(by_r["/api/research-projects"]["auth_class"], "session-rbac")
+            self.assertFalse(by_r["/api/research-projects"]["has_unguarded_method"])
+            self.assertEqual(by_r["/api/machine"]["auth_class"], "cron-or-token")
+
+    def test_v22_propvault_and_vaultdash_guards_plus_sibling_delegation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-pv-vd"
+            # 1. PropVault getAuthenticatedUser
+            f1 = root / "src/app/api/account/route.ts"
+            f1.parent.mkdir(parents=True, exist_ok=True)
+            f1.write_text(
+                'import { getAuthenticatedUser } from "@/lib/supabase/session-user";\n'
+                'export async function GET() { const { user } = await getAuthenticatedUser(sb); return Response.json({ user }); }\n',
+                encoding="utf-8",
+            )
+            # 2. PropVault sibling `./job.ts` delegation (`export const GET = job.GET;`)
+            jdir = root / "src/app/api/cron/blog"
+            jdir.mkdir(parents=True, exist_ok=True)
+            (jdir / "job.ts").write_text(
+                'import { defineCronJob } from "@/lib/cron/durable-cron-runner";\n'
+                'import { createAdminSupabase } from "@/lib/supabase/server";\n'
+                'export const job = defineCronJob({ name: "blog", run: async () => {\n'
+                '  const sb = createAdminSupabase();\n'
+                '  await sb.from("blog_posts").select("*");\n'
+                '} });\n',
+                encoding="utf-8",
+            )
+            (jdir / "route.ts").write_text(
+                'import { job } from "./job";\n'
+                'export const GET = job.GET;\n',
+                encoding="utf-8",
+            )
+            # 3. VaultDash workerAuth, getAuthContextWithBearer, queueTask
+            f3 = root / "src/app/api/worker/claim/route.ts"
+            f3.parent.mkdir(parents=True, exist_ok=True)
+            f3.write_text(
+                'export async function POST(req: Request) { const a = await workerAuth(req); return Response.json({ a }); }\n',
+                encoding="utf-8",
+            )
+            f4 = root / "src/app/api/auth/ticket/route.ts"
+            f4.parent.mkdir(parents=True, exist_ok=True)
+            f4.write_text(
+                'export async function POST(req: Request) { const a = await getAuthContextWithBearer(req, sb); return Response.json({ a }); }\n',
+                encoding="utf-8",
+            )
+            f5 = root / "src/app/api/tasks/backfill/route.ts"
+            f5.parent.mkdir(parents=True, exist_ok=True)
+            f5.write_text(
+                'import { defineApiRoute } from "@/lib/http/define-api-route";\n'
+                'export const POST = defineApiRoute<Payload>({ tag: "t", queueTask: { taskName: "bf" } }, async () => Response.json({}));\n',
+                encoding="utf-8",
+            )
+            r = self._run("audit", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            by_r = {x["route"]: x for x in json.loads(r.stdout)["items"]}
+            self.assertEqual(by_r["/api/account"]["auth_class"], "session-rbac")
+            self.assertEqual(by_r["/api/cron/blog"]["auth_class"], "cron-or-token")
+            self.assertTrue(by_r["/api/cron/blog"]["uses_service_role"])
+            self.assertIn("blog_posts", by_r["/api/cron/blog"]["tables"])
+            self.assertEqual(by_r["/api/worker/claim"]["auth_class"], "cron-or-token")
+            self.assertEqual(by_r["/api/auth/ticket"]["auth_class"], "session-rbac")
+            self.assertEqual(by_r["/api/tasks/backfill"]["auth_class"], "cron-or-token")
+
+
+
+    def test_v22_r2_sibling_method_isolation_workerauth_call_and_shorthand_queuetask(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-r2-ram"
+            # Sibling file has guarded GET, unguarded DELETE, guarded job, and unguarded openHandler!
+            d = root / "src/app/api/mixed-sib"
+            d.mkdir(parents=True)
+            (d / "handlers.ts").write_text(
+                'import { requireAdmin, defineCronJob } from "@/lib/auth";\n'
+                'export async function GET() { await requireAdmin(); return Response.json({}); }\n'
+                'export async function DELETE() { return Response.json({}); }\n'
+                'export const job = defineCronJob({ name: "c", run: async () => {} });\n'
+                'export async function openHandler() { return Response.json({ ok: true }); }\n',
+                encoding="utf-8",
+            )
+            (d / "route.ts").write_text(
+                'import { GET as g, DELETE as del, openHandler } from "./handlers";\n'
+                'export const GET = g;\n'
+                'export const DELETE = del;\n'
+                'export const POST = openHandler;\n',
+                encoding="utf-8",
+            )
+            # Bare-word `workerAuth: false` config must NOT classify as guarded!
+            w = root / "src/app/api/false-worker"
+            w.mkdir(parents=True)
+            (w / "route.ts").write_text(
+                'const cfg = { workerAuth: false };\nexport async function GET() { return Response.json(cfg); }\n',
+                encoding="utf-8",
+            )
+            # Shorthand `{ queueTask }` inside defineApiRoute must classify as cron-or-token!
+            q = root / "src/app/api/shorthand-qt"
+            q.mkdir(parents=True)
+            (q / "route.ts").write_text(
+                'const queueTask = { taskName: "x" };\n'
+                'export const POST = defineApiRoute({ tag: "x", queueTask }, async () => Response.json({}));\n',
+                encoding="utf-8",
+            )
+            r = self._run("audit", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            by_r = {x["route"]: x for x in json.loads(r.stdout)["items"]}
+            ms = by_r["/api/mixed-sib"]
+            self.assertEqual(ms["method_auth"]["GET"]["auth_class"], "session-rbac")
+            self.assertEqual(ms["method_auth"]["DELETE"]["auth_class"], "public-or-unclassified")
+            self.assertEqual(ms["method_auth"]["POST"]["auth_class"], "public-or-unclassified")
+            self.assertTrue(ms["has_unguarded_method"])
+            self.assertEqual(by_r["/api/false-worker"]["auth_class"], "public-or-unclassified")
+            self.assertEqual(by_r["/api/shorthand-qt"]["auth_class"], "cron-or-token")
+
+
+
+    def test_v22_r3_sibling_object_property_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-r3-obj-prop"
+            d = root / "src/app/api/obj-sib"
+            d.mkdir(parents=True)
+            (d / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'export const handlers = {\n'
+                '  GET: async () => { await requireAdmin(); return Response.json({}); },\n'
+                '  POST: async () => { return Response.json({}); },\n'
+                '};\n',
+                encoding="utf-8",
+            )
+            (d / "route.ts").write_text(
+                'import { handlers } from "./handlers";\n'
+                'export const GET = handlers.GET;\n'
+                'export const POST = handlers.POST;\n',
+                encoding="utf-8",
+            )
+            r = self._run("audit", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            by_r = {x["route"]: x for x in json.loads(r.stdout)["items"]}
+            rec = by_r["/api/obj-sib"]
+            self.assertEqual(rec["method_auth"]["GET"]["auth_class"], "session-rbac")
+            self.assertEqual(rec["method_auth"]["POST"]["auth_class"], "public-or-unclassified")
+            self.assertTrue(rec["has_unguarded_method"])
+
+
+
+    def test_v22_r4_transitive_sibling_object_property_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-r4-trans-prop"
+            d = root / "src/app/api/trans-sib"
+            d.mkdir(parents=True)
+            (d / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'export const shared = {\n'
+                '  GET: async () => { await requireAdmin(); return Response.json({}); },\n'
+                '  POST: async () => { return Response.json({}); },\n'
+                '};\n'
+                'export const handlers = {\n'
+                '  GET: shared.GET,\n'
+                '  POST: shared.POST,\n'
+                '};\n',
+                encoding="utf-8",
+            )
+            (d / "route.ts").write_text(
+                'import { handlers } from "./handlers";\n'
+                'export const GET = handlers.GET;\n'
+                'export const POST = handlers.POST;\n',
+                encoding="utf-8",
+            )
+            r = self._run("audit", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            by_r = {x["route"]: x for x in json.loads(r.stdout)["items"]}
+            rec = by_r["/api/trans-sib"]
+            self.assertEqual(rec["method_auth"]["GET"]["auth_class"], "session-rbac")
+            self.assertEqual(rec["method_auth"]["POST"]["auth_class"], "public-or-unclassified")
+            self.assertTrue(rec["has_unguarded_method"])
+
+
+
+    def test_v22_r5_typed_handler_map_alias_chain_and_method_shorthand(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-r5-sib"
+            # 1. Typed handler map with `=>` in TS annotation (Fresh Opus P1 repro)
+            d1 = root / "src/app/api/typed-sib"
+            d1.mkdir(parents=True)
+            (d1 / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'export const handlers: Record<string, (req: Request) => Promise<Response>> = {\n'
+                '  GET: async () => { await requireAdmin(); return Response.json({}); },\n'
+                '  POST: async () => Response.json({}),\n'
+                '};\n',
+                encoding="utf-8",
+            )
+            (d1 / "route.ts").write_text(
+                'import { handlers } from "./handlers";\nexport const GET = handlers.GET;\nexport const POST = handlers.POST;\n',
+                encoding="utf-8",
+            )
+            # 2. Plain-object alias chain `const alias = shared` (Fresh Opus + Fresh Astra P1 repro)
+            d2 = root / "src/app/api/alias-sib"
+            d2.mkdir(parents=True)
+            (d2 / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'export const shared = {\n'
+                '  GET: async () => { await requireAdmin(); return Response.json({}); },\n'
+                '  POST: async () => Response.json({}),\n'
+                '};\n'
+                'export const alias = shared;\n'
+                'export const handlers = { GET: alias.GET, POST: alias.POST };\n',
+                encoding="utf-8",
+            )
+            (d2 / "route.ts").write_text(
+                'import { handlers } from "./handlers";\nexport const GET = handlers.GET;\nexport const POST = handlers.POST;\n',
+                encoding="utf-8",
+            )
+            # 3. Direct alias export `export const handlers = shared;`
+            d3 = root / "src/app/api/direct-alias"
+            d3.mkdir(parents=True)
+            (d3 / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'export const shared = {\n'
+                '  GET: async () => { await requireAdmin(); return Response.json({}); },\n'
+                '  POST: async () => Response.json({}),\n'
+                '};\n'
+                'export const handlers = shared;\n',
+                encoding="utf-8",
+            )
+            (d3 / "route.ts").write_text(
+                'import { handlers } from "./handlers";\nexport const GET = handlers.GET;\nexport const POST = handlers.POST;\n',
+                encoding="utf-8",
+            )
+            # 4. Object-literal method shorthand (Fresh Opus P2)
+            d4 = root / "src/app/api/method-sib"
+            d4.mkdir(parents=True)
+            (d4 / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'export const handlers = {\n'
+                '  async GET() { await requireAdmin(); return Response.json({}); },\n'
+                '  async POST() { return Response.json({}); },\n'
+                '};\n',
+                encoding="utf-8",
+            )
+            (d4 / "route.ts").write_text(
+                'import { handlers } from "./handlers";\nexport const GET = handlers.GET;\nexport const POST = handlers.POST;\n',
+                encoding="utf-8",
+            )
+            r = self._run("audit", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            by_r = {x["route"]: x for x in json.loads(r.stdout)["items"]}
+            for url in ("/api/typed-sib", "/api/alias-sib", "/api/direct-alias", "/api/method-sib"):
+                rec = by_r[url]
+                self.assertEqual(rec["method_auth"]["GET"]["auth_class"], "session-rbac", url)
+                self.assertEqual(rec["method_auth"]["POST"]["auth_class"], "public-or-unclassified", url)
+                self.assertTrue(rec["has_unguarded_method"], url)
+
+
+
+    def test_v22_r6_local_alias_compact_typed_assignment_and_sibling_metadata_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-r6-sib"
+            # 1. Local non-exported plain object + local alias chain (`const shared = ...; const alias = shared`)
+            d1 = root / "src/app/api/local-alias"
+            d1.mkdir(parents=True)
+            (d1 / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'const shared = {\n'
+                '  GET: async () => { await requireAdmin(); return Response.json({}); },\n'
+                '  POST: async () => Response.json({}),\n'
+                '};\n'
+                'const alias = shared;\n'
+                'export const handlers = { GET: alias.GET, POST: alias.POST };\n',
+                encoding="utf-8",
+            )
+            (d1 / "route.ts").write_text(
+                'import { handlers } from "./handlers";\nexport const GET = handlers.GET;\nexport const POST = handlers.POST;\n',
+                encoding="utf-8",
+            )
+            # 2. Compact typed assignment with NO space before `=` (`>>= {`)
+            d2 = root / "src/app/api/compact-typed"
+            d2.mkdir(parents=True)
+            (d2 / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'export const handlers: Record<string, (req: Request) => Promise<Response>>= {\n'
+                '  GET: async () => { await requireAdmin(); return Response.json({}); },\n'
+                '  POST: async () => Response.json({}),\n'
+                '};\n',
+                encoding="utf-8",
+            )
+            (d2 / "route.ts").write_text(
+                'import { handlers } from "./handlers";\nexport const GET = handlers.GET;\nexport const POST = handlers.POST;\n',
+                encoding="utf-8",
+            )
+            # 3. Unrelated sibling export metadata (`uses_service_role`, `tables`) MUST NOT leak into delegated route
+            #    Uses recognized `createAdminSupabase` + positive control route delegating to `unusedSecret`!
+            d3 = root / "src/app/api/isolated-meta"
+            d3.mkdir(parents=True)
+            (d3 / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'import { createAdminSupabase, createClient } from "@/lib/supabase";\n'
+                'export async function unusedSecret() {\n'
+                '  const admin = createAdminSupabase();\n'
+                '  return admin.from("private_notes").select("*");\n'
+                '}\n'
+                'export async function GET() {\n'
+                '  await requireAdmin();\n'
+                '  const sb = await createClient();\n'
+                '  return sb.from("public_posts").select("*");\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (d3 / "route.ts").write_text('export { GET } from "./handlers";\n', encoding="utf-8")
+            d3b = root / "src/app/api/admin-meta"
+            d3b.mkdir(parents=True)
+            (d3b / "handlers.ts").write_text((d3 / "handlers.ts").read_text(encoding="utf-8"), encoding="utf-8")
+            (d3b / "route.ts").write_text('import { unusedSecret } from "./handlers";\nexport const GET = unusedSecret;\n', encoding="utf-8")
+
+            # 4. Astra R6 P1 #1: Named HTTP re-export `export { GET, POST } from "./handlers"` where sibling uses local alias!
+            d4 = root / "src/app/api/named-reexport-alias"
+            d4.mkdir(parents=True)
+            (d4 / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'const shared = {\n'
+                '  GET: async () => { await requireAdmin(); return Response.json({}); },\n'
+                '  POST: async () => Response.json({}),\n'
+                '};\n'
+                'const alias = shared;\n'
+                'export const GET = alias.GET;\n'
+                'export const POST = alias.POST;\n',
+                encoding="utf-8",
+            )
+            (d4 / "route.ts").write_text('export { GET, POST } from "./handlers";\n', encoding="utf-8")
+
+            # 5. Astra R6 P1 #2: Reachable sibling metadata preserves declaration order (`db = sb.schema("archive")` before `loadOrders`)!
+            d5 = root / "src/app/api/schema-order"
+            d5.mkdir(parents=True)
+            (d5 / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'const db = sb.schema("archive");\n'
+                'function loadOrders() {\n'
+                '  return db.from("orders").select("*");\n'
+                '}\n'
+                'export async function GET() {\n'
+                '  await requireAdmin();\n'
+                '  return Response.json(await loadOrders());\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (d5 / "route.ts").write_text('export { GET } from "./handlers";\n', encoding="utf-8")
+
+            r = self._run("audit", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            by_r = {x["route"]: x for x in json.loads(r.stdout)["items"]}
+            for url in ("/api/local-alias", "/api/compact-typed", "/api/named-reexport-alias"):
+                rec = by_r[url]
+                self.assertEqual(rec["method_auth"]["GET"]["auth_class"], "session-rbac", url)
+                self.assertEqual(rec["method_auth"]["POST"]["auth_class"], "public-or-unclassified", url)
+                self.assertTrue(rec["has_unguarded_method"], url)
+            meta = by_r["/api/isolated-meta"]
+            self.assertEqual(meta["auth_class"], "session-rbac")
+            self.assertFalse(meta["uses_service_role"], f"unusedSecret leaked service role: {meta}")
+            self.assertIn("public_posts", meta["tables"])
+            self.assertNotIn("private_notes", meta["tables"], f"unusedSecret leaked private_notes: {meta}")
+            # Positive control: delegating to unusedSecret DOES detect service role and private_notes
+            admin_meta = by_r["/api/admin-meta"]
+            self.assertTrue(admin_meta["uses_service_role"])
+            self.assertIn("private_notes", admin_meta["tables"])
+            # Schema qualification order preserved!
+            sch_ord = by_r["/api/schema-order"]
+            self.assertEqual(sch_ord["tables"], ["archive.orders"], f"lost archive schema: {sch_ord}")
+
+
+
+    def test_v22_r8_sibling_member_ref_lexical_shadowing(self):
+        """Astra R7 P1 #1: local shadowed `const handlers = ...` inside DELETE() MUST NOT inherit module-level handlers.DELETE."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-r8-shadow"
+            d = root / "src/app/api/shadow-reexport"
+            d.mkdir(parents=True)
+            (d / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'export const handlers = {\n'
+                '  async DELETE() { await requireAdmin(); return Response.json({}); },\n'
+                '};\n'
+                'export async function GET() {\n'
+                '  await requireAdmin();\n'
+                '  return Response.json({});\n'
+                '}\n'
+                'export async function DELETE() {\n'
+                '  const handlers = { DELETE: async () => Response.json({}) };\n'
+                '  return handlers.DELETE();\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (d / "route.ts").write_text('export { GET, DELETE } from "./handlers";\n', encoding="utf-8")
+            r = self._run("audit", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            rec = {x["route"]: x for x in json.loads(r.stdout)["items"]}["/api/shadow-reexport"]
+            self.assertEqual(rec["method_auth"]["GET"]["auth_class"], "session-rbac")
+            self.assertEqual(rec["method_auth"]["DELETE"]["auth_class"], "public-or-unclassified")
+            self.assertTrue(rec["has_unguarded_method"])
+
+
+
+    def test_v22_r9_parenthesized_satisfies_handler_map_and_cwd_git_cleanroom(self):
+        """Astra #2 P1 #1 & P1 #2: parenthesized `({ ... } satisfies T)` preserves isolation & neutral CWD with cleanroom remote refused even with external --root."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-r9-wrap"
+            d = root / "src/app/api/paren-satisfies"
+            d.mkdir(parents=True)
+            (d / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'type HandlerMap = Record<string, () => Promise<Response>>;\n'
+                'export const handlers = ({\n'
+                '  GET: async () => { await requireAdmin(); return Response.json({}); },\n'
+                '  POST: async () => Response.json({}),\n'
+                '} satisfies HandlerMap);\n',
+                encoding="utf-8",
+            )
+            (d / "route.ts").write_text(
+                'import { handlers } from "./handlers";\nexport const GET = handlers.GET;\nexport const POST = handlers.POST;\n',
+                encoding="utf-8",
+            )
+            # Astra #2 R10 P1 #1: Object.freeze({ ... },) with trailing argument comma
+            df = root / "src/app/api/frozen-comma"
+            df.mkdir(parents=True)
+            (df / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'export const handlers = Object.freeze(\n'
+                '  {\n'
+                '    GET: async () => { await requireAdmin(); return Response.json({}); },\n'
+                '    POST: async () => Response.json({}),\n'
+                '  },\n'
+                ');\n',
+                encoding="utf-8",
+            )
+            (df / "route.ts").write_text(
+                'import { handlers } from "./handlers";\nexport const GET = handlers.GET;\nexport const POST = handlers.POST;\n',
+                encoding="utf-8",
+            )
+            # Astra #2 R11 P1 #1: Object.freeze<Record<"GET" | "POST", () => Promise<Response>>>({ ... },)
+            dft = root / "src/app/api/frozen-typed"
+            dft.mkdir(parents=True)
+            (dft / "handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'export const handlers = Object.freeze<Record<"GET" | "POST", () => Promise<Response>>>(\n'
+                '  {\n'
+                '    GET: async () => { await requireAdmin(); return Response.json({}); },\n'
+                '    POST: async () => Response.json({}),\n'
+                '  },\n'
+                ');\n',
+                encoding="utf-8",
+            )
+            (dft / "route.ts").write_text(
+                'import { handlers } from "./handlers";\nexport const GET = handlers.GET;\nexport const POST = handlers.POST;\n',
+                encoding="utf-8",
+            )
+            r = self._run("audit", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            by_r = {x["route"]: x for x in json.loads(r.stdout)["items"]}
+            for url in ("/api/paren-satisfies", "/api/frozen-comma", "/api/frozen-typed"):
+                rec = by_r[url]
+                self.assertEqual(rec["method_auth"]["GET"]["auth_class"], "session-rbac", url)
+                self.assertEqual(rec["method_auth"]["POST"]["auth_class"], "public-or-unclassified", url)
+                self.assertTrue(rec["has_unguarded_method"], url)
+
+            # Neutral CWD whose git remote is cleanroom MUST exit 2 even when external safe --root is passed!
+            cr_cwd = Path(td) / "neutral-cwd"
+            cr_cwd.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(cr_cwd)], check=True)
+            subprocess.run(["git", "-C", str(cr_cwd), "remote", "add", "origin", "https://github.com/kjgryboski/ledgercheck.git"], check=True)
+            rc_cr = subprocess.run(
+                [sys.executable, str(TOOL_PATH), "audit", "--root", str(root), "--no-cache", "--json"],
+                cwd=str(cr_cwd),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(rc_cr.returncode, 2, f"route-auth-map failed to refuse cleanroom git CWD with external --root: {rc_cr.stderr}")
+
+
 if __name__ == "__main__":
     unittest.main()

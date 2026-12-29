@@ -2,7 +2,9 @@
 """Unit tests for fleet-repo-map."""
 from __future__ import annotations
 
+import gzip
 import json
+import time
 import os
 import subprocess
 import sys
@@ -26,7 +28,7 @@ class TestFleetRepoMap(unittest.TestCase):
     def test_version(self):
         r = self._run("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.1.0")
+        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.2.0")
 
     def test_cleanroom_exit_2(self):
         for tok in ("ledgercheck", "lcui", "fliff-kalshi-tracker"):
@@ -734,7 +736,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
     def test_version_is_1_0_1(self) -> None:
         r = self._run("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("2.1.0", r.stdout)
+        self.assertIn("2.2.0", r.stdout)
 
     def test_git_ls_files_error_exits_3(self) -> None:
         import shutil, stat
@@ -2229,6 +2231,1455 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
             r_c3 = self._run("slice", "apps/a/page.ts", "--root", str(root), "--live", "--json", env=env)
             self.assertEqual(r_c3.returncode, 0, r_c3.stderr)
             self.assertFalse(json.loads(r_c3.stdout)["cache_hit"], "tracked extended tsconfig edit must invalidate warm cache")
+
+
+
+    def test_v22_type_only_cycles_transitive_sql_governing_docs_and_schema_hubs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-v22"
+            cdir = Path(td) / "cache-v22"
+            root.mkdir()
+            (root / "package.json").write_text('{"dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}', encoding="utf-8")
+            (root / "tsconfig.json").write_text('{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}', encoding="utf-8")
+            (root / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (root / ".codex").mkdir()
+            (root / ".codex/context-manifest.json").write_text(
+                json.dumps({
+                    "always": [{"path": "AGENTS.md"}],
+                    "routes": [{"name": "default", "paths": ["**/*"], "documents": []}],
+                }),
+                encoding="utf-8",
+            )
+            # Nested module CLAUDE.md
+            (root / "src/lib/billing").mkdir(parents=True)
+            (root / "src/lib/billing/CLAUDE.md").write_text("# Billing rules\n", encoding="utf-8")
+            # Generated schema types file should be excluded from top hubs
+            (root / "src/lib/supabase").mkdir(parents=True)
+            (root / "src/lib/supabase/database.types.ts").write_text("export type Database = { public: {} };\n", encoding="utf-8")
+            # Type-only mutual import (NOT a runtime cycle!)
+            (root / "src/lib/a.ts").write_text(
+                'import type { BType } from "./b";\nimport type { Database } from "./supabase/database.types";\nexport interface AType { b?: BType; d?: Database; }\nexport const aVal = 1;\n',
+                encoding="utf-8",
+            )
+            (root / "src/lib/b.ts").write_text(
+                'import type { AType } from "./a";\nimport { aVal } from "./a";\nexport interface BType { a?: AType; }\nexport const bVal = aVal + 1;\n',
+                encoding="utf-8",
+            )
+            # Real runtime mutual cycle
+            (root / "src/lib/rt1.ts").write_text('import { rt2 } from "./rt2";\nexport const rt1 = () => rt2();\n', encoding="utf-8")
+            (root / "src/lib/rt2.ts").write_text('import { rt1 } from "./rt1";\nexport const rt2 = () => rt1();\n', encoding="utf-8")
+            # Service module touching Supabase table + RPC + importing @kj/vault-core
+            (root / "src/lib/billing/service.ts").write_text(
+                'import { encrypt } from "@kj/vault-core/crypto";\n'
+                'export async function loadInvoices(sb: any) {\n'
+                '  // .from("commented_fake_table")\n'
+                '  const { data } = await sb.from("invoices").select("*");\n'
+                '  await sb.rpc("reconcile_invoices");\n'
+                '  return encrypt(data);\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            # API route importing service (1-hop transitive SQL caller!)
+            (root / "src/app/api/invoices").mkdir(parents=True)
+            (root / "src/app/api/invoices/route.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'import { loadInvoices } from "@/lib/billing/service";\n'
+                'export async function GET() { await requireAdmin(); return Response.json(await loadInvoices(sb)); }\n',
+                encoding="utf-8",
+            )
+            # Test importing service
+            (root / "src/lib/billing/service.test.ts").write_text(
+                'import { loadInvoices } from "./service";\nexport const t = loadInvoices;\n',
+                encoding="utf-8",
+            )
+            # SQL migration defining invoices + reconcile_invoices
+            (root / "supabase/migrations").mkdir(parents=True)
+            (root / "supabase/migrations/001_init.sql").write_text(
+                'CREATE TABLE public.invoices (id uuid primary key);\n'
+                'ALTER TABLE public.invoices ENABLE ROW LEVEL SECURITY;\n'
+                'CREATE FUNCTION public.reconcile_invoices() RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1; $$;\n',
+                encoding="utf-8",
+            )
+            env = {**os.environ, "FLEET_REPO_MAP_CACHE_DIR": str(cdir)}
+            r = self._run("graph", "--root", str(root), "--no-cache", "--json", env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            g = json.loads(r.stdout)
+            self.assertFalse(g["incomplete"], g.get("errors"))
+            # 1. Runtime cycle detected, type-only cycle separated!
+            self.assertEqual(g["stats"]["cycles"], 1)
+            self.assertEqual(g["cycles"], [["src/lib/rt1.ts", "src/lib/rt2.ts"]])
+            self.assertEqual(g["stats"]["type_cycles"], 1)
+            # 2. Schema types excluded from hubs
+            hub_files = [h["file"] for h in g["hubs"]]
+            self.assertNotIn("src/lib/supabase/database.types.ts", hub_files)
+            self.assertIn("src/lib/supabase/database.types.ts", g["schema_type_files"])
+            # 3. governing_docs includes BOTH nested CLAUDE.md and manifest "always" AGENTS.md!
+            svc_nd = g["nodes"]["files"]["src/lib/billing/service.ts"]
+            self.assertIn("src/lib/billing/CLAUDE.md", svc_nd["governing_docs"])
+            self.assertIn("AGENTS.md", svc_nd["governing_docs"])
+            self.assertIn("@kj/vault-core/crypto", svc_nd.get("external_pkg_imports", []))
+            # 4. Transitive SQL callers linked from service -> route!
+            inv_tbl = g["nodes"]["sql_tables"]["public.invoices"]
+            self.assertIn("src/lib/billing/service.ts", inv_tbl["service_files"])
+            self.assertEqual(len(inv_tbl["transitive_route_callers"]), 1)
+            self.assertEqual(inv_tbl["transitive_route_callers"][0]["route"], "/api/invoices")
+            self.assertEqual(inv_tbl["transitive_route_callers"][0]["hops"], 1)
+            rec_rpc = next(v for k, v in g["nodes"]["sql_rpcs"].items() if k.startswith("public.reconcile_invoices"))
+            self.assertEqual(len(rec_rpc["transitive_route_callers"]), 1)
+            # 5. Blast-radius surfaces transitive route + service_files + tests
+            r_br = self._run("blast-radius", "invoices", "--root", str(root), "--no-cache", "--json", env=env)
+            self.assertEqual(r_br.returncode, 0, r_br.stderr)
+            br = json.loads(r_br.stdout)
+            self.assertTrue(br["ok"])
+            self.assertIn("src/lib/billing/service.ts", br["service_files"])
+            self.assertEqual([x["route"] for x in br["api_routes"]], ["/api/invoices"])
+            self.assertIn("src/lib/billing/service.test.ts", br["tests"])
+            # 6. diff-impact & brief work end-to-end with risk flags + hz_test_command
+            r_di = self._run("diff-impact", "--files", "src/lib/billing/service.ts", "--root", str(root), "--no-cache", "--json", env=env)
+            self.assertEqual(r_di.returncode, 0, r_di.stderr)
+            di = json.loads(r_di.stdout)
+            self.assertEqual([x["route"] for x in di["impacted_routes"]], ["/api/invoices"])
+            self.assertIn("public.invoices", di["impacted_tables"])
+            self.assertIn("security_definer_rpc", di["risk_flags"])
+            self.assertIn("src/lib/billing/service.test.ts", di["affected_tests"])
+            self.assertIn("hz npx vitest run", di["hz_test_command"])
+            r_bf = self._run("brief", "src/lib/billing/service.ts", "--root", str(root), "--no-cache", "--max-tokens", "600", env=env)
+            self.assertEqual(r_bf.returncode, 0, r_bf.stderr)
+            self.assertIn("# Brief: `demo-v22`", r_bf.stdout)
+            self.assertIn("/api/invoices", r_bf.stdout)
+            # 7. Isolated FLEET_REPO_MAP_CACHE_DIR created only inside cdir (git-backed repo)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "T"], check=True)
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "init"], check=True)
+            r_live = self._run("slice", "src/lib/billing/service.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r_live.returncode, 0, r_live.stderr)
+            self.assertTrue(cdir.is_dir() and any(cdir.iterdir()))
+
+    def test_v22_go_openapi_routes_sql_and_same_package_tests(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-go"
+            (root / "api/openapi").mkdir(parents=True)
+            (root / "api/schema").mkdir(parents=True)
+            (root / "api/internal/httpapi").mkdir(parents=True)
+            (root / "api/internal/marketing").mkdir(parents=True)
+            (root / "api/go.mod").write_text("module github.com/kjgryboski/demo-go/api\ngo 1.24\n", encoding="utf-8")
+            (root / "api/openapi/openapi.yaml").write_text(
+                "openapi: 3.1.0\npaths:\n"
+                "  /v1/facilities/{facilityID}/sponsors:\n"
+                "    get:\n"
+                "      operationId: listSponsors\n"
+                "  /v1/public/health:\n"
+                "    get:\n"
+                "      operationId: publicHealth\n"
+                "      security: []\n",
+                encoding="utf-8",
+            )
+            (root / "api/schema/01_init.sql").write_text(
+                "CREATE TABLE public.sponsors (id uuid primary key);\n"
+                "CREATE FUNCTION public.count_sponsors() RETURNS int LANGUAGE sql AS $$ SELECT 1; $$;\n",
+                encoding="utf-8",
+            )
+            (root / "api/internal/marketing/sponsors.go").write_text(
+                'package marketing\n'
+                'func ListSponsors() string { return "SELECT id, count_sponsors() FROM sponsors" }\n',
+                encoding="utf-8",
+            )
+            (root / "api/internal/marketing/sponsors_test.go").write_text(
+                'package marketing\n'
+                'func TestListSponsors() { _ = ListSponsors() }\n',
+                encoding="utf-8",
+            )
+            (root / "api/internal/httpapi/router.go").write_text(
+                'package httpapi\n'
+                'import (\n'
+                '  "github.com/kjgryboski/demo-go/api/internal/marketing"\n'
+                ')\n'
+                'func NewRouter() {\n'
+                '  r := chi.NewRouter()\n'
+                '  r.Route("/v1", func(v1 chi.Router) {\n'
+                '    v1.With(rl).Get("/public/health", s.handlePublicHealth)\n'
+                '    v1.Route("/facilities/{facilityID}", func(fr chi.Router) {\n'
+                '      fr.Get("/sponsors", s.handleListSponsors)\n'
+                '    })\n'
+                '  })\n'
+                '}\n'
+                'func (s *Server) handleListSponsors() { _ = marketing.ListSponsors() }\n'
+                'func (s *Server) handlePublicHealth() {}\n',
+                encoding="utf-8",
+            )
+            r = self._run("graph", "--root", str(root), "--no-cache", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            g = json.loads(r.stdout)
+            self.assertEqual(g["stats"]["api_routes"], 2)
+            by_r = {x["route"]: x for x in g["nodes"]["routes"]}
+            self.assertEqual(by_r["/v1/facilities/{facilityID}/sponsors"]["auth_class"], "session-rbac")
+            self.assertEqual(by_r["/v1/facilities/{facilityID}/sponsors"]["file"], "api/internal/httpapi/router.go")
+            self.assertEqual(by_r["/v1/public/health"]["auth_class"], "public-explicit")
+            # Same-package Go test linked!
+            self.assertIn(
+                "api/internal/marketing/sponsors_test.go",
+                g["nodes"]["files"]["api/internal/marketing/sponsors.go"].get("tested_by", []),
+            )
+            # Go SQL table + RPC linked transitively up to Go HTTP route!
+            sp_tbl = g["nodes"]["sql_tables"]["public.sponsors"]
+            self.assertIn("api/internal/marketing/sponsors.go", sp_tbl["service_files"])
+            self.assertEqual(sp_tbl["transitive_route_callers"][0]["route"], "/v1/facilities/{facilityID}/sponsors")
+
+    def test_v22_hydrated_cache_incremental_patch_fleet_graph_and_overlay(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            cache_dir = Path(td) / "livecache"
+            env = {**os.environ, "FLEET_REPO_MAP_STATE_DIR": str(state_dir), "FLEET_REPO_MAP_CACHE_DIR": str(cache_dir)}
+
+            # Build two mini git repos: vault-core & app-consumer
+            vc = Path(td) / "vault-core"
+            vc.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(vc)], check=True)
+            subprocess.run(["git", "-C", str(vc), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(vc), "config", "user.name", "T"], check=True)
+            (vc / "package.json").write_text('{"name":"@kj/vault-core"}', encoding="utf-8")
+            (vc / "src").mkdir()
+            (vc / "src/crypto.ts").write_text("export function seal(v: string) { return v; }\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(vc), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(vc), "commit", "-q", "-m", "init"], check=True)
+            vc_sha = subprocess.check_output(["git", "-C", str(vc), "rev-parse", "HEAD"], text=True).strip()
+
+            app = Path(td) / "app-consumer"
+            app.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(app)], check=True)
+            subprocess.run(["git", "-C", str(app), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(app), "config", "user.name", "T"], check=True)
+            (app / "package.json").write_text('{"dependencies":{"@kj/vault-core":"1.0.0"}}', encoding="utf-8")
+            (app / "src").mkdir()
+            (app / "src/helper.ts").write_text("export const h = 1;\n", encoding="utf-8")
+            (app / "src/use-crypto.ts").write_text('import { seal } from "@kj/vault-core/crypto";\nexport const run = () => seal("x");\n', encoding="utf-8")
+            (app / "supabase/migrations").mkdir(parents=True)
+            (app / "supabase/migrations/001.sql").write_text(
+                "CREATE TABLE public.tax_1099_filings (id uuid);\n"
+                "CREATE TABLE public.unused_junk (id uuid);\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(app), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(app), "commit", "-q", "-m", "init"], check=True)
+            app_sha = subprocess.check_output(["git", "-C", str(app), "rev-parse", "HEAD"], text=True).strip()
+
+            # Build and save both into hydrated CI cache
+            ci_cache = state_dir / "ci-cache"
+            ci_cache.mkdir(parents=True, mode=0o700)
+            for repo_p, rname, rsha in ((vc, "vault-core", vc_sha), (app, "app-consumer", app_sha)):
+                rg = self._run("graph", "--root", str(repo_p), "--no-cache", "--json", env=env)
+                self.assertEqual(rg.returncode, 0, rg.stderr)
+                gz_p = ci_cache / f"{rname}-{rsha[:12]}.json.gz"
+                gz_p.write_bytes(gzip.compress(rg.stdout.encode("utf-8")))
+                os.chmod(gz_p, 0o600)
+
+            # 1. Clean live read hits hydrated CI cache immediately!
+            r_sl = self._run("slice", "src/use-crypto.ts", "--root", str(app), "--live", "--json", env=env)
+            self.assertEqual(r_sl.returncode, 0, r_sl.stderr)
+            self.assertTrue(json.loads(r_sl.stdout)["cache_hit"])
+
+            # 2. Dirty TS file cleanly falls through hydrated cache to exact full rebuild (100% cold equivalence),
+            #    then second read hits live LRU cache!
+            (app / "src/use-crypto.ts").write_text(
+                'import { seal } from "@kj/vault-core/crypto";\nimport { h } from "./helper";\nexport const run = () => seal(String(h));\n',
+                encoding="utf-8",
+            )
+            r_sl2 = self._run("slice", "src/use-crypto.ts", "--root", str(app), "--live", "--json", env=env)
+            self.assertEqual(r_sl2.returncode, 0, r_sl2.stderr)
+            sl2 = json.loads(r_sl2.stdout)
+            self.assertFalse(sl2["cache_hit"], "dirty tree must rebuild cleanly for exact cold equivalence")
+            self.assertIn("src/helper.ts", sl2["callees_1hop"])
+            r_sl3 = self._run("slice", "src/use-crypto.ts", "--root", str(app), "--live", "--json", env=env)
+            self.assertEqual(r_sl3.returncode, 0, r_sl3.stderr)
+            self.assertTrue(json.loads(r_sl3.stdout)["cache_hit"])
+
+            # 3. fleet-graph + fleet-impact resolve cross-repo @kj/vault-core seam!
+            r_fg = self._run("fleet-graph", "--json", env=env)
+            self.assertEqual(r_fg.returncode, 0, r_fg.stderr)
+            fg = json.loads(r_fg.stdout)
+            self.assertEqual(fg["repo_count"], 2)
+            self.assertIn("@kj/vault-core", fg["contracts"]["shared_packages"])
+            r_fi = self._run("fleet-impact", "vault-core:src/crypto.ts", "--json", env=env)
+            self.assertEqual(r_fi.returncode, 0, r_fi.stderr)
+            fi = json.loads(r_fi.stdout)
+            self.assertTrue(fi["ok"])
+            self.assertEqual(fi["cross_repo_consumer_files"], 1)
+            self.assertIn("app-consumer", fi["cross_repo_consumers"])
+
+            # 4. Offline runtime overlay: short stats_reset window refuses dead_candidates; >=30d flags unused_junk & safelists tax_1099_filings!
+            tel_short = Path(td) / "tel-short.json"
+            tel_short.write_text(
+                json.dumps({
+                    "stats_reset": "2026-12-20T00:00:00Z",
+                    "collected_at": "2026-12-29T00:00:00Z",
+                    "tables": [{"name": "unused_junk", "seq_scan": 0, "idx_scan": 0}],
+                }),
+                encoding="utf-8",
+            )
+            r_ov1 = self._run("overlay", "--telemetry", str(tel_short), "--root", str(app), "--no-cache", "--json", env=env)
+            self.assertEqual(r_ov1.returncode, 0, r_ov1.stderr)
+            ov1 = json.loads(r_ov1.stdout)
+            self.assertFalse(ov1["window_sufficient"])
+            self.assertEqual(ov1["dead_table_candidates"], [])
+
+            tel_ok = Path(td) / "tel-ok.json"
+            tel_ok.write_text(
+                json.dumps({
+                    "stats_reset": "2026-10-01T00:00:00Z",
+                    "collected_at": "2026-12-29T00:00:00Z",
+                    "tables": [
+                        {"name": "unused_junk", "seq_scan": 0, "idx_scan": 0},
+                        {"name": "tax_1099_filings", "seq_scan": 0, "idx_scan": 0},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            r_ov2 = self._run("overlay", "--telemetry", str(tel_ok), "--root", str(app), "--no-cache", "--json", env=env)
+            self.assertEqual(r_ov2.returncode, 0, r_ov2.stderr)
+            ov2 = json.loads(r_ov2.stdout)
+            self.assertTrue(ov2["window_sufficient"])
+            self.assertEqual(ov2["dead_table_candidates"], ["public.unused_junk"])
+            self.assertEqual(ov2["safelisted_zero_hit_tables"], ["public.tax_1099_filings"])
+
+            # 5. Clean-room refusal on new subcommands!
+            r_cr1 = self._run("fleet-impact", "ledgercheck:src/a.ts", env=env)
+            self.assertEqual(r_cr1.returncode, 2)
+            r_cr2 = self._run("hydrate", "--repo", "kjgryboski/lcui", env=env)
+            self.assertEqual(r_cr2.returncode, 2)
+            r_cr3 = self._run("diff-impact", "--files", "fliff-kalshi-tracker/a.ts", "--root", str(app), "--no-cache", env=env)
+            self.assertEqual(r_cr3.returncode, 2)
+
+    def test_v22_p2_ignored_extends_transition_and_dedup_truncated_tsconfig(self):
+        """Astra R4 P2-1 & P2-4 regression: ignored base tsconfig transitioning to tracked invalidates warm cache cleanly."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo-p2"
+            cdir = Path(td) / "cache-p2"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "T"], check=True)
+            (root / ".gitignore").write_text(".gen/\n", encoding="utf-8")
+            (root / ".gen").mkdir()
+            (root / ".gen/base.json").write_text('{"compilerOptions":{"baseUrl":".","paths":{"@g/*":["../src/*"]}}}', encoding="utf-8")
+            (root / "tsconfig.json").write_text('{"extends":"./.gen/base.json"}', encoding="utf-8")
+            (root / "src").mkdir()
+            (root / "src/u.ts").write_text("export const u = 1;\n", encoding="utf-8")
+            (root / "src/app.ts").write_text('import { u } from "@g/u";\nexport const x = u;\n', encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "init"], check=True)
+            env = {**os.environ, "FLEET_REPO_MAP_CACHE_DIR": str(cdir)}
+
+            # While .gen/base.json is gitignored, @g/u is NOT resolved
+            r1 = self._run("slice", "src/app.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(json.loads(r1.stdout)["callees_1hop"], [])
+
+            # Now un-ignore and track .gen/base.json -> warm cache MUST invalidate and resolve @g/u!
+            (root / ".gitignore").write_text("", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", ".gitignore", ".gen/base.json"], check=True)
+            r2 = self._run("slice", "src/app.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            d2 = json.loads(r2.stdout)
+            self.assertFalse(d2["cache_hit"])
+            self.assertIn("src/u.ts", d2["callees_1hop"])
+
+
+
+    def test_v22_r2_security_hydration_cache_overlay_topology_and_go_regressions(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            cache_dir = Path(td) / "livecache"
+            cache_dir.mkdir(mode=0o700)
+            # Astra P1-1: unrelated JSON file in FLEET_REPO_MAP_CACHE_DIR must NEVER be deleted by eviction!
+            unrelated = cache_dir / "custom-notes.json"
+            unrelated.write_text('{"keep":true}', encoding="utf-8")
+            os.utime(unrelated, (1, 1))  # ancient mtime (>TTL)
+            env = {**os.environ, "FLEET_REPO_MAP_STATE_DIR": str(state_dir), "FLEET_REPO_MAP_CACHE_DIR": str(cache_dir)}
+
+            root = Path(td) / "demo-r2"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "T"], check=True)
+            (root / ".gitignore").write_text("ignored-link\n", encoding="utf-8")
+            (root / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (root / ".codex").mkdir()
+            (root / ".codex/context-manifest.json").write_text(
+                json.dumps({"always": [{"path": "AGENTS.md"}], "routes": []}),
+                encoding="utf-8",
+            )
+            (root / "package.json").write_text('{"dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}', encoding="utf-8")
+            (root / "middleware.ts").write_text("export function middleware() {}\n", encoding="utf-8")
+            (root / "src/lib").mkdir(parents=True)
+            (root / "src/lib/svc.ts").write_text(
+                'export type SvcRec = { id: string };\nexport async function q(sb: any) { return sb.schema("archive").from("orders").select("*"); }\n',
+                encoding="utf-8",
+            )
+            (root / "src/app/api/typeonly").mkdir(parents=True)
+            (root / "src/app/api/typeonly/route.ts").write_text(
+                'import type { SvcRec } from "@/lib/svc";\nimport { requireAdmin } from "@/lib/auth";\nexport async function GET(): Promise<Response> { await requireAdmin(); const x: SvcRec = { id: "1" }; return Response.json(x); }\n',
+                encoding="utf-8",
+            )
+            (root / "supabase/migrations").mkdir(parents=True)
+            (root / "supabase/migrations/001.sql").write_text(
+                "CREATE SCHEMA archive;\nCREATE TABLE archive.orders (id uuid);\nCREATE FUNCTION public.ping() RETURNS int LANGUAGE sql AS $$ SELECT 1; $$;\n",
+                encoding="utf-8",
+            )
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / ".github/workflows/ci.yml").write_text("name: CI\non: push\njobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "init"], check=True)
+            sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+
+            rg = self._run("graph", "--root", str(root), "--no-cache", "--json", env=env)
+            self.assertEqual(rg.returncode, 0, rg.stderr)
+            g = json.loads(rg.stdout)
+            # Astra P1-5: embedded git_head
+            self.assertEqual(g.get("git_head"), sha)
+            # Opus P2-2 / Astra P2-8: root-level middleware.ts receives manifest "always" governing_docs
+            self.assertIn("AGENTS.md", g["nodes"]["files"]["middleware.ts"].get("governing_docs", []))
+            # Astra P2-4 & P2-5: schema-qualified archive.orders detected, and type-only route import does NOT create transitive SQL caller!
+            self.assertIn("src/lib/svc.ts", g["nodes"]["sql_tables"]["archive.orders"].get("service_files", []))
+            self.assertEqual(g["nodes"]["sql_tables"]["archive.orders"].get("transitive_route_callers", []), [])
+
+            # Astra P2-1: diff-impact preserves leading dot on `.github/workflows/ci.yml`
+            r_di = self._run("diff-impact", "--files", ".github/workflows/ci.yml", "--root", str(root), "--no-cache", "--json", env=env)
+            self.assertEqual(r_di.returncode, 0, r_di.stderr)
+            self.assertIn("workflow_change", json.loads(r_di.stdout)["risk_flags"])
+
+            # Save hydrated graph + an older-than-2h sibling graph in ci-cache (Opus P1-5: 14-day TTL!)
+            ci_cache = state_dir / "ci-cache"
+            ci_cache.mkdir(parents=True, mode=0o700)
+            gz_p = ci_cache / f"demo-r2-{sha[:12]}.json.gz"
+            gz_p.write_bytes(gzip.compress(rg.stdout.encode("utf-8")))
+            os.chmod(gz_p, 0o600)
+            other_gz = ci_cache / "other-repo-aaaaaaaaaaaa.json.gz"
+            other_gz.write_bytes(gzip.compress(rg.stdout.encode("utf-8")))
+            os.chmod(other_gz, 0o600)
+            three_hours_ago = time.time() - 3 * 3600
+            os.utime(other_gz, (three_hours_ago, three_hours_ago))
+
+            # Trigger live cache save -> unrelated custom-notes.json MUST survive!
+            r_live = self._run("slice", "middleware.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r_live.returncode, 0, r_live.stderr)
+            self.assertTrue(unrelated.exists(), "eviction must never delete unrelated JSON files")
+            self.assertTrue(other_gz.exists(), "ci-cache must retain >2h entries under 14-day CI_CACHE_TTL_S")
+
+            # Opus P0-1 / Astra P1-2: ACTUAL gitignored clean-room symlink MUST STILL exit 2 even when hydrated cache exists!
+            (root / "src/app/api/typeonly/ignored-link").symlink_to("/tmp/ledgercheck/secret")
+            r_cr_sym = self._run("slice", "middleware.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r_cr_sym.returncode, 2, "gitignored clean-room symlink must not be bypassed by hydrated cache")
+            (root / "src/app/api/typeonly/ignored-link").unlink()
+
+            # Opus P0-2: fleet-graph --output must refuse symlink target & clean-room raw path!
+            victim = Path(td) / "victim.json"
+            victim.write_text("KEEP", encoding="utf-8")
+            sym_out = Path(td) / "sym-out.json"
+            sym_out.symlink_to(victim)
+            r_fg_sym = self._run("fleet-graph", "--output", str(sym_out), env=env)
+            self.assertEqual(r_fg_sym.returncode, 2)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP")
+
+            # Astra P1-7: fleet-graph reads `scan.pins` from generated fleet-topology.json schema!
+            topo_p = Path(td) / "fleet-topology.json"
+            topo_p.write_text(json.dumps({"scan": {"pins": {"fleet_ci_gate_tools": {"sha256:abc": ["demo/ci.yml"]}}}}), encoding="utf-8")
+            r_fg_t = self._run("fleet-graph", "--topology", str(topo_p), "--json", env=env)
+            self.assertEqual(r_fg_t.returncode, 0, r_fg_t.stderr)
+            self.assertIn("fleet_ci_gate_tools", json.loads(r_fg_t.stdout)["contracts"]["topology_pins"])
+
+            # Opus P1-7 / Astra P1-8: overlay requires collected_at, checks unrounded 30d, never flags omitted sections as dead!
+            tel_no_coll = Path(td) / "tel-nocoll.json"
+            tel_no_coll.write_text(json.dumps({"stats_reset": "2020-01-01T00:00:00Z", "tables": [{"name": "archive.orders", "seq_scan": 0}]}), encoding="utf-8")
+            r_ov_nc = self._run("overlay", "--telemetry", str(tel_no_coll), "--root", str(root), "--no-cache", "--json", env=env)
+            self.assertEqual(r_ov_nc.returncode, 0, r_ov_nc.stderr)
+            self.assertFalse(json.loads(r_ov_nc.stdout)["window_sufficient"])
+
+            tel_tbl_only = Path(td) / "tel-tbl-only.json"
+            tel_tbl_only.write_text(json.dumps({
+                "stats_reset": "2026-10-01T00:00:00Z",
+                "collected_at": "2026-12-29T00:00:00Z",
+                "tables": [{"name": "archive.orders", "seq_scan": 0}],
+            }), encoding="utf-8")
+            r_ov_to = self._run("overlay", "--telemetry", str(tel_tbl_only), "--root", str(root), "--no-cache", "--json", env=env)
+            self.assertEqual(r_ov_to.returncode, 0, r_ov_to.stderr)
+            ov_to = json.loads(r_ov_to.stdout)
+            self.assertTrue(ov_to["window_sufficient"])
+            self.assertEqual(ov_to["dead_rpc_candidates"], [], "omitted rpcs section must not flag RPCs as dead")
+            self.assertEqual(ov_to["zero_hit_routes"], [], "omitted routes section must not flag routes as dead")
+            self.assertEqual(ov_to["counts"]["unobserved_rpcs"], 1)
+
+            # Opus P1-3: overlay --telemetry cleanroom refused BEFORE graph build (exit 2)
+            r_ov_cr = self._run("overlay", "--telemetry", "/tmp/ledgercheck-tel.json", "--root", str(root), "--no-cache", env=env)
+            self.assertEqual(r_ov_cr.returncode, 2)
+
+            # Opus P2-1 + Astra P2-6/P2-7: Go Chi shadowed `r` variable + per-handler SQL isolation
+            goroot = Path(td) / "demo-go-shadow"
+            (goroot / "api/internal/httpapi").mkdir(parents=True)
+            (goroot / "api/internal/marketing").mkdir(parents=True)
+            (goroot / "api/schema").mkdir(parents=True)
+            (goroot / "api/go.mod").write_text("module example.com/demo/api\ngo 1.24\n", encoding="utf-8")
+            (goroot / "api/schema/01.sql").write_text("CREATE TABLE public.sponsors (id uuid);\n", encoding="utf-8")
+            (goroot / "api/internal/marketing/s.go").write_text('package marketing\nfunc List() string { return "SELECT * FROM sponsors" }\n', encoding="utf-8")
+            (goroot / "api/internal/httpapi/router.go").write_text(
+                'package httpapi\nimport "example.com/demo/api/internal/marketing"\n'
+                'func NewRouter() {\n  r := chi.NewRouter()\n  r.Route("/v1", func(r chi.Router) {\n'
+                '    r.Get("/public/health", s.handleHealth)\n    r.Get("/sponsors", s.handleSponsors)\n  })\n}\n'
+                'func (s *Server) handleHealth() {}\nfunc (s *Server) handleSponsors() { _ = marketing.List() }\n',
+                encoding="utf-8",
+            )
+            r_go = self._run("graph", "--root", str(goroot), "--no-cache", "--json", env=env)
+            self.assertEqual(r_go.returncode, 0, r_go.stderr)
+            gg = json.loads(r_go.stdout)
+            go_routes = {x["route"] for x in gg["nodes"]["routes"]}
+            self.assertIn("/v1/sponsors", go_routes)
+            self.assertNotIn("/v1/v1/sponsors", go_routes)
+            sp_callers = [x["route"] for x in gg["nodes"]["sql_tables"]["public.sponsors"].get("transitive_route_callers", [])]
+            self.assertEqual(sp_callers, ["/v1/sponsors"], "unrelated handleHealth must not inherit sponsors table")
+
+
+
+    def test_v22_r3_prefix_prune_relative_cache_equivalence_and_overlay_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Opus P1-1 / Astra P1-1: saving grandma-tv MUST NOT delete grandma-tv-ios,
+            #    and saving via _ci_cache_save retains >2h entries under 14-day CI_CACHE_TTL_S!
+            state_dir = Path(td) / "state-r3"
+            ci_cache = state_dir / "ci-cache"
+            ci_cache.mkdir(parents=True, mode=0o700)
+            import importlib.machinery, importlib.util
+            loader = importlib.machinery.SourceFileLoader("frm_mod_r3", str(TOOL_PATH))
+            spec = importlib.util.spec_from_loader("frm_mod_r3", loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            old_env_state = os.environ.get("FLEET_REPO_MAP_STATE_DIR")
+            os.environ["FLEET_REPO_MAP_STATE_DIR"] = str(state_dir)
+            try:
+                sha_ios = "a" * 40
+                sha_tv1 = "b" * 40
+                sha_tv2 = "c" * 40
+                base_g = lambda rn, sh: {
+                    "schema_version": mod.GRAPH_SCHEMA_VERSION,
+                    "tool_version": mod.VERSION,
+                    "repo": rn,
+                    "git_head": sh,
+                    "incomplete": False,
+                    "nodes": {"files": {}, "routes": [], "sql_rpcs": {}, "sql_tables": {}, "workflows": []},
+                    "stats": {},
+                    "hubs": [],
+                    "cycles": [],
+                }
+                p_ios = mod._ci_cache_save("grandma-tv-ios", sha_ios, base_g("grandma-tv-ios", sha_ios))
+                self.assertIsNotNone(p_ios)
+                # Age grandma-tv-ios by 3h (>2h LIVE_CACHE_TTL_S, <14d CI_CACHE_TTL_S)
+                os.utime(p_ios, (time.time() - 3 * 3600, time.time() - 3 * 3600))
+                p_tv1 = mod._ci_cache_save("grandma-tv", sha_tv1, base_g("grandma-tv", sha_tv1))
+                p_tv2 = mod._ci_cache_save("grandma-tv", sha_tv2, base_g("grandma-tv", sha_tv2))
+                self.assertTrue(p_ios.exists(), "grandma-tv save MUST NOT delete grandma-tv-ios or evict >2h entry")
+                self.assertFalse(p_tv1.exists(), "older SHA of same repo grandma-tv should be pruned")
+                self.assertTrue(p_tv2.exists())
+
+                # 2. Astra P1-3: missing embedded git_head rejected by BOTH _ci_cache_load and _load_all_hydrated_graphs!
+                bad_g = base_g("no-head", "d" * 40)
+                bad_g.pop("git_head")
+                bad_p = ci_cache / f"no-head-{'d'*12}.json.gz"
+                bad_p.write_bytes(gzip.compress(json.dumps(bad_g).encode("utf-8")))
+                os.chmod(bad_p, 0o600)
+                self.assertIsNone(mod._ci_cache_load("no-head", "d" * 40))
+                self.assertNotIn("no-head", mod._load_all_hydrated_graphs())
+            finally:
+                if old_env_state is None:
+                    os.environ.pop("FLEET_REPO_MAP_STATE_DIR", None)
+                else:
+                    os.environ["FLEET_REPO_MAP_STATE_DIR"] = old_env_state
+
+            # 3. Opus P1-2: Relative FLEET_REPO_MAP_CACHE_DIR anchors to CWD without mutating ./fleet-repo-map!
+            root = Path(td) / "demo-rel"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "T"], check=True)
+            (root / "src").mkdir()
+            (root / "src/a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+            (root / "src/b.ts").write_text('import { a } from "./a";\nexport const b = a;\n', encoding="utf-8")
+            (root / "supabase/migrations").mkdir(parents=True)
+            (root / "supabase/migrations/001.sql").write_text(
+                "CREATE TABLE public.t1 (id uuid);\n"
+                "CREATE FUNCTION public.dup_fn(x uuid) RETURNS int LANGUAGE sql AS $$ SELECT 1; $$;\n"
+                "CREATE FUNCTION public.dup_fn(x text) RETURNS int LANGUAGE sql AS $$ SELECT 2; $$;\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "init"], check=True)
+            rsha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+
+            cwd_dir = Path(td) / "run-cwd"
+            cwd_dir.mkdir()
+            rel_env = {**os.environ, "FLEET_REPO_MAP_CACHE_DIR": "mycache", "FLEET_REPO_MAP_STATE_DIR": str(state_dir)}
+            r_rel = subprocess.run(
+                [sys.executable, str(TOOL_PATH), "slice", "src/a.ts", "--root", str(root), "--live", "--json"],
+                cwd=str(cwd_dir),
+                env=rel_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r_rel.returncode, 0, r_rel.stderr)
+            self.assertTrue((cwd_dir / "mycache" / "fleet-repo-map").is_dir())
+            self.assertFalse((cwd_dir / "fleet-repo-map").exists(), "relative cache dir must never drop first segment")
+
+            # 4. Astra P1-2: Custom cap env override (TS_MAX_FILES=1) MUST bypass hydrated complete graph!
+            rg_full = self._run("graph", "--root", str(root), "--no-cache", "--json", env=rel_env)
+            self.assertEqual(rg_full.returncode, 0, rg_full.stderr)
+            gz_rel = ci_cache / f"demo-rel-{rsha[:12]}.json.gz"
+            gz_rel.write_bytes(gzip.compress(rg_full.stdout.encode("utf-8")))
+            os.chmod(gz_rel, 0o600)
+            cap_env = {**rel_env, "FLEET_REPO_MAP_TS_MAX_FILES": "1", "FLEET_REPO_MAP_CACHE_DIR": str(Path(td) / "cap-cache")}
+            r_cap = self._run("slice", "src/a.ts", "--root", str(root), "--live", "--json", env=cap_env)
+            self.assertEqual(r_cap.returncode, 0, r_cap.stderr)
+            self.assertTrue(json.loads(r_cap.stdout)["incomplete"], "TS_MAX_FILES=1 must not serve hydrated complete graph")
+
+            # 5. Astra P1-5: overlay rejects 29.99d window, ignores missing-counter rows, and avoids conflating overloaded RPCs!
+            tel_edge = Path(td) / "tel-edge.json"
+            tel_edge.write_text(
+                json.dumps({
+                    "stats_reset": "2026-11-29T00:05:00Z",
+                    "collected_at": "2026-12-29T00:00:00Z",  # 29.9965 days (<30d!)
+                    "tables": [{"name": "public.t1", "seq_scan": 0}],
+                }),
+                encoding="utf-8",
+            )
+            r_ov_29 = self._run("overlay", "--telemetry", str(tel_edge), "--root", str(root), "--no-cache", "--json", env=rel_env)
+            self.assertEqual(r_ov_29.returncode, 0, r_ov_29.stderr)
+            self.assertFalse(json.loads(r_ov_29.stdout)["window_sufficient"], "29.9965d must not round up to 30d")
+
+            tel_missing_cnt = Path(td) / "tel-missing-cnt.json"
+            tel_missing_cnt.write_text(
+                json.dumps({
+                    "stats_reset": "2026-10-01T00:00:00Z",
+                    "collected_at": "2026-12-29T00:00:00Z",
+                    "tables": [{"name": "public.t1"}],  # no counter -> unobserved!
+                    "rpcs": [{"name": "public.dup_fn", "calls": 0}],  # signature-less on overloaded RPC -> unobserved!
+                }),
+                encoding="utf-8",
+            )
+            r_ov_mc = self._run("overlay", "--telemetry", str(tel_missing_cnt), "--root", str(root), "--no-cache", "--json", env=rel_env)
+            self.assertEqual(r_ov_mc.returncode, 0, r_ov_mc.stderr)
+            ov_mc = json.loads(r_ov_mc.stdout)
+            self.assertEqual(ov_mc["dead_table_candidates"], [])
+            self.assertEqual(ov_mc["dead_rpc_candidates"], [])
+            self.assertEqual(ov_mc["counts"]["unobserved_tables"], 1)
+            self.assertEqual(ov_mc["counts"]["unobserved_rpcs"], 2)
+
+
+
+    def test_v22_r4_invariants_manifest_ignored_sparse_and_ambiguous_bare_tables(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state-r4"
+            cache_dir = Path(td) / "cache-r4"
+            env = {**os.environ, "FLEET_REPO_MAP_STATE_DIR": str(state_dir), "FLEET_REPO_MAP_CACHE_DIR": str(cache_dir)}
+
+            root = Path(td) / "demo-r4"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "T"], check=True)
+            (root / ".gitignore").write_text(".codex/\n", encoding="utf-8")
+            (root / "LOCAL_GUIDE.md").write_text("# Local\n", encoding="utf-8")
+            (root / "src").mkdir()
+            (root / "src/a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+            (root / "supabase/migrations").mkdir(parents=True)
+            (root / "supabase/migrations/001.sql").write_text(
+                "CREATE SCHEMA archive;\nCREATE SCHEMA sales;\n"
+                "CREATE TABLE archive.orders (id uuid);\nCREATE TABLE sales.orders (id uuid);\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "init"], check=True)
+            sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+
+            # Save complete CI graph into ci-cache
+            ci_cache = state_dir / "ci-cache"
+            ci_cache.mkdir(parents=True, mode=0o700)
+            rg = self._run("graph", "--root", str(root), "--no-cache", "--json", env=env)
+            self.assertEqual(rg.returncode, 0, rg.stderr)
+            gz = ci_cache / f"demo-r4-{sha[:12]}.json.gz"
+            gz.write_bytes(gzip.compress(rg.stdout.encode("utf-8")))
+            os.chmod(gz, 0o600)
+
+            # 1. Invariant 1a: gitignored .codex/context-manifest.json (with 100% clean git status!) MUST bypass hydrated cache!
+            (root / ".codex").mkdir()
+            (root / ".codex/context-manifest.json").write_text(
+                json.dumps({"always": [{"path": "LOCAL_GUIDE.md"}], "routes": []}),
+                encoding="utf-8",
+            )
+            r_sl = self._run("slice", "src/a.ts", "--root", str(root), "--live", "--json", env=env)
+            self.assertEqual(r_sl.returncode, 0, r_sl.stderr)
+            d_sl = json.loads(r_sl.stdout)
+            self.assertFalse(d_sl["cache_hit"], "gitignored .codex/context-manifest.json must bypass hydrated CI graph")
+            self.assertIn("LOCAL_GUIDE.md", d_sl["governing_docs"])
+
+            # 2. Invariant 1b: sparse checkout with matching CI artifact MUST bypass hydrated cache!
+            (root / ".codex/context-manifest.json").unlink()
+            (root / ".codex").rmdir()
+            subprocess.run(["git", "-C", str(root), "config", "core.sparseCheckout", "true"], check=True)
+            r_sp = self._run("slice", "src/a.ts", "--root", str(root), "--live", "--json", env={**env, "FLEET_REPO_MAP_CACHE_DIR": str(Path(td) / "cache-sp")})
+            self.assertEqual(r_sp.returncode, 0, r_sp.stderr)
+            self.assertFalse(json.loads(r_sp.stdout)["cache_hit"], "sparse checkout must bypass hydrated full CI graph")
+
+            # 3. Invariant 3: ambiguous bare table `orders` across archive.orders + sales.orders stays unobserved!
+            tel = Path(td) / "tel-ambig.json"
+            tel.write_text(
+                json.dumps({
+                    "stats_reset": "2026-10-01T00:00:00Z",
+                    "collected_at": "2026-12-29T00:00:00Z",
+                    "tables": [{"name": "orders", "hits": 0}],
+                }),
+                encoding="utf-8",
+            )
+            r_ov = self._run("overlay", "--telemetry", str(tel), "--root", str(root), "--no-cache", "--json", env=env)
+            self.assertEqual(r_ov.returncode, 0, r_ov.stderr)
+            ov = json.loads(r_ov.stdout)
+            self.assertEqual(ov["dead_table_candidates"], [], "ambiguous bare table must never generate dead verdicts")
+            self.assertEqual(ov["counts"]["unobserved_tables"], 2)
+
+
+
+    def test_v22_r5_git_cwd_cleanroom_multiline_type_fallback_partial_parser_and_go_2hop(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state-r5"
+            cache_dir = Path(td) / "cache-r5"
+            env = {**os.environ, "FLEET_REPO_MAP_STATE_DIR": str(state_dir), "FLEET_REPO_MAP_CACHE_DIR": str(cache_dir)}
+
+            # 1. Astra P1 #2: generically named CWD whose git remote is cleanroom MUST exit 2 on fleet-graph/fleet-impact/hydrate!
+            cr_dir = Path(td) / "neutral-dir"
+            cr_dir.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(cr_dir)], check=True)
+            subprocess.run(["git", "-C", str(cr_dir), "remote", "add", "origin", "https://github.com/kjgryboski/ledgercheck.git"], check=True)
+            for sub_args in (["fleet-graph", "--json"], ["fleet-impact", "vault-core:src/a.ts"], ["hydrate", "--repo", "kjgryboski/vault-core"]):
+                rc_cr = subprocess.run(
+                    [sys.executable, str(TOOL_PATH), *sub_args],
+                    cwd=str(cr_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(rc_cr.returncode, 2, f"{sub_args} failed to refuse cleanroom git CWD: {rc_cr.stderr}")
+
+            # 2. Astra P1 #3: Multiline `import type { ... }` + `import { type X }` under regex fallback NEVER create runtime cycles or SQL callers!
+            fb_root = Path(td) / "demo-fb"
+            (fb_root / "src/lib").mkdir(parents=True)
+            (fb_root / "src/app/api/t").mkdir(parents=True)
+            (fb_root / "supabase/migrations").mkdir(parents=True)
+            (fb_root / "package.json").write_text('{"dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}', encoding="utf-8")
+            (fb_root / "supabase/migrations/001.sql").write_text("CREATE TABLE public.invoices (id uuid);\n", encoding="utf-8")
+            (fb_root / "src/lib/svc.ts").write_text(
+                'import type {\n  RouteRes,\n} from "../app/api/t/route";\n'
+                'export interface Inv { id: string }\n'
+                'export async function load(sb: any) { return sb.from("invoices").select("*"); }\n',
+                encoding="utf-8",
+            )
+            (fb_root / "src/app/api/t/route.ts").write_text(
+                'import { type Inv } from "../../../lib/svc";\n'
+                'export type RouteRes = { inv?: Inv };\n'
+                'export async function GET() { await requireAdmin(); return Response.json({}); }\n',
+                encoding="utf-8",
+            )
+            # Force regex fallback via nonexistent FLEET_CI_TOOLS_NODE_MODULES + empty PATH override? Simpler: hide node via empty PATH isn't safe for python;
+            # call _extract_code_graph / force fallback via FLEET_CI_TOOLS_NODE_MODULES pointing to empty temp dir?
+            # Verify directly via module call with _resolve_ts_runtime_trusted patched to None!
+            import importlib.machinery, importlib.util
+            loader = importlib.machinery.SourceFileLoader("frm_mod_r5", str(TOOL_PATH))
+            spec = importlib.util.spec_from_loader("frm_mod_r5", loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            orig_rt = mod._resolve_ts_runtime_trusted
+            mod._resolve_ts_runtime_trusted = lambda _r=None: None
+            try:
+                g_fb, _ = mod.build_repo_graph(fb_root.resolve(), no_cache=True, use_live_cache=False)
+                self.assertEqual(g_fb["stats"]["ts_parser"], "regex-fallback")
+                self.assertEqual(g_fb["stats"]["cycles"], 0, f"multiline import type leaked runtime cycle: {g_fb['cycles']}")
+                self.assertEqual(g_fb["nodes"]["files"]["src/lib/svc.ts"].get("type_imports", []), ["src/app/api/t/route.ts"])
+                self.assertEqual(g_fb["nodes"]["files"]["src/app/api/t/route.ts"].get("type_imports", []), ["src/lib/svc.ts"])
+                self.assertEqual(g_fb["nodes"]["sql_tables"]["public.invoices"].get("transitive_route_callers", []), [])
+            finally:
+                mod._resolve_ts_runtime_trusted = orig_rt
+
+            # 3. Astra P1 #4: partial-regex-fallback hydrated CI graph MUST be rejected!
+            p_root = Path(td) / "demo-partial"
+            p_root.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(p_root)], check=True)
+            subprocess.run(["git", "-C", str(p_root), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(p_root), "config", "user.name", "T"], check=True)
+            (p_root / "src").mkdir()
+            (p_root / "src/a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(p_root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(p_root), "commit", "-q", "-m", "init"], check=True)
+            psha = subprocess.check_output(["git", "-C", str(p_root), "rev-parse", "HEAD"], text=True).strip()
+            ci_cache = state_dir / "ci-cache"
+            ci_cache.mkdir(parents=True, mode=0o700, exist_ok=True)
+            rg_p = self._run("graph", "--root", str(p_root), "--no-cache", "--json", env=env)
+            g_part = json.loads(rg_p.stdout)
+            g_part["stats"]["ts_parser"] = "partial-regex-fallback"
+            gz_part = ci_cache / f"demo-partial-{psha[:12]}.json.gz"
+            gz_part.write_bytes(gzip.compress(json.dumps(g_part).encode("utf-8")))
+            os.chmod(gz_part, 0o600)
+            r_part = self._run("slice", "src/a.ts", "--root", str(p_root), "--live", "--json", env=env)
+            self.assertEqual(r_part.returncode, 0, r_part.stderr)
+            self.assertFalse(json.loads(r_part.stdout)["cache_hit"], "partial-regex-fallback CI graph must be rejected")
+
+            # 4. Astra P1 #5: 2-hop Go chain httpapi -> marketing -> storage -> sponsors preserves route caller while keeping handleHealth isolated!
+            go2 = Path(td) / "demo-go-2hop"
+            (go2 / "api/internal/httpapi").mkdir(parents=True)
+            (go2 / "api/internal/marketing").mkdir(parents=True)
+            (go2 / "api/internal/storage").mkdir(parents=True)
+            (go2 / "api/schema").mkdir(parents=True)
+            (go2 / "api/go.mod").write_text("module example.com/go2/api\ngo 1.24\n", encoding="utf-8")
+            (go2 / "api/schema/01.sql").write_text("CREATE TABLE public.sponsors (id uuid);\n", encoding="utf-8")
+            (go2 / "api/internal/storage/repo.go").write_text('package storage\nfunc Load() string { return "SELECT * FROM sponsors" }\n', encoding="utf-8")
+            (go2 / "api/internal/marketing/svc.go").write_text('package marketing\nimport "example.com/go2/api/internal/storage"\nfunc List() string { return storage.Load() }\n', encoding="utf-8")
+            (go2 / "api/internal/httpapi/router.go").write_text(
+                'package httpapi\nimport "example.com/go2/api/internal/marketing"\n'
+                'func NewRouter() {\n  r := chi.NewRouter()\n  r.Route("/v1", func(r chi.Router) {\n'
+                '    r.Get("/public/health", s.handleHealth)\n    r.Get("/report", s.handleReport)\n  })\n}\n'
+                'func (s *Server) handleHealth() {}\nfunc (s *Server) handleReport() { _ = marketing.List() }\n',
+                encoding="utf-8",
+            )
+            r_go2 = self._run("graph", "--root", str(go2), "--no-cache", "--json", env=env)
+            self.assertEqual(r_go2.returncode, 0, r_go2.stderr)
+            gg2 = json.loads(r_go2.stdout)
+            callers2 = [x["route"] for x in gg2["nodes"]["sql_tables"]["public.sponsors"].get("transitive_route_callers", [])]
+            self.assertEqual(callers2, ["/v1/report"], f"2-hop Go route lost or polluted: {callers2}")
+
+
+
+    def test_v22_r6_ts_fallback_comments_semicolon_free_go_converging_and_qualified_schema(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state-r6"
+            cache_dir = Path(td) / "cache-r6"
+            env = {**os.environ, "FLEET_REPO_MAP_STATE_DIR": str(state_dir), "FLEET_REPO_MAP_CACHE_DIR": str(cache_dir)}
+
+            import importlib.machinery, importlib.util
+            loader = importlib.machinery.SourceFileLoader("frm_mod_r6", str(TOOL_PATH))
+            spec = importlib.util.spec_from_loader("frm_mod_r6", loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+
+            # 1. Opus P1 + Astra P1 #2: regex-fallback with inline comments in `import { type X, // DTO }`
+            #    AND semicolon-free `export type ... = ...` followed by runtime `export { loadOrders } from "./svc"`!
+            fb = Path(td) / "demo-r6-fb"
+            (fb / "src/lib").mkdir(parents=True)
+            (fb / "src/app/api/orders").mkdir(parents=True)
+            (fb / "src/app/api/dto-only").mkdir(parents=True)
+            (fb / "supabase/migrations").mkdir(parents=True)
+            (fb / "package.json").write_text('{"dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}', encoding="utf-8")
+            (fb / "supabase/migrations/001.sql").write_text("CREATE TABLE public.orders (id uuid);\n", encoding="utf-8")
+            (fb / "src/lib/svc.ts").write_text(
+                'export interface Invoice { id: string }\n'
+                'export async function loadOrders(sb: any) { return sb.from("orders").select("*"); }\n',
+                encoding="utf-8",
+            )
+            (fb / "src/lib/index.ts").write_text(
+                'export type OrderSummary = {\n  id: string\n}\n'
+                'export { loadOrders } from "./svc"\n',
+                encoding="utf-8",
+            )
+            (fb / "src/app/api/orders/route.ts").write_text(
+                'import { loadOrders } from "../../../lib/index";\n'
+                'export async function GET(sb: any) { await requireAdmin(); return Response.json(await loadOrders(sb)); }\n',
+                encoding="utf-8",
+            )
+            (fb / "src/app/api/dto-only/route.ts").write_text(
+                'import {\n  type Invoice, // DTO\n} from "../../../lib/svc";\n'
+                'export async function GET(): Promise<Response> { await requireAdmin(); return Response.json({}); }\n',
+                encoding="utf-8",
+            )
+            orig_rt = mod._resolve_ts_runtime_trusted
+            mod._resolve_ts_runtime_trusted = lambda _r=None: None
+            try:
+                g_fb, _ = mod.build_repo_graph(fb.resolve(), no_cache=True, use_live_cache=False)
+                self.assertEqual(g_fb["stats"]["ts_parser"], "regex-fallback")
+                # Assert individual type_imports AND runtime imports!
+                self.assertEqual(g_fb["nodes"]["files"]["src/lib/index.ts"].get("type_imports", []), [])
+                self.assertIn("src/lib/svc.ts", g_fb["nodes"]["files"]["src/lib/index.ts"]["imports"])
+                dto_node = g_fb["nodes"]["files"]["src/app/api/dto-only/route.ts"]
+                self.assertEqual(dto_node.get("type_imports", []), ["src/lib/svc.ts"])
+                self.assertEqual(set(dto_node.get("imports", [])) - set(dto_node.get("type_imports", [])), set())
+                callers_ord = [x["route"] for x in g_fb["nodes"]["sql_tables"]["public.orders"].get("transitive_route_callers", [])]
+                self.assertEqual(callers_ord, ["/api/orders"], f"expected only /api/orders, got {callers_ord}")
+            finally:
+                mod._resolve_ts_runtime_trusted = orig_rt
+
+            # 2. Astra P1 #3 + P1 #4 + NB #2: Go converging paths (/list 1-hop + /report 2-hop + /billing 2-hop + /health 0),
+            #    explicit schema isolation (`archive.orders` + `archive.calc_total()` vs `public.*`), AND depth-0 isolation!
+            go_conv = Path(td) / "demo-go-conv"
+            (go_conv / "api/internal/httpapi").mkdir(parents=True)
+            (go_conv / "api/internal/marketing").mkdir(parents=True)
+            (go_conv / "api/internal/billing").mkdir(parents=True)
+            (go_conv / "api/internal/storage").mkdir(parents=True)
+            (go_conv / "api/schema").mkdir(parents=True)
+            (go_conv / "api/go.mod").write_text("module example.com/goconv/api\ngo 1.24\n", encoding="utf-8")
+            (go_conv / "api/schema/01.sql").write_text(
+                "CREATE TABLE public.orders (id uuid);\n"
+                "CREATE SCHEMA archive;\n"
+                "CREATE TABLE archive.orders (id uuid);\n"
+                "CREATE TABLE public.audit_log (id uuid);\n"
+                "CREATE FUNCTION public.calc_total() RETURNS int LANGUAGE sql AS $$ SELECT 1; $$;\n"
+                "CREATE FUNCTION archive.calc_total() RETURNS int LANGUAGE sql AS $$ SELECT 2; $$;\n",
+                encoding="utf-8",
+            )
+            (go_conv / "api/internal/storage/repo.go").write_text(
+                'package storage\n'
+                'func Load() string { return "SELECT archive.calc_total() FROM archive.orders" }\n',
+                encoding="utf-8",
+            )
+            (go_conv / "api/internal/marketing/svc.go").write_text(
+                'package marketing\nimport "example.com/goconv/api/internal/storage"\nfunc List() string { return storage.Load() }\n',
+                encoding="utf-8",
+            )
+            (go_conv / "api/internal/billing/svc.go").write_text(
+                'package billing\nimport "example.com/goconv/api/internal/storage"\nfunc Run() string { return storage.Load() }\n',
+                encoding="utf-8",
+            )
+            (go_conv / "api/internal/httpapi/router.go").write_text(
+                'package httpapi\n'
+                'import (\n'
+                '  "example.com/goconv/api/internal/storage"\n'
+                '  "example.com/goconv/api/internal/marketing"\n'
+                '  "example.com/goconv/api/internal/billing"\n'
+                ')\n'
+                'func NewRouter() {\n  r := chi.NewRouter()\n  r.Route("/v1", func(r chi.Router) {\n'
+                '    r.Get("/health", s.handleHealth)\n'
+                '    r.Get("/list", s.handleList)\n'
+                '    r.Get("/report", s.handleReport)\n'
+                '    r.Get("/billing", s.handleBilling)\n'
+                '    r.Get("/audit", s.handleAudit)\n'
+                '  })\n}\n'
+                'func (s *Server) handleHealth() {}\n'
+                'func (s *Server) handleList() { _ = storage.Load() }\n'
+                'func (s *Server) handleReport() { _ = marketing.List() }\n'
+                'func (s *Server) handleBilling() { _ = billing.Run() }\n'
+                'func (s *Server) handleAudit() { _ = "SELECT * FROM audit_log" }\n',
+                encoding="utf-8",
+            )
+            r_gc = self._run("graph", "--root", str(go_conv), "--no-cache", "--json", env=env)
+            self.assertEqual(r_gc.returncode, 0, r_gc.stderr)
+            gg = json.loads(r_gc.stdout)
+            # Converging paths + schema isolation on archive.orders (public.orders MUST have 0 callers!)
+            arch_callers = {x["route"]: x["hops"] for x in gg["nodes"]["sql_tables"]["archive.orders"].get("transitive_route_callers", [])}
+            self.assertEqual(arch_callers, {"/v1/list": 1, "/v1/report": 2, "/v1/billing": 2}, f"converging Go callers broken: {arch_callers}")
+            self.assertEqual(gg["nodes"]["sql_tables"]["public.orders"].get("transitive_route_callers", []), [])
+            # Qualified schema isolation on archive.calc_total() vs public.calc_total()
+            arch_rpc_k = [k for k in gg["nodes"]["sql_rpcs"] if k.startswith("archive.calc_total")][0]
+            pub_rpc_k = [k for k in gg["nodes"]["sql_rpcs"] if k.startswith("public.calc_total")][0]
+            arch_rpc_callers = sorted(x["route"] for x in gg["nodes"]["sql_rpcs"][arch_rpc_k].get("transitive_route_callers", []))
+            self.assertEqual(arch_rpc_callers, ["/v1/billing", "/v1/list", "/v1/report"])
+            self.assertEqual(gg["nodes"]["sql_rpcs"][pub_rpc_k].get("transitive_route_callers", []), [])
+            # Depth-0 direct Go SQL handler isolation: /v1/audit gets public.audit_log, /v1/health does NOT!
+            audit_callers = [x["route"] for x in gg["nodes"]["sql_tables"]["public.audit_log"].get("transitive_route_callers", [])]
+            self.assertEqual(audit_callers, ["/v1/audit"], f"depth-0 direct Go SQL leaked to sibling handlers: {audit_callers}")
+            # NB #2: slice /v1/health does NOT leak file-wide public.audit_log!
+            r_sl_h = self._run("slice", "/v1/health", "--root", str(go_conv), "--no-cache", "--json", env=env)
+            self.assertEqual(r_sl_h.returncode, 0, r_sl_h.stderr)
+            self.assertEqual(json.loads(r_sl_h.stdout)["tables"], {})
+
+            # 3. Astra R6 P1 #3 (single-line Go import alias `import mkt "..."`) + P1 #4 (direct Go SQL qualified schema isolation)!
+            go_r7 = Path(td) / "demo-go-r7"
+            (go_r7 / "api/internal/httpapi").mkdir(parents=True)
+            (go_r7 / "api/internal/marketing").mkdir(parents=True)
+            (go_r7 / "api/internal/storage").mkdir(parents=True)
+            (go_r7 / "api/schema").mkdir(parents=True)
+            (go_r7 / "api/go.mod").write_text("module example.com/gor7/api\ngo 1.24\n", encoding="utf-8")
+            (go_r7 / "api/schema/01.sql").write_text(
+                "CREATE TABLE public.orders (id uuid);\n"
+                "CREATE SCHEMA archive;\n"
+                "CREATE TABLE archive.orders (id uuid);\n"
+                "CREATE TABLE public.sponsors (id uuid);\n"
+                "CREATE FUNCTION public.calc_total() RETURNS int LANGUAGE sql AS $$ SELECT 1; $$;\n"
+                "CREATE FUNCTION archive.calc_total() RETURNS int LANGUAGE sql AS $$ SELECT 2; $$;\n",
+                encoding="utf-8",
+            )
+            (go_r7 / "api/internal/storage/repo.go").write_text(
+                'package storage\nfunc Load() string { return "SELECT * FROM sponsors" }\n',
+                encoding="utf-8",
+            )
+            (go_r7 / "api/internal/marketing/svc.go").write_text(
+                'package marketing\nimport "example.com/gor7/api/internal/storage"\nfunc List() string { return storage.Load() }\n',
+                encoding="utf-8",
+            )
+            (go_r7 / "api/internal/httpapi/router.go").write_text(
+                'package httpapi\n'
+                'import mkt "example.com/gor7/api/internal/marketing"\n'
+                'func NewRouter() {\n  r := chi.NewRouter()\n  r.Route("/v1", func(r chi.Router) {\n'
+                '    r.Get("/report", s.handleReport)\n'
+                '    r.Get("/current", s.handleCurrent)\n'
+                '    r.Get("/archive", s.handleArchive)\n'
+                '  })\n}\n'
+                'func (s *Server) handleReport() { _ = mkt.List() }\n'
+                'func (s *Server) handleCurrent() { _ = "SELECT public.calc_total() FROM public.orders" }\n'
+                'func (s *Server) handleArchive() { _ = "SELECT archive.calc_total() FROM archive.orders" }\n',
+                encoding="utf-8",
+            )
+            r_g7 = self._run("graph", "--root", str(go_r7), "--no-cache", "--json", env=env)
+            self.assertEqual(r_g7.returncode, 0, r_g7.stderr)
+            gg7 = json.loads(r_g7.stdout)
+            self.assertEqual(
+                [x["route"] for x in gg7["nodes"]["sql_tables"]["public.sponsors"].get("transitive_route_callers", [])],
+                ["/v1/report"],
+                "standalone Go import alias `import mkt` lost /v1/report",
+            )
+            self.assertEqual(
+                [x["route"] for x in gg7["nodes"]["sql_tables"]["public.orders"].get("transitive_route_callers", [])],
+                ["/v1/current"],
+            )
+            self.assertEqual(
+                [x["route"] for x in gg7["nodes"]["sql_tables"]["archive.orders"].get("transitive_route_callers", [])],
+                ["/v1/archive"],
+            )
+            pub_rk7 = [k for k in gg7["nodes"]["sql_rpcs"] if k.startswith("public.calc_total")][0]
+            arch_rk7 = [k for k in gg7["nodes"]["sql_rpcs"] if k.startswith("archive.calc_total")][0]
+            self.assertEqual(
+                [x["route"] for x in gg7["nodes"]["sql_rpcs"][pub_rk7].get("transitive_route_callers", [])],
+                ["/v1/current"],
+            )
+            self.assertEqual(
+                [x["route"] for x in gg7["nodes"]["sql_rpcs"][arch_rk7].get("transitive_route_callers", [])],
+                ["/v1/archive"],
+            )
+
+
+
+    def test_v22_r8_service_schema_alias_delegated_isolation_go_selector_boundary_and_brace_body(self):
+        """Astra R7 P1 #2, #3, #4 + NB #1 end-to-end regressions."""
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state-r8"
+            cache_dir = Path(td) / "cache-r8"
+            env = {**os.environ, "FLEET_REPO_MAP_STATE_DIR": str(state_dir), "FLEET_REPO_MAP_CACHE_DIR": str(cache_dir)}
+
+            # 1. P1 #2 + NB #1: TS schema-alias `const db = sb.schema("archive"); db.from("orders")` NEVER pollutes public.orders,
+            #    and delegated sibling `unusedSecret` touching `private_notes` NEVER pollutes `/api/isolated-meta`!
+            ts_r8 = Path(td) / "demo-ts-r8"
+            (ts_r8 / "supabase/migrations").mkdir(parents=True)
+            (ts_r8 / "src/app/api/schema-order").mkdir(parents=True)
+            (ts_r8 / "src/app/api/isolated-meta").mkdir(parents=True)
+            (ts_r8 / "src/lib").mkdir(parents=True)
+            (ts_r8 / "package.json").write_text('{"dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}', encoding="utf-8")
+            (ts_r8 / "supabase/migrations/001.sql").write_text(
+                "CREATE TABLE public.orders (id uuid);\n"
+                "CREATE SCHEMA archive;\n"
+                "CREATE TABLE archive.orders (id uuid);\n"
+                "ALTER TABLE archive.orders ENABLE ROW LEVEL SECURITY;\n"
+                "CREATE TABLE public.public_posts (id uuid);\n"
+                "CREATE TABLE public.private_notes (id uuid);\n",
+                encoding="utf-8",
+            )
+            (ts_r8 / "src/app/api/schema-order/handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'const db = sb.schema("archive");\n'
+                'function loadOrders() { return db.from("orders").select("*"); }\n'
+                'export async function GET() { await requireAdmin(); return Response.json(await loadOrders()); }\n',
+                encoding="utf-8",
+            )
+            (ts_r8 / "src/app/api/schema-order/route.ts").write_text('export { GET } from "./handlers";\n', encoding="utf-8")
+            (ts_r8 / "src/app/api/isolated-meta/handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'import { createAdminSupabase, createClient } from "@/lib/supabase";\n'
+                'export async function unusedSecret() { return createAdminSupabase().from("private_notes").select("*"); }\n'
+                'export async function GET() { await requireAdmin(); return (await createClient()).from("public_posts").select("*"); }\n',
+                encoding="utf-8",
+            )
+            (ts_r8 / "src/app/api/isolated-meta/route.ts").write_text('export { GET } from "./handlers";\n', encoding="utf-8")
+            r_ts = self._run("graph", "--root", str(ts_r8), "--no-cache", "--json", env=env)
+            self.assertEqual(r_ts.returncode, 0, r_ts.stderr)
+            gts = json.loads(r_ts.stdout)
+            self.assertEqual(gts["nodes"]["sql_tables"]["public.orders"].get("route_callers", []), [])
+            self.assertEqual(gts["nodes"]["sql_tables"]["public.orders"].get("transitive_route_callers", []), [])
+            arch_all = [x["route"] for x in gts["nodes"]["sql_tables"]["archive.orders"].get("route_callers", [])]
+            self.assertEqual(arch_all, ["/api/schema-order"])
+            self.assertEqual(gts["nodes"]["sql_tables"]["public.private_notes"].get("route_callers", []), [])
+            self.assertEqual(gts["nodes"]["sql_tables"]["public.private_notes"].get("transitive_route_callers", []), [])
+
+            # 2. P1 #3 (single-letter Go alias `import m` vs `r.Form.Get`) + P1 #4 (package-level `const archiveByID` between handlers)!
+            go_r8 = Path(td) / "demo-go-r8"
+            (go_r8 / "api/internal/httpapi").mkdir(parents=True)
+            (go_r8 / "api/internal/marketing").mkdir(parents=True)
+            (go_r8 / "api/internal/storage").mkdir(parents=True)
+            (go_r8 / "api/schema").mkdir(parents=True)
+            (go_r8 / "api/go.mod").write_text("module example.com/gor8/api\ngo 1.24\n", encoding="utf-8")
+            (go_r8 / "api/schema/01.sql").write_text(
+                "CREATE TABLE public.orders (id uuid);\n"
+                "CREATE SCHEMA archive;\n"
+                "CREATE TABLE archive.orders (id uuid);\n"
+                "CREATE TABLE public.sponsors (id uuid);\n"
+                "CREATE FUNCTION public.calc_total() RETURNS int LANGUAGE sql AS $$ SELECT 1; $$;\n"
+                "CREATE FUNCTION archive.calc_total() RETURNS int LANGUAGE sql AS $$ SELECT 2; $$;\n",
+                encoding="utf-8",
+            )
+            (go_r8 / "api/internal/storage/repo.go").write_text(
+                'package storage\nfunc Load() string { return "SELECT * FROM sponsors" }\n',
+                encoding="utf-8",
+            )
+            (go_r8 / "api/internal/marketing/svc.go").write_text(
+                'package marketing\nimport "example.com/gor8/api/internal/storage"\nfunc List() string { return storage.Load() }\n',
+                encoding="utf-8",
+            )
+            (go_r8 / "api/internal/httpapi/router.go").write_text(
+                'package httpapi\n'
+                'import m "example.com/gor8/api/internal/marketing"\n'
+                'func NewRouter() {\n  r := chi.NewRouter()\n  r.Route("/v1", func(r chi.Router) {\n'
+                '    r.Get("/report", s.handleReport)\n'
+                '    r.Get("/current", s.handleCurrent)\n'
+                '    r.Get("/archive", s.handleArchive)\n'
+                '  })\n}\n'
+                'func (s *Server) handleReport() { _ = m.List() }\n'
+                'func (s *Server) handleCurrent(r *http.Request) {\n'
+                '  _ = r.Form.Get("id")\n'
+                '  _ = "SELECT public.calc_total() FROM public.orders"\n'
+                '}\n'
+                'const archiveByID = "SELECT archive.calc_total() FROM archive.orders WHERE id=$1"\n'
+                'func (s *Server) handleArchive() { _ = archiveByID }\n',
+                encoding="utf-8",
+            )
+            r_g8 = self._run("graph", "--root", str(go_r8), "--no-cache", "--json", env=env)
+            self.assertEqual(r_g8.returncode, 0, r_g8.stderr)
+            gg8 = json.loads(r_g8.stdout)
+            # P1 #3: `r.Form.Get` MUST NOT match single-letter alias `m.`!
+            self.assertEqual(
+                [x["route"] for x in gg8["nodes"]["sql_tables"]["public.sponsors"].get("transitive_route_callers", [])],
+                ["/v1/report"],
+            )
+            # P1 #4: `const archiveByID` between handleCurrent and handleArchive MUST attribute ONLY to /v1/archive!
+            self.assertEqual(
+                [x["route"] for x in gg8["nodes"]["sql_tables"]["public.orders"].get("transitive_route_callers", [])],
+                ["/v1/current"],
+            )
+            self.assertEqual(
+                [x["route"] for x in gg8["nodes"]["sql_tables"]["archive.orders"].get("transitive_route_callers", [])],
+                ["/v1/archive"],
+            )
+            pub_rk8 = [k for k in gg8["nodes"]["sql_rpcs"] if k.startswith("public.calc_total")][0]
+            arch_rk8 = [k for k in gg8["nodes"]["sql_rpcs"] if k.startswith("archive.calc_total")][0]
+            self.assertEqual(
+                [x["route"] for x in gg8["nodes"]["sql_rpcs"][pub_rk8].get("transitive_route_callers", [])],
+                ["/v1/current"],
+            )
+            self.assertEqual(
+                [x["route"] for x in gg8["nodes"]["sql_rpcs"][arch_rk8].get("transitive_route_callers", [])],
+                ["/v1/archive"],
+            )
+
+
+
+    def test_v22_r9_cwd_cleanroom_oneliner_schema_2hop_delegation_staged_snapshot_and_symbol_impact(self):
+        """Astra #2 P1 #1, #3, #4, #5, #6 + P2 #3 regressions."""
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state-r9"
+            cache_dir = Path(td) / "cache-r9"
+            env = {**os.environ, "FLEET_REPO_MAP_STATE_DIR": str(state_dir), "FLEET_REPO_MAP_CACHE_DIR": str(cache_dir)}
+
+            # 1. P1 #3 (one-liner arrow `const db = sb.schema("archive")`) + P1 #4 (2-hop delegated sibling isolation!)
+            ts_r9 = Path(td) / "demo-ts-r9"
+            (ts_r9 / "supabase/migrations").mkdir(parents=True)
+            (ts_r9 / "src/lib").mkdir(parents=True)
+            (ts_r9 / "src/app/api/oneliner").mkdir(parents=True)
+            (ts_r9 / "src/app/api/deleg2hop").mkdir(parents=True)
+            (ts_r9 / "package.json").write_text('{"dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}', encoding="utf-8")
+            (ts_r9 / "supabase/migrations/001.sql").write_text(
+                "CREATE TABLE public.orders (id uuid);\n"
+                "CREATE SCHEMA archive;\n"
+                "CREATE TABLE archive.orders (id uuid);\n"
+                "CREATE TABLE public.public_posts (id uuid);\n"
+                "CREATE TABLE public.private_notes (id uuid);\n",
+                encoding="utf-8",
+            )
+            (ts_r9 / "src/lib/oneliner-svc.ts").write_text(
+                'export const load = (sb: any) => { const db = sb.schema("archive"); return db.from("orders").select("*"); };\n',
+                encoding="utf-8",
+            )
+            (ts_r9 / "src/app/api/oneliner/route.ts").write_text(
+                'import { load } from "../../../lib/oneliner-svc";\n'
+                'export async function GET(sb: any) { await requireAdmin(); return Response.json(await load(sb)); }\n',
+                encoding="utf-8",
+            )
+            (ts_r9 / "src/lib/private-repo.ts").write_text(
+                'export async function loadPrivate(sb: any) { return sb.from("private_notes").select("*"); }\n',
+                encoding="utf-8",
+            )
+            (ts_r9 / "src/lib/public-repo.ts").write_text(
+                'export async function loadPublic(sb: any) { return sb.from("public_posts").select("*"); }\n',
+                encoding="utf-8",
+            )
+            (ts_r9 / "src/app/api/deleg2hop/handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'import { loadPrivate } from "../../../lib/private-repo";\n'
+                'import { loadPublic } from "../../../lib/public-repo";\n'
+                'export async function unusedSecret(sb: any) { return loadPrivate(sb); }\n'
+                'export async function GET(sb: any) { await requireAdmin(); return Response.json(await loadPublic(sb)); }\n',
+                encoding="utf-8",
+            )
+            (ts_r9 / "src/app/api/deleg2hop/route.ts").write_text('export { GET } from "./handlers";\n', encoding="utf-8")
+
+            r_ts = self._run("graph", "--root", str(ts_r9), "--no-cache", "--json", env=env)
+            self.assertEqual(r_ts.returncode, 0, r_ts.stderr)
+            gts = json.loads(r_ts.stdout)
+            # P1 #3: one-liner arrow attributes archive.orders ONLY, NOT public.orders!
+            self.assertEqual(gts["nodes"]["sql_tables"]["public.orders"].get("transitive_route_callers", []), [])
+            self.assertEqual([x["route"] for x in gts["nodes"]["sql_tables"]["archive.orders"].get("transitive_route_callers", [])], ["/api/oneliner"])
+            # P1 #4: 2-hop delegated sibling preserves loadPublic -> public_posts, blocks unusedSecret -> loadPrivate -> private_notes!
+            self.assertEqual([x["route"] for x in gts["nodes"]["sql_tables"]["public.public_posts"].get("transitive_route_callers", [])], ["/api/deleg2hop"])
+            self.assertEqual(gts["nodes"]["sql_tables"]["public.private_notes"].get("transitive_route_callers", []), [])
+
+            # 2. P1 #1: Neutral CWD with cleanroom remote MUST exit 2 even when external safe --root is passed!
+            cr_cwd = Path(td) / "neutral-cwd"
+            cr_cwd.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(cr_cwd)], check=True)
+            subprocess.run(["git", "-C", str(cr_cwd), "remote", "add", "origin", "https://github.com/kjgryboski/ledgercheck.git"], check=True)
+            rc_cr = subprocess.run(
+                [sys.executable, str(TOOL_PATH), "graph", "--root", str(ts_r9), "--no-cache", "--json"],
+                cwd=str(cr_cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(rc_cr.returncode, 2, f"fleet-repo-map failed to refuse cleanroom git CWD with external --root: {rc_cr.stderr}")
+
+            # 3. P1 #5: `diff-impact --staged` inspects exact staged Git index snapshot even if working tree reverted!
+            st_repo = Path(td) / "demo-staged"
+            (st_repo / "src/app/api/pay").mkdir(parents=True)
+            (st_repo / "package.json").write_text('{"dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}', encoding="utf-8")
+            (st_repo / "src/app/api/pay/route.ts").write_text(
+                'export async function POST() { await requireAdmin(); return Response.json({ ok: true }); }\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-q", "-b", "main", str(st_repo)], check=True)
+            subprocess.run(["git", "-C", str(st_repo), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(st_repo), "config", "user.name", "T"], check=True)
+            subprocess.run(["git", "-C", str(st_repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(st_repo), "commit", "-q", "-m", "init"], check=True)
+            # Stage a service-role change, then REVERT it in the working tree (unstaged)!
+            (st_repo / "src/app/api/pay/route.ts").write_text(
+                'import { createAdminSupabase } from "@/lib/supabase";\n'
+                'export async function POST() { await requireAdmin(); const db = createAdminSupabase(); return Response.json({ ok: !!db }); }\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(st_repo), "add", "src/app/api/pay/route.ts"], check=True)
+            (st_repo / "src/app/api/pay/route.ts").write_text(
+                'export async function POST() { await requireAdmin(); return Response.json({ ok: true }); }\n',
+                encoding="utf-8",
+            )
+            r_di = self._run("diff-impact", "--staged", "--root", str(st_repo), "--json", env=env)
+            self.assertEqual(r_di.returncode, 0, r_di.stderr)
+            di_d = json.loads(r_di.stdout)
+            self.assertIn("service_role_route", di_d["risk_flags"], f"--staged missed staged service-role risk: {di_d}")
+
+            # 4. P1 #6: `fleet-impact vault-core:seal` resolves symbol `seal` via provider exports to `@kj/vault-core/crypto` consumers!
+            ci_cache = state_dir / "ci-cache"
+            ci_cache.mkdir(parents=True, mode=0o700, exist_ok=True)
+            sha_vc = "a" * 40
+            sha_vd = "b" * 40
+            g_vc = {
+                "schema_version": 1, "tool_version": "2.2.0", "repo": "vault-core", "git_head": sha_vc,
+                "incomplete": False, "stacks": ["typescript"], "stats": {"indexed_code_files": 1},
+                "nodes": {
+                    "files": {"src/crypto.ts": {"kind": "lib", "lang": "ts", "exports": ["seal", "open"]}},
+                    "routes": [], "sql_rpcs": {}, "sql_tables": {}, "workflows": [], "context_manifest_routes": [],
+                },
+            }
+            g_vd = {
+                "schema_version": 1, "tool_version": "2.2.0", "repo": "vaultdash", "git_head": sha_vd,
+                "incomplete": False, "stacks": ["nextjs"], "stats": {"indexed_code_files": 1},
+                "nodes": {
+                    "files": {"src/lib/enc.ts": {"kind": "lib", "lang": "ts", "external_pkg_imports": ["@kj/vault-core/crypto"]}},
+                    "routes": [], "sql_rpcs": {}, "sql_tables": {}, "workflows": [], "context_manifest_routes": [],
+                },
+            }
+            for fn, obj in [(f"vault-core-{sha_vc[:12]}.json.gz", g_vc), (f"vaultdash-{sha_vd[:12]}.json.gz", g_vd)]:
+                p = ci_cache / fn
+                p.write_bytes(gzip.compress(json.dumps(obj).encode("utf-8")))
+                os.chmod(p, 0o600)
+            r_fi = self._run("fleet-impact", "vault-core:seal", "--json", env=env)
+            self.assertEqual(r_fi.returncode, 0, r_fi.stderr)
+            fi_d = json.loads(r_fi.stdout)
+            self.assertEqual(fi_d["matched_provider_files"], ["src/crypto.ts"])
+            self.assertIn("vaultdash", fi_d["cross_repo_consumers"], f"vault-core:seal missed @kj/vault-core/crypto consumer: {fi_d}")
+            self.assertEqual(fi_d["cross_repo_consumer_files"], 1)
+
+            # 5. P2 #3: Sparse CI artifact rejected by `_validate_ci_graph_obj`!
+            sha_sp = "c" * 40
+            g_sp = {
+                "schema_version": 1, "tool_version": "2.2.0", "repo": "bookclub", "git_head": sha_sp,
+                "incomplete": False, "sparse": {"sparse_checkout": True}, "stacks": ["nextjs"],
+                "stats": {"indexed_code_files": 1},
+                "nodes": {"files": {}, "routes": [], "sql_rpcs": {}, "sql_tables": {}, "workflows": [], "context_manifest_routes": []},
+            }
+            p_sp = ci_cache / f"bookclub-{sha_sp[:12]}.json.gz"
+            p_sp.write_bytes(gzip.compress(json.dumps(g_sp).encode("utf-8")))
+            os.chmod(p_sp, 0o600)
+            r_fg = self._run("fleet-graph", "--json", env=env)
+            self.assertEqual(r_fg.returncode, 0, r_fg.stderr)
+            self.assertNotIn("bookclub", json.loads(r_fg.stdout)["repos"])
+
+
+
+    def test_v22_r10_semicolon_free_stmt_schema_converging_delegated_sparse_staged_and_dir_index_symbol(self):
+        """Astra #2 R10 P1 #2, #3, #4 + P2 #3 regressions."""
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state-r10"
+            cache_dir = Path(td) / "cache-r10"
+            env = {**os.environ, "FLEET_REPO_MAP_STATE_DIR": str(state_dir), "FLEET_REPO_MAP_CACHE_DIR": str(cache_dir)}
+
+            # 1. P1 #2 (semicolon-free `const db = createClient()\nawait admin.schema("archive").rpc(...)`)
+            #    + P1 #3 (converging delegated sibling where BOTH private-repo.ts and public-repo.ts read public_posts!)
+            ts_r10 = Path(td) / "demo-ts-r10"
+            (ts_r10 / "supabase/migrations").mkdir(parents=True)
+            (ts_r10 / "src/lib").mkdir(parents=True)
+            (ts_r10 / "src/app/api/stmt-bound").mkdir(parents=True)
+            (ts_r10 / "src/app/api/deleg-conv").mkdir(parents=True)
+            (ts_r10 / "package.json").write_text('{"dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}', encoding="utf-8")
+            (ts_r10 / "supabase/migrations/001.sql").write_text(
+                "CREATE TABLE public.orders (id uuid);\n"
+                "CREATE SCHEMA archive;\n"
+                "CREATE TABLE archive.orders (id uuid);\n"
+                "CREATE FUNCTION archive.log_read() RETURNS void LANGUAGE sql AS $$ SELECT; $$;\n"
+                "CREATE TABLE public.public_posts (id uuid);\n"
+                "CREATE TABLE public.private_notes (id uuid);\n",
+                encoding="utf-8",
+            )
+            (ts_r10 / "src/lib/stmt-svc.ts").write_text(
+                'export async function load(createClient: any, admin: any) {\n'
+                '  const db = createClient()\n'
+                '  await admin.schema("archive").rpc("log_read")\n'
+                '  return db.from("orders")\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (ts_r10 / "src/app/api/stmt-bound/route.ts").write_text(
+                'import { load } from "../../../lib/stmt-svc";\n'
+                'export async function GET(c: any, a: any) { await requireAdmin(); return Response.json(await load(c, a)); }\n',
+                encoding="utf-8",
+            )
+            # Alphabetically earlier `a-private-repo.ts` reads BOTH private_notes and public_posts!
+            (ts_r10 / "src/lib/a-private-repo.ts").write_text(
+                'export async function loadPrivate(sb: any) { await sb.from("public_posts").select("*"); return sb.from("private_notes").select("*"); }\n',
+                encoding="utf-8",
+            )
+            (ts_r10 / "src/lib/z-public-repo.ts").write_text(
+                'export async function loadPublic(sb: any) { return sb.from("public_posts").select("*"); }\n',
+                encoding="utf-8",
+            )
+            (ts_r10 / "src/app/api/deleg-conv/handlers.ts").write_text(
+                'import { requireAdmin } from "@/lib/auth";\n'
+                'import { loadPrivate } from "../../../lib/a-private-repo";\n'
+                'import { loadPublic } from "../../../lib/z-public-repo";\n'
+                'export async function unusedSecret(sb: any) { return loadPrivate(sb); }\n'
+                'export async function GET(sb: any) { await requireAdmin(); return Response.json(await loadPublic(sb)); }\n',
+                encoding="utf-8",
+            )
+            (ts_r10 / "src/app/api/deleg-conv/route.ts").write_text('export { GET } from "./handlers";\n', encoding="utf-8")
+            # Astra #2 R11 P1 #3: Route re-exporting deleg-conv/route (`export { GET } from "../deleg-conv/route"`)!
+            (ts_r10 / "src/app/api/alias").mkdir(parents=True)
+            (ts_r10 / "src/app/api/alias/route.ts").write_text('export { GET } from "../deleg-conv/route";\n', encoding="utf-8")
+            # Astra #2 R11 P1 #2: Multiline schema initializer `const db =\n  createClient().schema("archive")`!
+            (ts_r10 / "src/lib/multiline-sch.ts").write_text(
+                'export async function loadArch(createClient: any) {\n'
+                '  const db =\n'
+                '    createClient().schema("archive")\n'
+                '  return db.from("orders")\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (ts_r10 / "src/app/api/multiline-sch").mkdir(parents=True)
+            (ts_r10 / "src/app/api/multiline-sch/route.ts").write_text(
+                'import { loadArch } from "../../../lib/multiline-sch";\n'
+                'export async function GET(c: any) { await requireAdmin(); return Response.json(await loadArch(c)); }\n',
+                encoding="utf-8",
+            )
+
+            r_ts = self._run("graph", "--root", str(ts_r10), "--no-cache", "--json", env=env)
+            self.assertEqual(r_ts.returncode, 0, r_ts.stderr)
+            gts = json.loads(r_ts.stdout)
+            # R10 P1 #2 + R11 P1 #2: stmt-bound -> public.orders ONLY; multiline-sch -> archive.orders ONLY!
+            self.assertEqual([x["route"] for x in gts["nodes"]["sql_tables"]["public.orders"].get("transitive_route_callers", [])], ["/api/stmt-bound"])
+            self.assertEqual([x["route"] for x in gts["nodes"]["sql_tables"]["archive.orders"].get("transitive_route_callers", [])], ["/api/multiline-sch"])
+            # R10 P1 #3 + R11 P1 #3: public_posts gets BOTH /api/deleg-conv AND /api/alias; private_notes gets NEITHER!
+            self.assertEqual(
+                sorted(x["route"] for x in gts["nodes"]["sql_tables"]["public.public_posts"].get("transitive_route_callers", [])),
+                ["/api/alias", "/api/deleg-conv"],
+            )
+            self.assertEqual(gts["nodes"]["sql_tables"]["public.private_notes"].get("transitive_route_callers", []), [])
+
+            # 2. P1 #4: Sparse checkout `--staged` MUST still materialize skip-worktree indexed service-role routes!
+            sp_repo = Path(td) / "demo-sparse-staged"
+            (sp_repo / "src/lib").mkdir(parents=True)
+            (sp_repo / "src/app/api/secret").mkdir(parents=True)
+            (sp_repo / "package.json").write_text('{"dependencies":{"next":"15.0.0","@supabase/supabase-js":"2.0.0"}}', encoding="utf-8")
+            (sp_repo / "src/lib/helper.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (sp_repo / "src/app/api/secret/route.ts").write_text(
+                'import { x } from "../../../lib/helper";\n'
+                'import { createAdminSupabase } from "@/lib/supabase";\n'
+                'export async function POST() { await requireAdmin(); return Response.json({ x, db: !!createAdminSupabase() }); }\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-q", "-b", "main", str(sp_repo)], check=True)
+            subprocess.run(["git", "-C", str(sp_repo), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(sp_repo), "config", "user.name", "T"], check=True)
+            subprocess.run(["git", "-C", str(sp_repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(sp_repo), "commit", "-q", "-m", "init"], check=True)
+            # Enable sparse-checkout cone excluding src/app/api/secret (marks it skip-worktree!)
+            subprocess.run(["git", "-C", str(sp_repo), "sparse-checkout", "set", "--cone", "src/lib"], check=True)
+            self.assertFalse((sp_repo / "src/app/api/secret/route.ts").exists())
+            (sp_repo / "src/lib/helper.ts").write_text("export const x = 2;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(sp_repo), "add", "src/lib/helper.ts"], check=True)
+            r_sp_di = self._run("diff-impact", "--staged", "--root", str(sp_repo), "--json", env=env)
+            self.assertEqual(r_sp_di.returncode, 0, r_sp_di.stderr)
+            sp_d = json.loads(r_sp_di.stdout)
+            self.assertIn("service_role_route", sp_d["risk_flags"], f"sparse --staged omitted skip-worktree route: {sp_d}")
+            # R11 P2: Sparse graph overlay refuses dead_candidate verdicts!
+            tel_p = Path(td) / "tel-sparse.json"
+            tel_p.write_text(json.dumps({
+                "window_start": "2026-10-01T00:00:00Z",
+                "window_end": "2026-12-01T00:00:00Z",
+                "collected_at": "2026-12-01T00:00:00Z",
+                "stats_reset": "2026-09-01T00:00:00Z",
+                "table_scans": {"public.unused_tbl": {"seq_scan": 0, "idx_scan": 0}},
+            }), encoding="utf-8")
+            r_ov_sp = self._run("overlay", "--root", str(sp_repo), "--telemetry", str(tel_p), "--no-cache", "--json", env=env)
+            self.assertEqual(r_ov_sp.returncode, 0, r_ov_sp.stderr)
+            ov_sp = json.loads(r_ov_sp.stdout)
+            self.assertFalse(ov_sp["window_sufficient"], f"sparse overlay should suppress dead candidates: {ov_sp}")
+            self.assertIn("sparse", (ov_sp.get("warning") or "").lower())
+
+            # 3. P2 #3: Directory entrypoint `src/crypto/index.ts` exporting `seal` matches `@kj/vault-core/crypto`!
+            ci_cache = state_dir / "ci-cache"
+            ci_cache.mkdir(parents=True, mode=0o700, exist_ok=True)
+            sha_vc = "d" * 40
+            sha_vd = "e" * 40
+            g_vc = {
+                "schema_version": 1, "tool_version": "2.2.0", "repo": "vault-core", "git_head": sha_vc,
+                "incomplete": False, "stacks": ["typescript"], "stats": {"indexed_code_files": 1},
+                "nodes": {
+                    "files": {"src/crypto/index.ts": {"kind": "lib", "lang": "ts", "exports": ["seal"]}},
+                    "routes": [], "sql_rpcs": {}, "sql_tables": {}, "workflows": [], "context_manifest_routes": [],
+                },
+            }
+            g_vd = {
+                "schema_version": 1, "tool_version": "2.2.0", "repo": "vaultdash", "git_head": sha_vd,
+                "incomplete": False, "stacks": ["nextjs"], "stats": {"indexed_code_files": 1},
+                "nodes": {
+                    "files": {"src/lib/enc.ts": {"kind": "lib", "lang": "ts", "external_pkg_imports": ["@kj/vault-core/crypto"]}},
+                    "routes": [], "sql_rpcs": {}, "sql_tables": {}, "workflows": [], "context_manifest_routes": [],
+                },
+            }
+            for fn, obj in [(f"vault-core-{sha_vc[:12]}.json.gz", g_vc), (f"vaultdash-{sha_vd[:12]}.json.gz", g_vd)]:
+                p = ci_cache / fn
+                p.write_bytes(gzip.compress(json.dumps(obj).encode("utf-8")))
+                os.chmod(p, 0o600)
+            r_fi = self._run("fleet-impact", "vault-core:seal", "--json", env=env)
+            self.assertEqual(r_fi.returncode, 0, r_fi.stderr)
+            fi_d = json.loads(r_fi.stdout)
+            self.assertIn("vaultdash", fi_d["cross_repo_consumers"], f"dir index export missed consumer: {fi_d}")
 
 
 if __name__ == "__main__":

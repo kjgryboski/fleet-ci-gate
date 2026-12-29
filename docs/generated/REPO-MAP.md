@@ -27,4 +27,6 @@ generated_by: fleet-repo-map
 | `reusable-deps-admission-gate.yml` | workflow_call | `ubuntu-latest` |
 | `reusable-repo-map-refresh.yml` | workflow_call | `${{ inputs.runner }}` |
 
+- **Quick queries:** `fleet-repo-map brief <path> --live` · `fleet-repo-map diff-impact --base origin/main --live` · `fleet-repo-map blast-radius <table|rpc|route|file> --live`
+
 <!-- fleet-repo-map:end -->

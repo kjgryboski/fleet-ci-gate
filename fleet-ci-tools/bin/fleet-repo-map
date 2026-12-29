@@ -39,15 +39,19 @@ import errno
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import datetime
+import tempfile
 import urllib.parse
 import uuid
+import zipfile
 from pathlib import Path
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -72,7 +76,7 @@ GIT_ENV_STRIP = (
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 )
-PATH_ENV_HINT_KEYS = ("XDG_RUNTIME_DIR", "PWD", "FLEET_CI_TOOLS_NODE_MODULES", "TSGO_NATIVE_BIN")
+PATH_ENV_HINT_KEYS = ("XDG_RUNTIME_DIR", "PWD", "FLEET_CI_TOOLS_NODE_MODULES", "TSGO_NATIVE_BIN", "FLEET_REPO_MAP_CACHE_DIR", "FLEET_REPO_MAP_STATE_DIR")
 PRUNE_DIRS = frozenset({
     ".git",
     "node_modules",
@@ -201,8 +205,11 @@ def check_cleanroom(root: Path | None = None, raw_root: str | None = None) -> No
         cwd = os.getcwd()
     except OSError:
         cwd = ""
+    cwd_path: Path | None = None
     if cwd:
         _check_path_cleanroom(cwd, "cwd")
+        cwd_path = Path(cwd)
+        _check_git_cleanroom(cwd_path)
     if root is not None:
         try:
             rr = str(root.resolve())
@@ -211,7 +218,12 @@ def check_cleanroom(root: Path | None = None, raw_root: str | None = None) -> No
         hit = _match_cleanroom(rr)
         if hit:
             _refuse(f"resolved_root matched {hit!r}")
-        _check_git_cleanroom(root)
+        try:
+            same_as_cwd = cwd_path is not None and root.resolve() == cwd_path.resolve()
+        except OSError:
+            same_as_cwd = False
+        if not same_as_cwd:
+            _check_git_cleanroom(root)
 
 
 def _validate_rel_spec(raw: str, *, allow_dot_files: bool = True) -> str | None:
@@ -482,7 +494,8 @@ def _repo_name(root: Path) -> str:
             pass
     pj = _safe_read_json_rel(root.resolve(), "package.json")
     if isinstance(pj, dict) and isinstance(pj.get("name"), str) and pj["name"].strip():
-        return pj["name"].strip()
+        nm = pj["name"].strip()
+        return nm.split("/")[-1] if nm.startswith("@") and "/" in nm else nm
     return root.resolve().name
 
 
@@ -1148,9 +1161,14 @@ for (const item of input.files) {
         : ts.ScriptKind.TS);
   const sf = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, false, kind);
   const specs = [];
+  const typeSpecs = [];
+  const extPkgs = [];
   const exps = [];
   const apiRefs = [];
   const pushU = (arr, v, cap) => { if (v && !arr.includes(v) && arr.length < cap) arr.push(v); };
+  const recordExt = (mod) => {
+    if (mod && (mod.startsWith("@kj/") || mod.startsWith("@kjgryboski/"))) pushU(extPkgs, mod, 32);
+  };
 
   function hasModifier(node, syntaxKind) {
     return Boolean(node.modifiers && node.modifiers.some((m) => m.kind === syntaxKind));
@@ -1161,10 +1179,29 @@ for (const item of input.files) {
 
   for (const st of sf.statements) {
     if (ts.isImportDeclaration(st) && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier)) {
-      pushU(specs, st.moduleSpecifier.text, 128);
+      const mod = st.moduleSpecifier.text;
+      recordExt(mod);
+      const ic = st.importClause;
+      const isTypeOnly = Boolean(
+        ic && (
+          ic.isTypeOnly ||
+          (!ic.name && ic.namedBindings && ts.isNamedImports(ic.namedBindings) &&
+           ic.namedBindings.elements.length > 0 &&
+           ic.namedBindings.elements.every((el) => el.isTypeOnly))
+        )
+      );
+      pushU(isTypeOnly ? typeSpecs : specs, mod, 128);
     } else if (ts.isExportDeclaration(st)) {
       if (st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier)) {
-        pushU(specs, st.moduleSpecifier.text, 128);
+        const mod = st.moduleSpecifier.text;
+        recordExt(mod);
+        const isTypeOnly = Boolean(
+          st.isTypeOnly ||
+          (st.exportClause && ts.isNamedExports(st.exportClause) &&
+           st.exportClause.elements.length > 0 &&
+           st.exportClause.elements.every((el) => el.isTypeOnly))
+        );
+        pushU(isTypeOnly ? typeSpecs : specs, mod, 128);
       }
       if (st.exportClause && ts.isNamedExports(st.exportClause)) {
         for (const el of st.exportClause.elements) pushU(exps, el.name.text, 32);
@@ -1215,7 +1252,7 @@ for (const item of input.files) {
     ts.forEachChild(node, walk);
   }
   walk(sf);
-  out[rel] = { specs, exports: exps, api_refs: apiRefs };
+  out[rel] = { specs, type_specs: typeSpecs, ext_pkgs: extPkgs, exports: exps, api_refs: apiRefs };
 }
 process.stdout.write(JSON.stringify(out));
 """
@@ -1277,6 +1314,10 @@ def _resolve_ts_runtime_trusted(root_res: Path | None = None) -> tuple[str, str]
 
 
 def _candidate_cache_dirs() -> list[Path]:
+    override = os.environ.get("FLEET_REPO_MAP_CACHE_DIR", "").strip()
+    if override:
+        _check_path_cleanroom(override, "env:FLEET_REPO_MAP_CACHE_DIR")
+        return [Path(override) / "fleet-repo-map"]
     dirs: list[Path] = []
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if xdg:
@@ -1288,24 +1329,53 @@ def _candidate_cache_dirs() -> list[Path]:
     return dirs
 
 
+def _open_dir_fd_no_symlink(target_dir: Path, *, create: bool = False, mode: int = 0o755) -> int | None:
+    """Walk/create `target_dir` segment-by-segment anchored by `dir_fd` with `O_NOFOLLOW` (zero TOCTOU race)."""
+    raw_str = str(target_dir)
+    _check_path_cleanroom(raw_str, "dir_path")
+    if ".." in target_dir.parts:
+        return None
+    anchored = target_dir if target_dir.is_absolute() else (Path(os.getcwd()) / target_dir)
+    _check_path_cleanroom(str(anchored), "dir_path_anchored")
+    if not anchored.anchor:
+        return None
+    o_dir = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dfd = os.open(anchored.anchor, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return None
+    try:
+        for seg in anchored.parts[1:]:
+            if seg in ("", "."):
+                continue
+            if create:
+                try:
+                    os.mkdir(seg, mode, dir_fd=dfd)
+                except FileExistsError:
+                    pass
+            next_fd = os.open(seg, o_dir, dir_fd=dfd)
+            os.close(dfd)
+            dfd = next_fd
+        return dfd
+    except OSError:
+        os.close(dfd)
+        return None
+
+
 def _open_verified_private_dir_safe(p: Path, create: bool = True) -> int | None:
     """Open private UID-owned 0700 cache dir via O_DIRECTORY|O_NOFOLLOW + fstat verification."""
     _check_path_cleanroom(str(p), "cache_dir")
+    if ".." in p.parts:
+        return None
+    anchored = p if p.is_absolute() else (Path(os.getcwd()) / p)
+    _check_path_cleanroom(str(anchored), "cache_dir_anchored")
     try:
-        if os.path.lexists(p):
-            _check_path_cleanroom(str(p.resolve()), "cache_dir_resolved")
+        if os.path.lexists(anchored):
+            _check_path_cleanroom(str(anchored.resolve()), "cache_dir_resolved")
     except OSError:
         pass
-    try:
-        if p.parent.is_symlink():
-            return None
-        if create:
-            if p.is_symlink():
-                return None
-            if not os.path.lexists(p):
-                p.mkdir(parents=True, mode=0o700, exist_ok=True)
-        dfd = os.open(str(p), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-    except OSError:
+    dfd = _open_dir_fd_no_symlink(anchored, create=create, mode=0o700)
+    if dfd is None:
         return None
     try:
         st = os.fstat(dfd)
@@ -1337,15 +1407,27 @@ def _open_verified_private_dir_safe(p: Path, create: bool = True) -> int | None:
         return None
 
 
+LIVE_CACHE_FILE_RE = re.compile(r"^(?:(?:graph|snapshot|snap|map)-[0-9a-f]{24}|legacy-[A-Za-z0-9_-]+)\.json(?:\.gz)?$")
+CI_CACHE_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+-[0-9a-f]{12}\.json\.gz$")
+
+
 def _evict_cache_dir_fd(
     dfd: int,
     keep_name: str | None = None,
     max_files: int | None = None,
     max_bytes: int | None = None,
+    ttl_s: int | None = None,
+    owned_re: re.Pattern[str] | None = None,
 ) -> tuple[int, int]:
-    """Enforce TTL, file count, and byte cap on a verified dir_fd; return (kept_files, kept_bytes)."""
+    """Enforce TTL, file count, and byte cap on a verified dir_fd; return (kept_files, kept_bytes).
+
+    Only considers filenames matching `owned_re` (default: LIVE_CACHE_FILE_RE) so custom
+    cache dirs (`FLEET_REPO_MAP_CACHE_DIR`) never touch or delete unrelated JSON files.
+    """
     limit_files = LIVE_CACHE_MAX_FILES if max_files is None else max(0, max_files)
     limit_bytes = LIVE_CACHE_MAX_BYTES if max_bytes is None else max(0, max_bytes)
+    eff_ttl_s = LIVE_CACHE_TTL_S if ttl_s is None else ttl_s
+    eff_re = LIVE_CACHE_FILE_RE if owned_re is None else owned_re
     now = time.time()
     entries: list[tuple[float, str, int]] = []
     keep_count = 0
@@ -1355,7 +1437,7 @@ def _evict_cache_dir_fd(
             for ent in it:
                 name = ent.name
                 is_tmp = name.startswith(".") and name.endswith(".tmp")
-                is_cache = name.endswith(".json.gz") or name.endswith(".json")
+                is_cache = bool(eff_re.fullmatch(name))
                 if not is_cache and not is_tmp:
                     continue
                 try:
@@ -1377,7 +1459,7 @@ def _evict_cache_dir_fd(
                     keep_count += 1
                     keep_bytes += st.st_size
                     continue
-                if LIVE_CACHE_TTL_S > 0 and (now - st.st_mtime) > LIVE_CACHE_TTL_S:
+                if eff_ttl_s > 0 and (now - st.st_mtime) > eff_ttl_s:
                     try:
                         os.unlink(name, dir_fd=dfd)
                     except OSError:
@@ -1984,7 +2066,8 @@ def _resolve_tsconfig_options(
         data = parsed_cache[tsconfig_rel]
     else:
         if len(parsed_cache) >= TSCONFIG_MAX_FILES:
-            budget_state["truncated"] += 1
+            budget_state.setdefault("truncated_paths", set()).add(tsconfig_rel)
+            budget_state["truncated"] = len(budget_state["truncated_paths"])
             return None, tdir, "", tdir, False
         raw, err = _safe_read_text_rel(root_res, tsconfig_rel, max_bytes=256 * 1024)
         if err == "too-large":
@@ -2142,7 +2225,8 @@ def _load_monorepo_ts_context(root_res: Path, mat_set: set[str], files_set: set[
     for tc in tsconfigs:
         tdir = "" if "/" not in tc else tc.rsplit("/", 1)[0]
         if tc not in parsed_cache and len(parsed_cache) >= TSCONFIG_MAX_FILES:
-            budget_state["truncated"] += 1
+            budget_state.setdefault("truncated_paths", set()).add(tc)
+            budget_state["truncated"] = len(budget_state["truncated_paths"])
             continue
         opts = _resolve_tsconfig_options(
             root_res,
@@ -2283,11 +2367,304 @@ RUST_MOD_RE = re.compile(r'(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+
 RUST_PUB_RE = re.compile(r'(?m)^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type)\s+([A-Za-z0-9_]+)')
 
 
+def _is_generated_type_file(rel: str) -> bool:
+    low = rel.lower()
+    base = Path(low).name
+    return (
+        base in ("database.types.ts", "database.ts", "schema.gen.ts", "openapi.gen.ts")
+        and ("types/" in low or "supabase/" in low or base.endswith((".types.ts", ".gen.ts")))
+    ) or low.endswith((".generated.ts", ".gen.ts", "database.types.ts"))
+
+
+def _tarjan_cycles(nodes: list[str], adj: dict[str, list[str]]) -> list[list[str]]:
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    tarjan_stack: list[str] = []
+    cycles: list[list[str]] = []
+    for start in nodes:
+        if start in indices:
+            continue
+        call_stack: list[tuple[str, int]] = [(start, 0)]
+        indices[start] = lowlink[start] = index_counter
+        index_counter += 1
+        tarjan_stack.append(start)
+        on_stack.add(start)
+        while call_stack:
+            v, idx_i = call_stack[-1]
+            nbrs = adj.get(v, [])
+            if idx_i < len(nbrs):
+                call_stack[-1] = (v, idx_i + 1)
+                w = nbrs[idx_i]
+                if w not in indices:
+                    indices[w] = lowlink[w] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, 0))
+                elif w in on_stack:
+                    if indices[w] < lowlink[v]:
+                        lowlink[v] = indices[w]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent_v = call_stack[-1][0]
+                    if lowlink[v] < lowlink[parent_v]:
+                        lowlink[parent_v] = lowlink[v]
+                if lowlink[v] == indices[v]:
+                    comp: list[str] = []
+                    while True:
+                        w = tarjan_stack.pop()
+                        on_stack.discard(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    if len(comp) >= 2:
+                        cycles.append(sorted(comp))
+    cycles.sort(key=lambda c: (len(c), c[0]))
+    return cycles
+
+
+def _strip_ts_comments_preserve_strings(src: str) -> str:
+    """Strip JS/TS `//` and `/* */` comments while preserving string/template literals and line counts."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch in ("'", '"', "`"):
+            q = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c2 = src[i]
+                out.append(c2)
+                if c2 == "\\" and i + 1 < n:
+                    out.append(src[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c2 == q:
+                    break
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                out.append("\n" if src[i] == "\n" else " ")
+                i += 1
+            i = min(n, i + 2)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_go_brace_end(text: str, open_idx: int) -> int:
+    """Find the matching `}` for the `{` at `open_idx` in Go source, skipping strings, runes, and comments."""
+    depth = 0
+    in_str: str | None = None
+    i_c = open_idx
+    n_c = len(text)
+    while i_c < n_c:
+        ch = text[i_c]
+        if in_str:
+            if in_str == "`":
+                if ch == "`":
+                    in_str = None
+            else:
+                if ch == "\\":
+                    i_c += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+        else:
+            if ch in ('"', "`", "'"):
+                in_str = ch
+            elif ch == "/" and i_c + 1 < n_c and text[i_c + 1] == "/":
+                nl = text.find("\n", i_c)
+                i_c = n_c if nl == -1 else nl
+            elif ch == "/" and i_c + 1 < n_c and text[i_c + 1] == "*":
+                end_c = text.find("*/", i_c + 2)
+                i_c = n_c if end_c == -1 else end_c + 1
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return i_c
+        i_c += 1
+    return n_c - 1
+
+
+def _strip_go_comments_and_strings(text: str) -> str:
+    """Replace Go comments and string/rune literals with spaces (preserving newlines) for code-only selector matching."""
+    out: list[str] = []
+    i_c = 0
+    n_c = len(text)
+    while i_c < n_c:
+        ch = text[i_c]
+        if ch == "`":
+            out.append(" ")
+            i_c += 1
+            while i_c < n_c and text[i_c] != "`":
+                out.append("\n" if text[i_c] == "\n" else " ")
+                i_c += 1
+            out.append(" ")
+            i_c = min(n_c, i_c + 1)
+            continue
+        if ch in ('"', "'"):
+            q = ch
+            out.append(" ")
+            i_c += 1
+            while i_c < n_c:
+                c2 = text[i_c]
+                if c2 == "\\" and i_c + 1 < n_c:
+                    out.append("  ")
+                    i_c += 2
+                    continue
+                out.append("\n" if c2 == "\n" else " ")
+                i_c += 1
+                if c2 == q:
+                    break
+            continue
+        if ch == "/" and i_c + 1 < n_c and text[i_c + 1] == "/":
+            while i_c < n_c and text[i_c] != "\n":
+                out.append(" ")
+                i_c += 1
+            continue
+        if ch == "/" and i_c + 1 < n_c and text[i_c + 1] == "*":
+            out.append("  ")
+            i_c += 2
+            while i_c + 1 < n_c and not (text[i_c] == "*" and text[i_c + 1] == "/"):
+                out.append("\n" if text[i_c] == "\n" else " ")
+                i_c += 1
+            out.append("  ")
+            i_c = min(n_c, i_c + 2)
+            continue
+        out.append(ch)
+        i_c += 1
+    return "".join(out)
+
+
+def _extract_go_handler_body(h_src: str, hname: str) -> str:
+    """Extract the exact brace-delimited Go function body for `hname`, stopping at its closing `}`."""
+    hm = re.search(rf"(?m)^func\s+(?:\([^)]*\)\s*)?{re.escape(hname)}\s*\(", h_src)
+    if not hm:
+        return ""
+    # Find opening `{` of the function body starting after the parameter list `(...)`
+    n_c = len(h_src)
+    pos = hm.end() - 1
+    p_depth = 0
+    in_str: str | None = None
+    after_params = False
+    open_brace = -1
+    while pos < n_c:
+        ch = h_src[pos]
+        if in_str:
+            if in_str == "`":
+                if ch == "`":
+                    in_str = None
+            else:
+                if ch == "\\":
+                    pos += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+        else:
+            if ch in ('"', "`", "'"):
+                in_str = ch
+            elif ch == "/" and pos + 1 < n_c and h_src[pos + 1] == "/":
+                nl = h_src.find("\n", pos)
+                pos = n_c if nl == -1 else nl
+            elif ch == "/" and pos + 1 < n_c and h_src[pos + 1] == "*":
+                ec = h_src.find("*/", pos + 2)
+                pos = n_c if ec == -1 else ec + 1
+            elif ch == "(":
+                p_depth += 1
+            elif ch == ")":
+                p_depth = max(0, p_depth - 1)
+                if p_depth == 0:
+                    after_params = True
+            elif ch == "{" and after_params and p_depth == 0:
+                # Skip inline `interface{}` / `struct{}` in return type declarations
+                before = h_src[max(0, pos - 16) : pos].rstrip()
+                if before.endswith("interface") or before.endswith("struct"):
+                    pos = _find_go_brace_end(h_src, pos) + 1
+                    continue
+                open_brace = pos
+                break
+        pos += 1
+    if open_brace == -1:
+        return ""
+    close_brace = _find_go_brace_end(h_src, open_brace)
+    return h_src[hm.start() : close_brace + 1]
+
+
+def _extract_go_pkg_string_consts(h_src: str) -> dict[str, str]:
+    """Extract package-level (brace-depth 0) Go `const`/`var` string declarations (`name -> literal`)."""
+    consts: dict[str, str] = {}
+    n_c = len(h_src)
+    depth = 0
+    in_str: str | None = None
+    top_chunks: list[str] = []
+    cur_start = 0
+    i_c = 0
+    while i_c < n_c:
+        ch = h_src[i_c]
+        if in_str:
+            if in_str == "`":
+                if ch == "`":
+                    in_str = None
+            else:
+                if ch == "\\":
+                    i_c += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+        else:
+            if ch in ('"', "`", "'"):
+                in_str = ch
+            elif ch == "/" and i_c + 1 < n_c and h_src[i_c + 1] == "/":
+                nl = h_src.find("\n", i_c)
+                i_c = n_c if nl == -1 else nl
+            elif ch == "/" and i_c + 1 < n_c and h_src[i_c + 1] == "*":
+                ec = h_src.find("*/", i_c + 2)
+                i_c = n_c if ec == -1 else ec + 1
+            elif ch == "{":
+                if depth == 0:
+                    top_chunks.append(h_src[cur_start:i_c])
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+                if depth == 0:
+                    cur_start = i_c + 1
+        i_c += 1
+    if depth == 0 and cur_start < n_c:
+        top_chunks.append(h_src[cur_start:])
+    top_src = "\n".join(top_chunks)
+    # Match standalone `const/var name [string] = "..."` and grouped `const/var ( name = "..." )`
+    assign_re = re.compile(
+        r"(?m)^\s*(?:(?:const|var)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:string\s*)?=\s*(`[^`]*`|\"(?:\\.|[^\"\\])*\")"
+    )
+    for m in assign_re.finditer(top_src):
+        consts[m.group(1)] = m.group(2)
+    return consts
+
+
 def _extract_code_graph(root_res: Path, files: list[str], materialized_files: list[str]) -> dict:
     """Extract polyglot module import graph, top exported symbols, and test->source/route refs."""
     files_set = set(files)
     mat_set = set(materialized_files)
     edges: dict[str, set[str]] = collections.defaultdict(set)
+    runtime_edges: dict[str, set[str]] = collections.defaultdict(set)
+    type_edges: dict[str, set[str]] = collections.defaultdict(set)
+    ext_pkg_imports: dict[str, list[str]] = {}
     exports_map: dict[str, list[str]] = {}
     lang_map: dict[str, str] = {}
     test_api_refs: dict[str, set[str]] = collections.defaultdict(set)
@@ -2333,6 +2710,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
     ts_parser = "none"
 
     # 1. TypeScript / JavaScript extraction (chunked Node + typescript@5.9.3 AST when available)
+    ts_ctx: dict = {"ordered_dirs": [], "by_dir": {"": []}, "workspace_pkgs": {}}
     if ts_files:
         ts_ctx = _load_monorepo_ts_context(root_res, mat_set, files_set)
         if ts_ctx.get("truncated_tsconfigs", 0) > 0:
@@ -2395,15 +2773,34 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
         elif ts_payload_files:
             ts_parser = "regex-fallback"
 
+        # Grammar-safe type-only import/export-from regexes (NEVER cross `=` or `;` statement boundaries!)
+        ts_type_imp_fb_re = re.compile(
+            r"(?ms)^\s*(?:import|export)\s+type\s+"
+            r"(?:\{[^};=]*\}|\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?|"
+            r"[A-Za-z_$][A-Za-z0-9_$]*(?:\s*,\s*(?:\{[^};=]*\}|\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*))?)"
+            r"\s+from\s+['\"]([^'\"]+)['\"]\s*;?"
+        )
+        ts_inline_type_imp_fb_re = re.compile(
+            r"(?ms)^\s*(?:import|export)\s*\{\s*"
+            r"(?:type\s+[A-Za-z_$][A-Za-z0-9_$]*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*(?:,\s*)?)+\s*\}"
+            r"\s+from\s+['\"]([^'\"]+)['\"]\s*;?"
+        )
         for rel, txt in ts_sources.items():
             if rel in ts_parsed:
                 rec = ts_parsed[rel]
                 specs = rec.get("specs", [])
+                type_specs = rec.get("type_specs", [])
+                epkgs = rec.get("ext_pkgs", [])
                 exps = rec.get("exports", [])
                 api_refs = rec.get("api_refs", [])
             else:
-                specs = [m.group(1) or m.group(2) for m in TS_IMPORT_FALLBACK_RE.finditer(txt)]
-                exps = list(dict.fromkeys(m.group(1) for m in TS_EXPORT_FALLBACK_RE.finditer(txt)))[:32]
+                txt_clean = _strip_ts_comments_preserve_strings(txt)
+                type_specs = [m.group(1) for m in ts_type_imp_fb_re.finditer(txt_clean)]
+                type_specs.extend(m.group(1) for m in ts_inline_type_imp_fb_re.finditer(txt_clean))
+                txt_no_type = ts_inline_type_imp_fb_re.sub("", ts_type_imp_fb_re.sub("", txt_clean))
+                specs = [m.group(1) or m.group(2) for m in TS_IMPORT_FALLBACK_RE.finditer(txt_no_type)]
+                epkgs = sorted({x for x in (specs + type_specs) if x and (x.startswith("@kj/") or x.startswith("@kjgryboski/"))})
+                exps = list(dict.fromkeys(m.group(1) for m in TS_EXPORT_FALLBACK_RE.finditer(txt_clean)))[:32]
                 if _is_test_file(rel):
                     raw_refs: list[str] = []
                     for m in re.finditer(r"['\"`](?:[^'\"`]*?)(/api/[A-Za-z0-9_.\-\[\]/${}*]+)(?:\?[^'\"`]*)?['\"`]", txt):
@@ -2415,10 +2812,19 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                     api_refs = []
             if exps:
                 exports_map[rel] = exps
+            if epkgs:
+                ext_pkg_imports[rel] = sorted(set(epkgs))
             for sp in specs:
                 tgt = _resolve_ts_spec(rel, sp, files_set, ts_ctx)
                 if tgt:
                     edges[rel].add(tgt)
+                    runtime_edges[rel].add(tgt)
+            for sp in type_specs:
+                tgt = _resolve_ts_spec(rel, sp, files_set, ts_ctx)
+                if tgt:
+                    edges[rel].add(tgt)
+                    if tgt not in runtime_edges[rel]:
+                        type_edges[rel].add(tgt)
             for ar in api_refs:
                 test_api_refs[rel].add(ar)
 
@@ -2450,6 +2856,10 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
             d = str(Path(rel).parent).replace("\\", "/")
             if d not in go_pkg_rep:
                 go_pkg_rep[d] = rel
+        go_dir_non_test: dict[str, list[str]] = collections.defaultdict(list)
+        go_sources: dict[str, str] = {}
+        go_sym_to_file: dict[tuple[str, str], str] = {}
+        go_func_all_re = re.compile(r"(?m)^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(")
         for rel in go_files[:GO_MAX_FILES]:
             txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
             if err == "too-large":
@@ -2457,9 +2867,20 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                 continue
             if err or txt is None:
                 continue
+            go_sources[rel] = txt
+            d = str(Path(rel).parent).replace("\\", "/")
+            if not rel.endswith("_test.go"):
+                go_dir_non_test[d].append(rel)
+                for fm in go_func_all_re.finditer(txt):
+                    fn_name = fm.group(1)
+                    if len(fn_name) >= 4:
+                        go_sym_to_file.setdefault((d, fn_name), rel)
             exps = list(dict.fromkeys(m.group(1) for m in GO_EXPORT_RE.finditer(txt)))[:16]
             if exps:
                 exports_map[rel] = exps
+                if not rel.endswith("_test.go"):
+                    for ex_sym in exps:
+                        go_sym_to_file.setdefault((d, ex_sym), rel)
             imps = [m.group(1) for m in GO_IMPORT_SINGLE_RE.finditer(txt)]
             for blk in GO_IMPORT_BLOCK_RE.finditer(txt):
                 imps.extend(m.group(1) for m in GO_STR_RE.finditer(blk.group(1)))
@@ -2471,6 +2892,46 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                         tgt = go_pkg_rep.get(pkg_dir)
                         if tgt and tgt != rel:
                             edges[rel].add(tgt)
+                            runtime_edges[rel].add(tgt)
+        # Same-package Go *_test.go linkage (stem match + prefix match + direct symbol call match)
+        go_dir_stems: dict[str, list[tuple[str, str]]] = {
+            d: sorted(((Path(f).stem, f) for f in flist), key=lambda kv: (-len(kv[0]), kv[0]))
+            for d, flist in go_dir_non_test.items()
+        }
+        go_dir_syms: dict[str, dict[str, str]] = collections.defaultdict(dict)
+        for (d, sym_name), f_rel in go_sym_to_file.items():
+            go_dir_syms[d][sym_name] = f_rel
+        go_ident_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{3,})\b")
+        for rel, txt in go_sources.items():
+            if not rel.endswith("_test.go"):
+                continue
+            d = str(Path(rel).parent).replace("\\", "/")
+            sibs = go_dir_stems.get(d, [])
+            if not sibs:
+                continue
+            tstem = Path(rel).stem[:-5]  # strip `_test`
+            matched_any = False
+            for sstem, sfile in sibs:
+                if tstem == sstem or tstem.startswith(sstem + "_"):
+                    edges[rel].add(sfile)
+                    matched_any = True
+                    if tstem == sstem:
+                        break
+            dsyms = go_dir_syms.get(d)
+            if dsyms:
+                seen_syms = set(go_ident_re.findall(txt))
+                hits = 0
+                for sym_name in sorted(seen_syms):
+                    sf = dsyms.get(sym_name)
+                    if sf:
+                        edges[rel].add(sf)
+                        matched_any = True
+                        hits += 1
+                        if hits >= 24:
+                            break
+            if not matched_any and len(sibs) <= 4:
+                for _, sfile in sibs:
+                    edges[rel].add(sfile)
 
     # 3. Python extraction (stdlib ast)
     if py_files:
@@ -2557,14 +3018,24 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                             edges[rel].add(cand)
                             break
 
-    # Rank production hubs with damped PageRank + detect cycles via iterative Tarjan SCC
+    # Ensure Python/Rust edges are counted in runtime_edges too
+    for f, tgts in edges.items():
+        if lang_map.get(f) in ("python", "rust"):
+            runtime_edges[f].update(tgts)
+
+    # Rank production hubs with damped PageRank (excluding pure generated schema type files)
     prod_nodes = sorted({f for f in lang_map if not _is_test_file(f)})
+    schema_type_files = sorted(f for f in prod_nodes if _is_generated_type_file(f))
+    schema_type_set = set(schema_type_files)
     prod_set = set(prod_nodes)
     prod_out: dict[str, list[str]] = {}
+    prod_rt_out: dict[str, list[str]] = {}
     prod_in_deg: dict[str, int] = {f: 0 for f in prod_nodes}
     for f in prod_nodes:
         outs = sorted(t for t in edges.get(f, ()) if t in prod_set and t != f)
+        rt_outs = sorted(t for t in runtime_edges.get(f, ()) if t in prod_set and t != f)
         prod_out[f] = outs
+        prod_rt_out[f] = rt_outs
         for t in outs:
             prod_in_deg[t] = prod_in_deg.get(t, 0) + 1
 
@@ -2584,7 +3055,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                         nxt[t] += share
             pr = nxt
         ranked = sorted(
-            prod_nodes,
+            (f for f in prod_nodes if f not in schema_type_set),
             key=lambda f: (-round(pr[f], 8), -prod_in_deg[f], f),
         )
         for f in ranked[:30]:
@@ -2598,57 +3069,15 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                 "exports": exports_map.get(f, [])[:8],
             })
 
-    # Iterative Tarjan SCC for circular import detection (safe for 10k+ nodes, zero recursion overflow)
-    index_counter = 0
-    indices: dict[str, int] = {}
-    lowlink: dict[str, int] = {}
-    on_stack: set[str] = set()
-    tarjan_stack: list[str] = []
-    cycles: list[list[str]] = []
+    # Iterative Tarjan SCC on RUNTIME edges only (eliminates `import type` false positives)
+    cycles = _tarjan_cycles(prod_nodes, prod_rt_out)
+    all_cycles = _tarjan_cycles(prod_nodes, prod_out)
+    rt_cycle_tuples = {tuple(c) for c in cycles}
+    type_cycles = [c for c in all_cycles if tuple(c) not in rt_cycle_tuples]
 
-    for start in prod_nodes:
-        if start in indices:
-            continue
-        call_stack: list[tuple[str, int]] = [(start, 0)]
-        indices[start] = lowlink[start] = index_counter
-        index_counter += 1
-        tarjan_stack.append(start)
-        on_stack.add(start)
-        while call_stack:
-            v, idx_i = call_stack[-1]
-            nbrs = prod_out[v]
-            if idx_i < len(nbrs):
-                call_stack[-1] = (v, idx_i + 1)
-                w = nbrs[idx_i]
-                if w not in indices:
-                    indices[w] = lowlink[w] = index_counter
-                    index_counter += 1
-                    tarjan_stack.append(w)
-                    on_stack.add(w)
-                    call_stack.append((w, 0))
-                elif w in on_stack:
-                    if indices[w] < lowlink[v]:
-                        lowlink[v] = indices[w]
-            else:
-                call_stack.pop()
-                if call_stack:
-                    parent_v = call_stack[-1][0]
-                    if lowlink[v] < lowlink[parent_v]:
-                        lowlink[parent_v] = lowlink[v]
-                if lowlink[v] == indices[v]:
-                    comp: list[str] = []
-                    while True:
-                        w = tarjan_stack.pop()
-                        on_stack.discard(w)
-                        comp.append(w)
-                        if w == v:
-                            break
-                    if len(comp) >= 2:
-                        cycles.append(sorted(comp))
-    cycles.sort(key=lambda c: (len(c), c[0]))
-
-    # Build reverse import & test linkage maps
+    # Build reverse import (all + runtime-only) & test linkage maps
     imported_by: dict[str, list[str]] = collections.defaultdict(list)
+    runtime_imported_by: dict[str, list[str]] = collections.defaultdict(list)
     tested_by: dict[str, list[str]] = collections.defaultdict(list)
     for src_f, tgts in sorted(edges.items()):
         is_t = _is_test_file(src_f)
@@ -2657,22 +3086,34 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                 tested_by[tgt].append(src_f)
             else:
                 imported_by[tgt].append(src_f)
+    for src_f, tgts in sorted(runtime_edges.items()):
+        if not _is_test_file(src_f):
+            for tgt in sorted(tgts):
+                runtime_imported_by[tgt].append(src_f)
 
     return {
         "lang": lang_map,
         "imports": {k: sorted(v) for k, v in sorted(edges.items()) if v},
+        "runtime_imports": {k: sorted(v) for k, v in sorted(runtime_edges.items()) if v},
+        "runtime_imported_by": {k: sorted(set(v)) for k, v in sorted(runtime_imported_by.items())},
+        "type_imports": {k: sorted(v) for k, v in sorted(type_edges.items()) if v},
+        "external_pkg_imports": ext_pkg_imports,
         "imported_by": {k: sorted(set(v)) for k, v in sorted(imported_by.items())},
         "exports": exports_map,
         "tested_by": {k: sorted(set(v)) for k, v in sorted(tested_by.items())},
         "test_api_refs": {k: sorted(v) for k, v in sorted(test_api_refs.items()) if v},
         "hubs": hubs,
+        "schema_type_files": schema_type_files,
         "cycles": cycles[:20],
         "cycle_count": len(cycles),
+        "type_cycles": type_cycles[:20],
+        "type_cycle_count": len(type_cycles),
         "truncated_files": truncated_files,
         "skipped_large_files": len(skipped_large_paths),
         "skipped_large_paths": sorted(skipped_large_paths),
         "ts_parser": ts_parser,
         "discovery_errors": discovery_errors,
+        "ts_ctx": ts_ctx,
     }
 
 
@@ -2685,6 +3126,9 @@ def _match_manifest_docs_for_path(rel: str, manifest_routes: list[dict]) -> list
             if not isinstance(pat, str):
                 continue
             pnorm = pat.lstrip("./")
+            if pnorm in ("*", "**", "**/*"):
+                matched = True
+                break
             if pnorm.endswith("/**"):
                 if rel.startswith(pnorm[:-2]) or rel == pnorm[:-3]:
                     matched = True
@@ -2705,6 +3149,9 @@ def _load_manifest_routes(root_res: Path) -> list[dict]:
     if not isinstance(cm, dict):
         return []
     out: list[dict] = []
+    always_val = cm.get("always")
+    if isinstance(always_val, list) and always_val:
+        out.append({"name": "always", "paths": ["**/*"], "documents": always_val})
     for key in ("routes", "topics", "scopes"):
         val = cm.get(key)
         if isinstance(val, list):
@@ -2712,6 +3159,32 @@ def _load_manifest_routes(root_res: Path) -> list[dict]:
                 if isinstance(entry, dict):
                     out.append(entry)
     return out
+
+
+def _resolve_ancestor_docs(rel: str, all_files_set: set[str], has_manifest_always: bool) -> list[str]:
+    """Walk nearest-ancestor module CLAUDE.md/AGENTS.md up to root (+ root guides if no manifest always)."""
+    docs: list[str] = []
+    parts = Path(rel).parent.parts
+    # Nearest-first directory walk for module-specific CLAUDE.md / AGENTS.md
+    for depth in range(len(parts), 0, -1):
+        prefix = "/".join(parts[:depth])
+        for fname in ("CLAUDE.md", "AGENTS.md"):
+            cand = f"{prefix}/{fname}"
+            if cand in all_files_set and cand not in docs:
+                docs.append(cand)
+    if not has_manifest_always:
+        for root_doc in (
+            "AGENTS.md",
+            "CLAUDE.md",
+            "ARCHITECTURE.md",
+            "CONSTITUTION.md",
+            "docs/repo-map.md",
+            "docs/generated/REPO-MAP.md",
+            "REPO-MAP.md",
+        ):
+            if root_doc in all_files_set and root_doc not in docs:
+                docs.append(root_doc)
+    return docs
 
 
 def _sql_rpc_base_name(key: str) -> str:
@@ -3033,7 +3506,791 @@ def _extract_turso_tables(
     return tables, callers_by_key, trunc_count, trunc_errors, turso_skipped_large
 
 
-def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: bool = False) -> tuple[dict, bool]:
+
+SERVICE_FROM_RE = re.compile(
+    r"(?<!\bBuffer)(?<!\bArray)(?<!\bObject)\.from\s*(?:<[\s\S]{0,120}?>)?\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)['\"]"
+)
+SERVICE_RPC_RE = re.compile(
+    r"\.rpc\s*(?:<[\s\S]{0,120}?>)?\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)['\"]"
+)
+GO_SQL_TBL_RE = re.compile(
+    r"\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:ONLY\s+)?(?:(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?\.)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?)",
+    re.IGNORECASE,
+)
+GO_SQL_RPC_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?\.)?\"?([a-z_][a-z0-9_]{2,})\"?)\s*\(",
+)
+GO_CHI_METHOD_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)(?:\.With\([^)]*\))?\.(Get|Post|Put|Patch|Delete|Head|Options)\s*\(\s*\"([^\"]+)\"\s*,\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)?"
+)
+GO_CHI_ROUTE_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\.Route\s*\(\s*\"([^\"]+)\"\s*,\s*func\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s+"
+)
+GO_CHI_GROUP_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\.Group\s*\(\s*func\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s+"
+)
+GO_REGISTER_CALL_RE = re.compile(
+    r"\b(?:[A-Za-z_][A-Za-z0-9_]*\.)?(register[A-Za-z0-9_]+)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)"
+)
+GO_REGISTER_DEF_RE = re.compile(
+    r"(?m)^func\s+(?:\([^)]*\)\s*)?(register[A-Za-z0-9_]+)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s+"
+)
+GO_HANDLER_DEF_RE = re.compile(
+    r"(?m)^func\s+(?:\([^)]*\)\s*)?(handle[A-Za-z0-9_]+)\s*\("
+)
+GO_ROLE_GUARD_RE = re.compile(
+    r"\b(Role[A-Z][A-Za-z0-9_]*|requireFacilityRole|requireAdmin|authorizeOpsRequest|serveTenantReadJSON|serveTenantWriteJSON|verifyWebhook|verifyStripe|verifyClerk|verifyTwilio|verifyResend)\b"
+)
+
+
+def _join_url_path(prefix: str, sub: str) -> str:
+    p = prefix.rstrip("/")
+    s_part = sub.strip()
+    if not s_part or s_part == "/":
+        return p or "/"
+    if not s_part.startswith("/"):
+        s_part = "/" + s_part
+    return (p + s_part) if p else s_part
+
+
+def _norm_route_template(path: str) -> str:
+    """Normalize `/v1/facilities/{facilityID}` and `/v1/facilities/{id}` to comparable form."""
+    return re.sub(r"\{[^}]+\}", "{*}", path.rstrip("/") or "/")
+
+
+def _parse_openapi_routes(root_res: Path, mat_set: set[str]) -> list[dict]:
+    """Parse OpenAPI 3.x YAML paths, methods, operationIds, tags, and security posture."""
+    oa_files = sorted(
+        f for f in mat_set
+        if f.endswith(("openapi.yaml", "openapi.yml")) and not _match_cleanroom(f)
+    )
+    if not oa_files:
+        return []
+    txt, err = _safe_read_text_rel(root_res, oa_files[0], max_bytes=2 * 1024 * 1024)
+    if err or not txt:
+        return []
+    routes: list[dict] = []
+    in_paths = False
+    cur_path: str | None = None
+    cur_method: str | None = None
+    cur_methods: dict[str, dict] = {}
+
+    def _flush() -> None:
+        nonlocal cur_path, cur_methods
+        if cur_path and cur_methods:
+            methods = sorted(cur_methods.keys())
+            op_ids = [cur_methods[m]["op_id"] for m in methods if cur_methods[m].get("op_id")]
+            all_pub = all(cur_methods[m].get("public") for m in methods)
+            if "/webhooks/" in cur_path or cur_path in ("/metrics", "/doctor"):
+                acls = "cron-or-token"
+                aguards = ["openapi:webhook-or-ops"]
+            elif all_pub or cur_path.startswith(("/v1/public/", "/public/", "/.well-known/", "/healthz", "/readyz")):
+                acls = "public-explicit"
+                aguards = ["openapi:public"]
+            else:
+                acls = "session-rbac"
+                aguards = ["openapi:bearerAuth"]
+            routes.append({
+                "kind": "api-route",
+                "route": cur_path,
+                "file": oa_files[0],
+                "methods": methods,
+                "exported_actions": [],
+                "auth_class": acls,
+                "auth_guards": aguards,
+                "rate_limited": False,
+                "uses_service_role": False,
+                "rpcs": [],
+                "tables": [],
+                "operation_ids": op_ids,
+                "source": "openapi",
+            })
+        cur_path = None
+        cur_methods = {}
+
+    for raw_ln in txt.splitlines():
+        if not raw_ln.strip() or raw_ln.lstrip().startswith("#"):
+            continue
+        indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+        stripped = raw_ln.strip()
+        if indent == 0:
+            if stripped == "paths:":
+                in_paths = True
+            elif in_paths:
+                _flush()
+                in_paths = False
+            continue
+        if not in_paths:
+            continue
+        if indent == 2 and ":" in stripped:
+            no_cmt = stripped.split(" #", 1)[0].strip()
+            if no_cmt.endswith(":"):
+                cand_p = no_cmt[:-1].strip().strip("\"'")
+                if cand_p.startswith("/"):
+                    _flush()
+                    cur_path = cand_p
+                    cur_method = None
+        elif indent == 4 and cur_path and stripped.endswith(":"):
+            cand = stripped[:-1].strip().lower()
+            if cand in ("get", "post", "put", "patch", "delete", "head", "options"):
+                cur_method = cand.upper()
+                cur_methods[cur_method] = {"op_id": "", "public": False}
+            else:
+                cur_method = None
+        elif indent == 6 and cur_path and cur_method:
+            if stripped.startswith("operationId:"):
+                cur_methods[cur_method]["op_id"] = stripped.split(":", 1)[1].strip().strip("\"'")
+            elif stripped == "security: []":
+                cur_methods[cur_method]["public"] = True
+    _flush()
+    return routes
+
+
+def _extract_go_openapi_routes(
+    root_res: Path,
+    mat_set: set[str],
+    stacks: list[str],
+) -> tuple[list[dict], dict[str, set[str]]]:
+    """Extract Go Chi HTTP routes + merge with OpenAPI spec; returns (route_items, handler_file_to_routes)."""
+    if "go" not in stacks and "openapi-postgres" not in stacks:
+        return [], {}
+    oa_routes = _parse_openapi_routes(root_res, mat_set)
+    go_http_files = sorted(
+        f for f in mat_set
+        if f.endswith(".go") and not f.endswith("_test.go") and not _match_cleanroom(f)
+        and ("httpapi/" in f or f.endswith("router.go") or f.endswith("routes.go"))
+    )
+    handler_def_file: dict[str, str] = {}
+    handler_guards: dict[str, list[str]] = {}
+    router_texts: dict[str, str] = {}
+    for gf in go_http_files[:200]:
+        txt, err = _safe_read_text_rel(root_res, gf, max_bytes=512 * 1024)
+        if err or not txt:
+            continue
+        router_texts[gf] = txt
+        matches = list(GO_HANDLER_DEF_RE.finditer(txt))
+        for hm in matches:
+            hname = hm.group(1)
+            handler_def_file[hname] = gf
+            body = _extract_go_handler_body(txt, hname) or txt[hm.start() : hm.start() + 3000]
+            gfound = sorted(set(GO_ROLE_GUARD_RE.findall(body)))
+            if gfound:
+                handler_guards[hname] = gfound
+
+    go_by_norm: dict[str, dict] = {}
+    reg_func_prefix: dict[str, str] = {}
+
+    def _walk_chi_scope(text: str, start_i: int, end_i: int, scope_vars: dict[str, str], src_gf: str, collect_routes: bool) -> None:
+        # Find direct Route/Group child scopes at this lexical level so shadowed vars (e.g. `r` -> `r`) never collide!
+        child_spans: list[tuple[int, int, str, str]] = []
+        pos = start_i
+        while pos < end_i:
+            m_rt = GO_CHI_ROUTE_RE.search(text, pos, end_i)
+            m_gr = GO_CHI_GROUP_RE.search(text, pos, end_i)
+            cand = None
+            is_rt = False
+            if m_rt and (not m_gr or m_rt.start() <= m_gr.start()):
+                cand, is_rt = m_rt, True
+            elif m_gr:
+                cand, is_rt = m_gr, False
+            if cand is None:
+                break
+            b_open = text.find("{", cand.end(), end_i)
+            if b_open == -1:
+                pos = cand.end()
+                continue
+            b_close = _find_go_brace_end(text, b_open)
+            if b_close > end_i:
+                b_close = end_i
+            if is_rt:
+                pv, seg, cv = cand.group(1), cand.group(2), cand.group(3)
+                if pv in scope_vars:
+                    child_spans.append((cand.start(), b_open, b_close + 1, cv, _join_url_path(scope_vars[pv], seg)))
+            else:
+                pv, cv = cand.group(1), cand.group(2)
+                if pv in scope_vars:
+                    child_spans.append((cand.start(), b_open, b_close + 1, cv, scope_vars[pv]))
+            pos = b_close + 1
+
+        # Scan non-child slices at this scope level
+        cur = start_i
+        for cs, b_open_c, ce, cv, cpref in child_spans:
+            seg_txt = text[cur:cs]
+            for cm in GO_REGISTER_CALL_RE.finditer(seg_txt):
+                if cm.group(2) in scope_vars:
+                    reg_func_prefix[cm.group(1)] = scope_vars[cm.group(2)]
+            if collect_routes:
+                for mm in GO_CHI_METHOD_RE.finditer(seg_txt):
+                    rv, meth, subp, hname = mm.group(1), mm.group(2).upper(), mm.group(3), mm.group(4) or ""
+                    if rv not in scope_vars:
+                        continue
+                    full_p = _join_url_path(scope_vars[rv], subp)
+                    np = _norm_route_template(full_p)
+                    slot = go_by_norm.setdefault(np, {"route": full_p, "methods": set(), "files": set(), "handlers": set(), "guards": set()})
+                    slot["methods"].add(meth)
+                    slot["files"].add(handler_def_file.get(hname, src_gf))
+                    if hname:
+                        slot["handlers"].add(hname)
+                        slot["guards"].update(handler_guards.get(hname, []))
+            # Recurse into child block with a fresh copy of scope_vars using exact `b_open_c`
+            child_vars = dict(scope_vars)
+            child_vars[cv] = cpref
+            _walk_chi_scope(text, b_open_c + 1, max(b_open_c + 1, ce - 1), child_vars, src_gf, collect_routes)
+            cur = ce
+        tail_txt = text[cur:end_i]
+        for cm in GO_REGISTER_CALL_RE.finditer(tail_txt):
+            if cm.group(2) in scope_vars:
+                reg_func_prefix[cm.group(1)] = scope_vars[cm.group(2)]
+        if collect_routes:
+            for mm in GO_CHI_METHOD_RE.finditer(tail_txt):
+                rv, meth, subp, hname = mm.group(1), mm.group(2).upper(), mm.group(3), mm.group(4) or ""
+                if rv not in scope_vars:
+                    continue
+                full_p = _join_url_path(scope_vars[rv], subp)
+                np = _norm_route_template(full_p)
+                slot = go_by_norm.setdefault(np, {"route": full_p, "methods": set(), "files": set(), "handlers": set(), "guards": set()})
+                slot["methods"].add(meth)
+                slot["files"].add(handler_def_file.get(hname, src_gf))
+                if hname:
+                    slot["handlers"].add(hname)
+                    slot["guards"].update(handler_guards.get(hname, []))
+
+    # Pass 1: walk ONLY the function containing `chi.NewRouter()` (never sibling `register*` helpers in same file!)
+    for gf, txt in router_texts.items():
+        nr_idx = txt.find("chi.NewRouter")
+        if nr_idx != -1:
+            fn_matches = list(re.finditer(r"(?m)^func\s+", txt[:nr_idx]))
+            fn_start = fn_matches[-1].start() if fn_matches else 0
+            fb_open = txt.find("{", fn_start)
+            if fb_open != -1:
+                fb_close = _find_go_brace_end(txt, fb_open)
+                _walk_chi_scope(txt, fb_open + 1, fb_close, {"r": ""}, gf, collect_routes=True)
+    # Pass 2: walk register* helper functions across all httpapi files
+    for gf, txt in router_texts.items():
+        reg_defs = list(GO_REGISTER_DEF_RE.finditer(txt))
+        for idx_d, dm in enumerate(reg_defs):
+            fn_name, param_v = dm.group(1), dm.group(2)
+            b_open = txt.find("{", dm.end())
+            if b_open == -1:
+                continue
+            b_close = _find_go_brace_end(txt, b_open)
+            pref = reg_func_prefix.get(fn_name)
+            if pref is None:
+                pref = "/v1/facilities/{facilityID}" if "facility" in fn_name.lower() else "/v1"
+            _walk_chi_scope(txt, b_open + 1, b_close, {param_v: pref}, gf, collect_routes=True)
+
+    merged: list[dict] = []
+    seen_norms: set[str] = set()
+    handler_file_routes: dict[str, set[str]] = collections.defaultdict(set)
+
+    for oa in oa_routes:
+        np = _norm_route_template(oa["route"])
+        seen_norms.add(np)
+        gb = go_by_norm.get(np)
+        if gb:
+            primary_file = sorted(gb["files"])[0]
+            oa["file"] = primary_file
+            oa["handler_files"] = sorted(gb["files"])
+            oa["handlers"] = sorted(gb["handlers"])
+            oa["methods"] = sorted(set(oa["methods"]) | gb["methods"])
+            oa["auth_guards"] = sorted(set(oa["auth_guards"]) | gb["guards"])
+            for hf in gb["files"]:
+                handler_file_routes[hf].add(oa["route"])
+        merged.append(oa)
+
+    for np, gb in sorted(go_by_norm.items()):
+        if np in seen_norms:
+            continue
+        rpath = gb["route"]
+        primary_file = sorted(gb["files"])[0]
+        if "/webhooks/" in rpath or rpath in ("/metrics", "/doctor"):
+            acls = "cron-or-token"
+        elif rpath.startswith(("/v1/public/", "/public/", "/.well-known/", "/healthz", "/readyz")):
+            acls = "public-explicit"
+        else:
+            acls = "session-rbac"
+        merged.append({
+            "kind": "api-route",
+            "route": rpath,
+            "file": primary_file,
+            "handler_files": sorted(gb["files"]),
+            "handlers": sorted(gb["handlers"]),
+            "methods": sorted(gb["methods"]),
+            "exported_actions": [],
+            "auth_class": acls,
+            "auth_guards": sorted(gb["guards"]) or [f"chi:{acls}"],
+            "rate_limited": False,
+            "uses_service_role": False,
+            "rpcs": [],
+            "tables": [],
+            "source": "go-chi",
+        })
+        for hf in gb["files"]:
+            handler_file_routes[hf].add(rpath)
+
+    return merged, handler_file_routes
+
+
+def _extract_service_and_go_sql_refs(
+    root_res: Path,
+    mat_set: set[str],
+    lang_map: dict[str, str],
+    active_sql_tables: dict[str, dict],
+    active_sql_funcs: dict[str, dict],
+    route_files: set[str],
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Extract direct SQL table & RPC references from non-route TS/JS/Go service files."""
+    if not active_sql_tables and not active_sql_funcs:
+        return {}, {}
+    known_table_names: set[str] = set()
+    sqlite_sym_to_key: dict[str, str] = {}
+    for tk, tv in active_sql_tables.items():
+        tname = (tv.get("name") or tk.split(".")[-1]).lower()
+        known_table_names.add(tname)
+        sym = tv.get("symbol")
+        if sym:
+            sqlite_sym_to_key[sym] = tk
+    known_rpc_names: set[str] = {_sql_rpc_base_name(rk) for rk in active_sql_funcs}
+
+    file_tables: dict[str, set[str]] = collections.defaultdict(set)
+    file_rpcs: dict[str, set[str]] = collections.defaultdict(set)
+
+    ts_cands = sorted(
+        f for f in mat_set
+        if lang_map.get(f) in ("ts", "js")
+        and not _is_test_file(f)
+        and f not in route_files
+        and not _is_generated_type_file(f)
+        and not _match_cleanroom(f)
+    )
+    sql_from_inline_re = re.compile(
+        r"\b(?:FROM|INTO|UPDATE|JOIN)\s+(?:ONLY\s+)?(?:(?:[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?\.)?[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?)",
+        re.IGNORECASE,
+    )
+    sch_chain_re = re.compile(r"\.schema\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)\s*$")
+    decl_alias_re = re.compile(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:[^=;\n{}]+)?\s*="
+    )
+    decl_sch_rhs_re = re.compile(r"\.schema\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)\s*(?:$|(?=(?:as|satisfies)\b))")
+    recv_ident_re = re.compile(r"(?<![A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*$")
+
+    def _mask_ts_strings_only(s: str) -> str:
+        out: list[str] = []
+        i_s = 0
+        n_s = len(s)
+        while i_s < n_s:
+            ch = s[i_s]
+            if ch in ("'", '"', "`"):
+                q = ch
+                out.append(" ")
+                i_s += 1
+                while i_s < n_s:
+                    c2 = s[i_s]
+                    if c2 == "\\" and i_s + 1 < n_s:
+                        out.append("  ")
+                        i_s += 2
+                        continue
+                    out.append("\n" if c2 == "\n" else " ")
+                    i_s += 1
+                    if c2 == q:
+                        break
+                continue
+            out.append(ch)
+            i_s += 1
+        return "".join(out)
+
+    for rel in ts_cands[:TS_MAX_FILES]:
+        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+        if err or not txt:
+            continue
+        txt = _strip_ts_comments_preserve_strings(txt)
+        has_from = ".from(" in txt or ".from<" in txt
+        has_rpc = ".rpc(" in txt or ".rpc<" in txt
+        if has_from or has_rpc:
+            masked_txt = _mask_ts_strings_only(txt)
+            events: list[tuple[int, int, str, object]] = []
+            for idx_ch, ch in enumerate(masked_txt):
+                if ch == "{":
+                    events.append((idx_ch, 0, "open", None))
+                elif ch == "}":
+                    events.append((idx_ch, 3, "close", None))
+            for dm in decl_alias_re.finditer(txt):
+                if masked_txt[dm.start() : dm.start() + 3].strip():
+                    vname = dm.group(1)
+                    # Scan ONLY the exact initializer statement: stop at `{` or `;` at paren/bracket depth 0,
+                    # AND stop at `\n` at depth 0 unless the next non-blank line continues with `.` or `?.`!
+                    rhs_win = txt[dm.end() : dm.end() + 240]
+                    rhs_m = masked_txt[dm.end() : dm.end() + 240]
+                    n_r = len(rhs_m)
+                    # Skip leading whitespace/newlines immediately after `=` (`const db =\n  createClient().schema("archive")`)
+                    k_r = 0
+                    while k_r < n_r and rhs_m[k_r] in " \t\r\n":
+                        k_r += 1
+                    stop_idx = len(rhs_win)
+                    p_d = 0
+                    while k_r < n_r:
+                        c_r = rhs_m[k_r]
+                        if c_r in "([":
+                            p_d += 1
+                        elif c_r in ")]":
+                            p_d = max(0, p_d - 1)
+                        elif p_d == 0:
+                            if c_r in ("{", ";"):
+                                stop_idx = k_r
+                                break
+                            if c_r == "\n":
+                                j_r = k_r + 1
+                                while j_r < n_r and rhs_m[j_r] in " \t\r\n":
+                                    j_r += 1
+                                if j_r >= n_r or not (
+                                    rhs_m[j_r] == "."
+                                    or (rhs_m[j_r] == "?" and j_r + 1 < n_r and rhs_m[j_r + 1] == ".")
+                                ):
+                                    stop_idx = k_r
+                                    break
+                        k_r += 1
+                    rhs_stmt = rhs_win[:stop_idx].strip()
+                    sm_rhs = decl_sch_rhs_re.search(rhs_stmt)
+                    events.append((dm.start(), 1, "decl", (vname, sm_rhs.group(1) if sm_rhs else None)))
+            if has_from:
+                for m in SERVICE_FROM_RE.finditer(txt):
+                    if masked_txt[m.start() : m.start() + 5] == ".from":
+                        events.append((m.start(), 2, "from", m))
+            if has_rpc:
+                for m in SERVICE_RPC_RE.finditer(txt):
+                    if masked_txt[m.start() : m.start() + 4] == ".rpc":
+                        events.append((m.start(), 2, "rpc", m))
+            events.sort(key=lambda e: (e[0], e[1]))
+            scopes: list[dict[str, str | None]] = [{}]
+
+            def _qualify_svc_call(m: re.Match[str]) -> str:
+                ref = m.group(1)
+                if "." in ref:
+                    return ref
+                p_start = max(0, m.start() - 120)
+                prefix = txt[p_start : m.start()]
+                sm = sch_chain_re.search(prefix)
+                if sm and masked_txt[p_start + sm.start() : p_start + sm.start() + 7] == ".schema":
+                    return f"{sm.group(1)}.{ref}"
+                rm = recv_ident_re.search(prefix)
+                if rm:
+                    ident = rm.group(1)
+                    abs_pos = p_start + rm.start(1)
+                    if masked_txt[abs_pos : abs_pos + len(ident)] == ident:
+                        prev_i = abs_pos - 1
+                        while prev_i >= 0 and masked_txt[prev_i].isspace():
+                            prev_i -= 1
+                        if prev_i < 0 or masked_txt[prev_i] != ".":
+                            for sc in reversed(scopes):
+                                if ident in sc:
+                                    if sc[ident]:
+                                        return f"{sc[ident]}.{ref}"
+                                    break
+                return ref
+
+            for _pos, _prio, kind, payload in events:
+                if kind == "open":
+                    scopes.append({})
+                elif kind == "close":
+                    if len(scopes) > 1:
+                        scopes.pop()
+                elif kind == "decl":
+                    vname, sval = payload  # type: ignore[misc]
+                    scopes[-1][vname] = sval
+                elif kind == "from":
+                    tref = _qualify_svc_call(payload)  # type: ignore[arg-type]
+                    def_tks, _ = _resolve_sql_table_ref(tref, active_sql_tables)
+                    for tk in def_tks:
+                        file_tables[rel].add(tk)
+                elif kind == "rpc":
+                    rref = _qualify_svc_call(payload)  # type: ignore[arg-type]
+                    def_rks, _ = _resolve_sql_rpc_ref(rref, active_sql_funcs)
+                    for rk in def_rks:
+                        file_rpcs[rel].add(rk)
+        if sqlite_sym_to_key and ("/db/schema" in txt or "db/schema" in txt or "drizzle" in txt):
+            for sym, tk in sqlite_sym_to_key.items():
+                if sym in txt and re.search(rf"\b{re.escape(sym)}\b", txt):
+                    file_tables[rel].add(tk)
+        if known_table_names and any(kw in txt for kw in ("executeSQL", "SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM ")):
+            for sm in sql_from_inline_re.finditer(txt):
+                sch = (sm.group(1) or "").lower()
+                tname = sm.group(2).lower()
+                if tname in known_table_names:
+                    raw_ref = f"{sch}.{tname}" if sch else tname
+                    def_tks, _ = _resolve_sql_table_ref(raw_ref, active_sql_tables)
+                    for tk in def_tks:
+                        file_tables[rel].add(tk)
+
+    go_cands = sorted(
+        f for f in mat_set
+        if lang_map.get(f) == "go"
+        and not _is_test_file(f)
+        and not _match_cleanroom(f)
+    )
+    go_comment_re = re.compile(r"(?m)^\s*//[^\n]*$")
+    for rel in go_cands[:GO_MAX_FILES]:
+        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+        if err or not txt:
+            continue
+        txt = go_comment_re.sub("", txt)
+        if known_table_names:
+            for m in GO_SQL_TBL_RE.finditer(txt):
+                sch = (m.group(1) or "").lower()
+                tname = m.group(2).lower()
+                if tname in known_table_names:
+                    raw_ref = f"{sch}.{tname}" if sch else tname
+                    def_tks, _ = _resolve_sql_table_ref(raw_ref, active_sql_tables)
+                    for tk in def_tks:
+                        file_tables[rel].add(tk)
+        if known_rpc_names:
+            for m in GO_SQL_RPC_RE.finditer(txt):
+                sch = (m.group(1) or "").lower()
+                rname = m.group(2).lower()
+                if rname in known_rpc_names:
+                    raw_ref = f"{sch}.{rname}" if sch else rname
+                    def_rks, _ = _resolve_sql_rpc_ref(raw_ref, active_sql_funcs)
+                    for rk in def_rks:
+                        file_rpcs[rel].add(rk)
+
+    return file_tables, file_rpcs
+
+
+def _propagate_transitive_sql_callers(
+    root_res: Path,
+    file_tables: dict[str, set[str]],
+    file_rpcs: dict[str, set[str]],
+    imported_by: dict[str, list[str]],
+    lang_map: dict[str, str],
+    file_to_routes: dict[str, list[dict]],
+    direct_table_seen: dict[str, set[str]],
+    direct_rpc_seen: dict[str, set[str]],
+    active_sql_tables: dict[str, dict] | None = None,
+    active_sql_funcs: dict[str, dict] | None = None,
+    files_set: set[str] | None = None,
+    ts_ctx: dict | None = None,
+    max_hops: int = 3,
+) -> tuple[dict[str, list[dict]], dict[str, list[dict]], dict[str, set[str]], dict[str, set[str]]]:
+    """Reverse-BFS 1..3 hops along imported_by from SQL-touching modules up to API routes/actions."""
+    go_dir_to_rep_importers: dict[str, list[str]] = collections.defaultdict(list)
+    for tgt, imps in imported_by.items():
+        if lang_map.get(tgt) == "go":
+            d = str(Path(tgt).parent).replace("\\", "/")
+            for imp in imps:
+                if imp not in go_dir_to_rep_importers[d]:
+                    go_dir_to_rep_importers[d].append(imp)
+
+    def _importers_of(f: str) -> list[str]:
+        res = list(imported_by.get(f, []))
+        if lang_map.get(f) == "go":
+            d = str(Path(f).parent).replace("\\", "/")
+            for imp in go_dir_to_rep_importers.get(d, []):
+                if imp not in res and imp != f:
+                    res.append(imp)
+        return res
+
+    go_comment_line_re = re.compile(r"(?m)^\s*//[^\n]*$")
+
+    def _go_hbody_sql_keys(hbody: str, is_rpc: bool) -> set[str]:
+        clean = go_comment_line_re.sub("", hbody)
+        res_keys: set[str] = set()
+        if is_rpc:
+            if not active_sql_funcs:
+                return res_keys
+            for m in GO_SQL_RPC_RE.finditer(clean):
+                sch = (m.group(1) or "").lower()
+                rname = m.group(2).lower()
+                raw_ref = f"{sch}.{rname}" if sch else rname
+                def_rks, _ = _resolve_sql_rpc_ref(raw_ref, active_sql_funcs)
+                res_keys.update(def_rks)
+        else:
+            if not active_sql_tables:
+                return res_keys
+            for m in GO_SQL_TBL_RE.finditer(clean):
+                sch = (m.group(1) or "").lower()
+                tname = m.group(2).lower()
+                raw_ref = f"{sch}.{tname}" if sch else tname
+                def_tks, _ = _resolve_sql_table_ref(raw_ref, active_sql_tables)
+                res_keys.update(def_tks)
+        return res_keys
+
+    def _bfs_for_sources(
+        sources_by_key: dict[str, set[str]],
+        direct_seen: dict[str, set[str]],
+        is_rpc: bool = False,
+    ) -> tuple[dict[str, list[dict]], dict[str, set[str]]]:
+        trans_by_key: dict[str, list[dict]] = collections.defaultdict(list)
+        route_file_to_keys: dict[tuple[str, str], set[str]] = collections.defaultdict(set)
+        go_src_cache: dict[str, str] = {}
+        go_consts_cache: dict[str, dict[str, str]] = {}
+        go_hbody_cache: dict[tuple[str, str], tuple[str, str]] = {}
+        ts_ext_re = re.compile(r"\.(?:[cm]?tsx?|[cm]?jsx?)$")
+        # Build pre-enqueue edge-gating map for NON-ROUTE delegated sibling modules (`handlers.ts`, `job.ts`):
+        # `(route_file, sib_file) -> allowed_upstream_files | None`.
+        # Route-to-route re-exports (`alias/route.ts -> deleg/route.ts`) are NOT in `deleg_sib_files`, so
+        # valid paths flow cleanly through multi-route re-export chains while rejected sibling paths are
+        # stopped at the `(sib_file -> route_file)` boundary before they can enter or expand further!
+        stem_to_non_route_files: dict[str, set[str]] = collections.defaultdict(set)
+        if files_set is not None:
+            for f_cand in files_set:
+                if f_cand not in file_to_routes:
+                    stem_to_non_route_files[ts_ext_re.sub("", f_cand)].add(f_cand)
+        deleg_edge_allowed: dict[tuple[str, str], set[str] | None] = {}
+        deleg_sib_files: set[str] = set()
+        for rf_key, rlist in file_to_routes.items():
+            for rt in rlist:
+                d_from = rt.get("delegated_from") or []
+                if not d_from:
+                    continue
+                reach_map = rt.get("delegated_reachable_imports") or {}
+                for d_ent in d_from:
+                    d_stem = str(d_ent).split(":", 1)[0]
+                    for sib_f in stem_to_non_route_files.get(d_stem, ()):
+                        deleg_sib_files.add(sib_f)
+                        ek = (rf_key, sib_f)
+                        if d_stem in reach_map and files_set is not None:
+                            resolved_set = {
+                                tgt
+                                for sp in reach_map[d_stem]
+                                for tgt in [_resolve_ts_spec(sib_f, sp, files_set, ts_ctx or {})]
+                                if tgt
+                            }
+                            if ek not in deleg_edge_allowed:
+                                deleg_edge_allowed[ek] = set(resolved_set)
+                            elif deleg_edge_allowed[ek] is not None:
+                                deleg_edge_allowed[ek].update(resolved_set)  # type: ignore[union-attr]
+                        else:
+                            deleg_edge_allowed[ek] = None
+
+        for key, seed_files in sorted(sources_by_key.items()):
+            # Key visited/expanded states by incoming package (Go multi-handler routers) OR incoming module
+            # (non-route delegated TS siblings) so converging paths evaluate cleanly at the pre-enqueue edge gate!
+            visited_states: set[tuple[str, str]] = set()
+            expanded_states: set[tuple[str, str]] = set()
+            q: collections.deque[tuple[str, int, list[str]]] = collections.deque()
+            for sf in sorted(seed_files):
+                visited_states.add((sf, ""))
+                q.append((sf, 0, [sf]))
+            emitted_route_keys: set[tuple[str, str]] = set()
+            while q:
+                cur, depth, path = q.popleft()
+                if cur in file_to_routes:
+                    is_go_cur = lang_map.get(cur) == "go"
+                    h_src = ""
+                    pkg_consts: dict[str, str] = {}
+                    if is_go_cur:
+                        if cur not in go_src_cache:
+                            txt_go, _ = _safe_read_text_rel(root_res, cur, max_bytes=512 * 1024)
+                            go_src_cache[cur] = txt_go or ""
+                            go_consts_cache[cur] = _extract_go_pkg_string_consts(go_src_cache[cur])
+                        h_src = go_src_cache[cur]
+                        pkg_consts = go_consts_cache[cur]
+                    for rt in file_to_routes[cur]:
+                        rf = rt.get("file", cur)
+                        rpath = rt.get("route", "")
+                        rk_id = (rf, rpath)
+                        if rf in direct_seen.get(key, set()) or rk_id in emitted_route_keys:
+                            continue
+
+                        if is_go_cur and rt.get("handlers") and h_src:
+                            if depth > 0:
+                                imm_pkg = Path(path[-2]).parent.name
+                                dep_pkgs = {imm_pkg} - {"", "."}
+                                if imm_pkg:
+                                    for am in re.finditer(
+                                        rf'(?m)^\s*(?:import\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+"[^"]*/{re.escape(imm_pkg)}"',
+                                        h_src,
+                                    ):
+                                        alias = am.group(1)
+                                        if alias not in ("import", "_"):
+                                            dep_pkgs.add(alias)
+                            else:
+                                dep_pkgs = set()
+                            any_match = False
+                            for hname in rt.get("handlers", []):
+                                hk = (cur, hname)
+                                if hk not in go_hbody_cache:
+                                    hb = _extract_go_handler_body(h_src, hname)
+                                    go_hbody_cache[hk] = (hb, _strip_go_comments_and_strings(hb))
+                                hbody, hbody_code = go_hbody_cache[hk]
+                                if not hbody:
+                                    continue
+                                if depth > 0:
+                                    if any(re.search(rf"(?<![A-Za-z0-9_.]){re.escape(dp)}\s*\.", hbody_code) for dp in dep_pkgs):
+                                        any_match = True
+                                        break
+                                else:
+                                    # Depth 0: resolve canonical qualified SQL keys strictly inside brace-bounded hbody
+                                    # plus any package-level string const/var explicitly referenced by hbody!
+                                    probe_src = hbody
+                                    if pkg_consts:
+                                        extra_vals = [
+                                            cval for cname, cval in pkg_consts.items()
+                                            if re.search(rf"\b{re.escape(cname)}\b", hbody_code)
+                                        ]
+                                        if extra_vals:
+                                            probe_src = hbody + "\n" + "\n".join(extra_vals)
+                                    if key in _go_hbody_sql_keys(probe_src, is_rpc=is_rpc):
+                                        any_match = True
+                                        break
+                            if not any_match:
+                                continue
+                        emitted_route_keys.add(rk_id)
+                        route_file_to_keys[(rf, rpath)].add(key)
+                        trans_by_key[key].append({
+                            "route": rpath,
+                            "file": rf,
+                            "kind": rt.get("kind"),
+                            "methods": rt.get("methods", []),
+                            "auth_class": rt.get("auth_class"),
+                            "uses_service_role": bool(rt.get("uses_service_role")),
+                            "has_unguarded_method": bool(rt.get("has_unguarded_method")),
+                            "hops": depth,
+                            "via": list(reversed(path)),
+                        })
+                cur_is_deleg_sib = cur in deleg_sib_files
+                exp_key = (cur, path[-2] if (cur_is_deleg_sib and len(path) >= 2) else "")
+                if depth >= max_hops or exp_key in expanded_states:
+                    continue
+                expanded_states.add(exp_key)
+                cur_pkg = Path(cur).parent.name
+                for caller in _importers_of(cur):
+                    if _is_test_file(caller):
+                        continue
+                    # Pre-enqueue delegation boundary gate: blocked paths NEVER enter `caller` or expand upstream!
+                    if (caller, cur) in deleg_edge_allowed:
+                        if depth == 0:
+                            # Direct SQL inside non-route sibling is already per-binding isolated by route-auth-map.
+                            continue
+                        allowed_up = deleg_edge_allowed[(caller, cur)]
+                        if allowed_up is not None and len(path) >= 2 and path[-2] not in allowed_up:
+                            continue
+                    is_go_rt = lang_map.get(caller) == "go" and caller in file_to_routes
+                    if is_go_rt:
+                        st_key = (caller, cur_pkg)
+                    elif caller in deleg_sib_files:
+                        st_key = (caller, cur)
+                    else:
+                        st_key = (caller, "")
+                    if st_key not in visited_states:
+                        visited_states.add(st_key)
+                        q.append((caller, depth + 1, path + [caller]))
+        return trans_by_key, route_file_to_keys
+
+    key_to_tbl_files: dict[str, set[str]] = collections.defaultdict(set)
+    for f, tks in file_tables.items():
+        for tk in tks:
+            key_to_tbl_files[tk].add(f)
+    key_to_rpc_files: dict[str, set[str]] = collections.defaultdict(set)
+    for f, rks in file_rpcs.items():
+        for rk in rks:
+            key_to_rpc_files[rk].add(f)
+
+    trans_tbl, route_trans_tbl = _bfs_for_sources(key_to_tbl_files, direct_table_seen, is_rpc=False)
+    trans_rpc, route_trans_rpc = _bfs_for_sources(key_to_rpc_files, direct_rpc_seen, is_rpc=True)
+    return trans_tbl, trans_rpc, route_trans_tbl, route_trans_rpc
+
+
+def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: bool = False, repo_name_override: str | None = None) -> tuple[dict, bool]:
     """Build unified schema-v1 repo-graph.json stitching code graph + route-auth-map + sql-rpc-map."""
     fp: str | None = None
     if use_live_cache and not no_cache:
@@ -3042,6 +4299,9 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             cached = _live_cache_load(root_res, "graph", "full", "", fp)
             if isinstance(cached, dict) and cached.get("schema_version") == GRAPH_SCHEMA_VERSION and not cached.get("incomplete"):
                 return cached, True
+            hydrated = _try_hydrated_graph(root_res, fp)
+            if hydrated is not None:
+                return hydrated, True
 
     files, materialized_files, _top_counts, used_git, sparse_info, _skip_wt = _walk_repo_files(root_res)
     stacks = _detect_stacks(root_res, files)
@@ -3161,6 +4421,13 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
                 incomplete = True
                 errors.append(f"sql-rpc-map error: {exc}")
 
+    # Merge Go + OpenAPI routes whenever repo has Go/OpenAPI surface (even in hybrid Go+Next.js monorepos)
+    if "go" in stacks or "openapi-postgres" in stacks:
+        go_routes, _go_hmap = _extract_go_openapi_routes(root_res, set(materialized_files), stacks)
+        if go_routes:
+            existing_rpaths = {r.get("route") for r in routes_items}
+            routes_items.extend(gr for gr in go_routes if gr.get("route") not in existing_rpaths)
+
     route_tested_by: dict[str, set[str]] = collections.defaultdict(set)
     for tfile, refs in cg["test_api_refs"].items():
         for ar in refs:
@@ -3204,6 +4471,7 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             "methods": it.get("methods", []),
             "auth_class": it.get("auth_class"),
             "uses_service_role": bool(it.get("uses_service_role")),
+            "has_unguarded_method": bool(it.get("has_unguarded_method")),
         }
         pending_rpc_ambig: list[tuple[str, str]] = []
         for rpc_name in it.get("rpcs", []):
@@ -3232,12 +4500,73 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
                 table_ambig_seen[tk].add(f)
                 table_ambig_by_key[tk].append({**summary, "raw_ref": tbl_name})
 
+    # Build multi-route index per file (Go handler files often serve multiple OpenAPI routes!)
+    file_to_routes_multi: dict[str, list[dict]] = collections.defaultdict(list)
+    for it in routes_items:
+        rf = it.get("file", "")
+        if rf:
+            file_to_routes_multi[rf].append(it)
+        for hf in it.get("handler_files") or []:
+            if hf and hf != rf:
+                file_to_routes_multi[hf].append(it)
+
+    # Extract service-layer & Go SQL refs + propagate 1..3 hops transitively to API routes/actions
+    next_route_files = {
+        it.get("file", "")
+        for it in routes_items
+        if it.get("source") not in ("openapi", "go-chi") and it.get("file")
+    }
+    svc_file_tables, svc_file_rpcs = _extract_service_and_go_sql_refs(
+        root_res,
+        set(materialized_files),
+        cg["lang"],
+        active_sql_tables,
+        active_sql_funcs,
+        next_route_files,
+    )
+    trans_tbl_callers, trans_rpc_callers, route_trans_tbl, route_trans_rpc = _propagate_transitive_sql_callers(
+        root_res,
+        svc_file_tables,
+        svc_file_rpcs,
+        cg.get("runtime_imported_by", cg["imported_by"]),
+        cg["lang"],
+        file_to_routes_multi,
+        table_seen_files,
+        rpc_seen_files,
+        active_sql_tables=active_sql_tables,
+        active_sql_funcs=active_sql_funcs,
+        files_set=set(materialized_files),
+        ts_ctx=cg.get("ts_ctx"),
+        max_hops=3,
+    )
+    # Invert service files per table/RPC for blast-radius visibility
+    svc_files_by_table: dict[str, list[str]] = collections.defaultdict(list)
+    for sf, tks in sorted(svc_file_tables.items()):
+        for tk in sorted(tks):
+            svc_files_by_table[tk].append(sf)
+    svc_files_by_rpc: dict[str, list[str]] = collections.defaultdict(list)
+    for sf, rks in sorted(svc_file_rpcs.items()):
+        for rk in sorted(rks):
+            svc_files_by_rpc[rk].append(sf)
+    # Attach transitive_tables / transitive_rpcs onto route items
+    for it in routes_items:
+        rf = it.get("file", "")
+        rpath = it.get("route", "")
+        tt = sorted(route_trans_tbl.get((rf, rpath), set()))
+        tr = sorted(route_trans_rpc.get((rf, rpath), set()))
+        if tt:
+            it["transitive_tables"] = tt
+        if tr:
+            it["transitive_rpcs"] = tr
+
+    all_files_set = set(files)
+    has_manifest_always = any(r.get("name") == "always" for r in manifest_routes)
     file_nodes: dict[str, dict] = {}
     for rel in sorted(files):
         if _match_cleanroom(rel):
             continue
         kind = _classify_file_kind(rel)
-        if rel not in cg["lang"] and rel not in file_to_route and kind not in ("sql-migration", "workflow", "api-route"):
+        if rel not in cg["lang"] and rel not in file_to_route and rel not in file_to_routes_multi and kind not in ("sql-migration", "workflow", "api-route"):
             continue
         tlist = set(cg["tested_by"].get(rel, []))
         rinfo = file_to_route.get(rel)
@@ -3251,13 +4580,25 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             node["lang"] = cg["lang"][rel]
         if rel in cg["imports"]:
             node["imports"] = cg["imports"][rel]
+        if rel in cg.get("type_imports", {}):
+            node["type_imports"] = cg["type_imports"][rel]
+        if rel in cg.get("external_pkg_imports", {}):
+            node["external_pkg_imports"] = cg["external_pkg_imports"][rel]
         if rel in cg["imported_by"]:
             node["imported_by"] = cg["imported_by"][rel]
         if rel in cg["exports"]:
             node["exports"] = cg["exports"][rel]
+        if rel in svc_file_tables:
+            node["sql_tables"] = sorted(svc_file_tables[rel])
+        if rel in svc_file_rpcs:
+            node["sql_rpcs"] = sorted(svc_file_rpcs[rel])
         if tlist:
             node["tested_by"] = sorted(tlist)
-        gdocs = _match_manifest_docs_for_path(rel, manifest_routes)
+        # Merge nearest-ancestor module CLAUDE.md/AGENTS.md + context-manifest docs (incl. "always")
+        gdocs = _resolve_ancestor_docs(rel, all_files_set, has_manifest_always)
+        for md in _match_manifest_docs_for_path(rel, manifest_routes):
+            if md not in gdocs:
+                gdocs.append(md)
         if gdocs:
             node["governing_docs"] = gdocs
         file_nodes[rel] = node
@@ -3266,6 +4607,16 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
         rkey: {
             **rec,
             "route_callers": rpc_callers_by_key.get(rkey, []),
+            **(
+                {"transitive_route_callers": trans_rpc_callers[rkey]}
+                if trans_rpc_callers.get(rkey)
+                else {}
+            ),
+            **(
+                {"service_files": svc_files_by_rpc[rkey]}
+                if svc_files_by_rpc.get(rkey)
+                else {}
+            ),
             **(
                 {"ambiguous_route_callers": rpc_ambig_by_key[rkey]}
                 if rpc_ambig_by_key.get(rkey)
@@ -3279,6 +4630,16 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             **rec,
             "route_callers": table_callers_by_key.get(tkey, []),
             **(
+                {"transitive_route_callers": trans_tbl_callers[tkey]}
+                if trans_tbl_callers.get(tkey)
+                else {}
+            ),
+            **(
+                {"service_files": svc_files_by_table[tkey]}
+                if svc_files_by_table.get(tkey)
+                else {}
+            ),
+            **(
                 {"ambiguous_route_callers": table_ambig_by_key[tkey]}
                 if table_ambig_by_key.get(tkey)
                 else {}
@@ -3287,10 +4648,12 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
         for tkey, rec in active_sql_tables.items()
     }
 
+    head_sha_cur, _ = _git_head_and_dirty(root_res)
     graph: dict = {
         "schema_version": GRAPH_SCHEMA_VERSION,
         "tool_version": VERSION,
-        "repo": _repo_name(root_res),
+        "repo": repo_name_override or _repo_name(root_res),
+        **({"git_head": head_sha_cur} if head_sha_cur else {}),
         "stacks": stacks,
         "used_git_ls_files": used_git,
         "incomplete": incomplete,
@@ -3300,6 +4663,7 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             "indexed_code_files": len(file_nodes),
             "truncated_files": cg.get("truncated_files", 0) + turso_trunc,
             "skipped_large_files": len(set(cg.get("skipped_large_paths", [])) | turso_skipped_large),
+            "skipped_large_paths": sorted(set(cg.get("skipped_large_paths", [])) | turso_skipped_large)[:25],
             "ts_parser": cg.get("ts_parser", "none"),
             "api_routes": sum(1 for r in routes_items if r.get("kind") == "api-route"),
             "server_actions": sum(1 for r in routes_items if r.get("kind") == "server-action"),
@@ -3309,6 +4673,7 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             "workflows": len(workflows),
             "hubs": len(cg["hubs"]),
             "cycles": cg["cycle_count"],
+            "type_cycles": cg.get("type_cycle_count", 0),
         },
         "nodes": {
             "files": file_nodes,
@@ -3319,7 +4684,9 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             "context_manifest_routes": manifest_routes,
         },
         "hubs": cg["hubs"],
+        "schema_type_files": cg.get("schema_type_files", []),
         "cycles": cg["cycles"],
+        "type_cycles": cg.get("type_cycles", []),
     }
     if sparse_info is not None:
         graph["sparse"] = sparse_info
@@ -3372,10 +4739,15 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
             cands = [f for f in files_map if f.endswith("/" + q_norm) or f == q_norm or q_norm in f]
             matched_files = sorted(cands)[:10]
 
-    routes_by_file = {r.get("file"): r for r in routes if r.get("file")}
-    for mf in matched_files:
-        if mf in routes_by_file and routes_by_file[mf] not in matched_routes:
-            matched_routes.append(routes_by_file[mf])
+    if not matched_routes:
+        routes_by_file: dict[str, list[dict]] = collections.defaultdict(list)
+        for r in routes:
+            if r.get("file"):
+                routes_by_file[r["file"]].append(r)
+        for mf in matched_files:
+            for r in routes_by_file.get(mf, ()):
+                if r not in matched_routes:
+                    matched_routes.append(r)
 
     callers_1: set[str] = set()
     callees_1: set[str] = set()
@@ -3433,8 +4805,28 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
             else:
                 tables_seen[tn] = {"name": tn, "note": "not in migration index"}
 
+    for mr in matched_routes:
+        for tn in mr.get("transitive_tables", []):
+            if tn in sql_tables and tn not in tables_seen:
+                tables_seen[tn] = sql_tables[tn]
+        for rn in mr.get("transitive_rpcs", []):
+            if rn in sql_rpcs and rn not in rpcs_seen:
+                rpcs_seen[rn] = sql_rpcs[rn]
+
     mf_set = set(matched_files)
     if mf_set:
+        for mf in matched_files:
+            nd = files_map.get(mf, {})
+            # When slicing a specific Go route URL in a multi-handler router file, avoid leaking
+            # file-wide SQL from unrelated sibling handlers (the route's own transitive_tables/rpcs are authoritative).
+            if matched_routes and nd.get("lang") == "go" and q_norm != mf:
+                continue
+            for tk in nd.get("sql_tables", []):
+                if tk in sql_tables and tk not in tables_seen:
+                    tables_seen[tk] = sql_tables[tk]
+            for rk in nd.get("sql_rpcs", []):
+                if rk in sql_rpcs and rk not in rpcs_seen:
+                    rpcs_seen[rk] = sql_rpcs[rk]
         for tk, tv in sql_tables.items():
             if tv.get("dialect") == "sqlite" and tk not in tables_seen:
                 if any(rc.get("file") in mf_set for rc in tv.get("route_callers", [])):
@@ -3547,10 +4939,13 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
             seen_ambig_rf.add(it.get("file", ""))
             ambiguous_routes.append(rec)
 
-    for tv in matched_tables.values():
-        if tv.get("dialect") != "sqlite":
-            continue
-        for rc in tv.get("route_callers", []):
+    service_files_set: set[str] = set()
+    transitive_routes: list[dict] = []
+    seen_trans_rf: set[tuple[str, str]] = set()
+    for obj in list(matched_tables.values()) + list(matched_rpcs.values()):
+        for sf in obj.get("service_files", []):
+            service_files_set.add(sf)
+        for rc in obj.get("route_callers", []):
             rf = rc.get("file", "")
             if rf and rf not in seen_rf:
                 seen_rf.add(rf)
@@ -3566,8 +4961,28 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
                     impacted_actions.append(rec)
                 else:
                     impacted_routes.append(rec)
+        for trc in obj.get("transitive_route_callers", []):
+            rf = trc.get("file", "")
+            rurl = trc.get("route", "")
+            if rf in seen_rf or (rf, rurl) in seen_trans_rf:
+                continue
+            seen_trans_rf.add((rf, rurl))
+            rec = {
+                "route": rurl,
+                "file": rf,
+                "methods": trc.get("methods", []),
+                "auth_class": trc.get("auth_class"),
+                "uses_service_role": bool(trc.get("uses_service_role")),
+                "hops": trc.get("hops", 1),
+                "via": trc.get("via", []),
+            }
+            transitive_routes.append(rec)
+            if trc.get("kind") == "server-action":
+                impacted_actions.append(rec)
+            else:
+                impacted_routes.append(rec)
 
-    seed_files: set[str] = set(seen_rf)
+    seed_files: set[str] = set(seen_rf) | service_files_set | {t["file"] for t in transitive_routes if t.get("file")}
     if q_rel in files_map:
         seed_files.add(q_rel)
 
@@ -3640,6 +5055,8 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
             for k, v in matched_rpcs.items()
         },
         "api_routes": impacted_routes,
+        "transitive_api_routes": transitive_routes,
+        "service_files": sorted(service_files_set),
         "server_actions": impacted_actions,
         "ambiguous_routes": ambiguous_routes,
         "service_role_routes": [r["route"] for r in impacted_routes + impacted_actions if r["uses_service_role"]],
@@ -3650,19 +5067,1611 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     }
 
 
-def _atomic_write_external(out_path: Path, content: str) -> None:
-    """Safe clean-room-checked, symlink-refusing atomic write for absolute `--output` paths."""
-    _check_path_cleanroom(str(out_path), "output")
-    # Walk every existing ancestor + leaf refusing any symlinked directory or leaf under non-system prefixes
-    cur = Path(out_path.anchor)
-    for part in out_path.parts[1:]:
+
+# ---------------------------------------------------------------------------
+# Wave B: CI Graph Hydration, Incremental Patching, Diff-Impact, Brief,
+#         Cross-Repo Fleet Graph & Offline Runtime Telemetry Overlay
+# ---------------------------------------------------------------------------
+
+CI_CACHE_MAX_FILES = 24
+CI_CACHE_MAX_BYTES = 50 * 1024 * 1024
+CI_CACHE_TTL_S = 14 * 86400
+CI_GRAPH_MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+INCREMENTAL_MAX_DIRTY = 25
+INCREMENTAL_INVALIDATOR_EXACT = frozenset({
+    "package.json",
+    "pnpm-workspace.yaml",
+    "go.mod",
+    "Cargo.toml",
+    ".codex/context-manifest.json",
+    ".doc-hygiene.json",
+    "docs/INDEX.md",
+})
+DEFAULT_OVERLAY_SAFELIST = (
+    "tax_*",
+    "*1099*",
+    "filing_*",
+    "audit_*",
+    "ledger_*",
+    "backup_*",
+    "migration_*",
+    "schema_migrations",
+    "*_archive*",
+    "*_snapshot*",
+)
+
+
+def _ci_cache_dir() -> Path:
+    override = os.environ.get("FLEET_REPO_MAP_STATE_DIR", "").strip()
+    if override:
+        _check_path_cleanroom(override, "env:FLEET_REPO_MAP_STATE_DIR")
+        return Path(override) / "ci-cache"
+    return Path.home() / ".local" / "state" / "fleet-repo-map" / "ci-cache"
+
+
+def _fleet_state_dir() -> Path:
+    override = os.environ.get("FLEET_REPO_MAP_STATE_DIR", "").strip()
+    if override:
+        _check_path_cleanroom(override, "env:FLEET_REPO_MAP_STATE_DIR")
+        return Path(override)
+    return Path.home() / ".local" / "state" / "fleet-repo-map"
+
+
+def _safe_repo_token(name: str) -> str | None:
+    if not name or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        return None
+    if _match_cleanroom(name):
+        _refuse(f"clean-room refusal for repository {name!r}")
+    return name
+
+
+def _ci_cache_filename(repo_name: str, head_sha: str) -> str | None:
+    rn = _safe_repo_token(repo_name)
+    if not rn or not re.fullmatch(r"[0-9a-fA-F]{7,40}", head_sha):
+        return None
+    return f"{rn}-{head_sha[:12].lower()}.json.gz"
+
+
+def _ensure_private_dir_no_symlink(p: Path) -> bool:
+    """Safely create directory hierarchy without traversing any existing symlink ancestor (anchors relative paths)."""
+    _check_path_cleanroom(str(p), "private_dir")
+    if ".." in p.parts:
+        return False
+    anchored = p if p.is_absolute() else (Path(os.getcwd()) / p)
+    _check_path_cleanroom(str(anchored), "private_dir_anchored")
+    cur = Path(anchored.anchor)
+    for part in anchored.parts[1:]:
         cur = cur / part
-        if os.path.lexists(cur) and cur.is_symlink():
-            _refuse(f"refusing symlink segment in output path: {cur}")
-    parent = out_path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    _check_path_cleanroom(str(parent.resolve()), "output_parent")
-    dir_fd = os.open(str(parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        if os.path.lexists(cur):
+            if cur.is_symlink():
+                return False
+            if not cur.is_dir():
+                return False
+        else:
+            try:
+                os.mkdir(cur, 0o700)
+            except FileExistsError:
+                if cur.is_symlink() or not cur.is_dir():
+                    return False
+            except OSError:
+                return False
+    return True
+
+
+def _validate_ci_graph_obj(obj: object, expected_repo: str, expected_sha_prefix: str | None = None) -> str | None:
+    """Unified strict validator for hydrated CI repo-graph objects across download, load, and fleet-graph.
+
+    Returns canonical 40-hex embedded `git_head` if valid, else `None`.
+    """
+    if not isinstance(obj, dict):
+        return None
+    if (
+        obj.get("schema_version") != GRAPH_SCHEMA_VERSION
+        or obj.get("tool_version") != VERSION
+        or obj.get("incomplete") is not False
+        or obj.get("sparse") is not None
+        or obj.get("repo") != expected_repo
+        or not isinstance(obj.get("nodes"), dict)
+    ):
+        return None
+    gh_sha = str(obj.get("git_head") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", gh_sha):
+        return None
+    if expected_sha_prefix:
+        ep = expected_sha_prefix.strip().lower()
+        if len(ep) < 7 or not gh_sha.startswith(ep):
+            return None
+    return gh_sha
+
+
+def _ci_cache_load(repo_name: str, head_sha: str) -> dict | None:
+    fname = _ci_cache_filename(repo_name, head_sha)
+    if not fname:
+        return None
+    cdir = _ci_cache_dir()
+    dfd = _open_verified_private_dir_safe(cdir, create=False)
+    if dfd is None:
+        return None
+    try:
+        try:
+            fd = os.open(
+                fname,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=dfd,
+            )
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+                return None
+            if (time.time() - st.st_mtime) > CI_CACHE_TTL_S:
+                return None
+            if st.st_size > CI_CACHE_MAX_BYTES:
+                return None
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_gz = fh.read(CI_CACHE_MAX_BYTES + 1)
+            if len(raw_gz) > CI_CACHE_MAX_BYTES:
+                return None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        try:
+            with gzip.GzipFile(fileobj=__import__("io").BytesIO(raw_gz), mode="rb") as gzf:
+                raw_json = gzf.read(CI_GRAPH_MAX_UNCOMPRESSED_BYTES + 1)
+        except (OSError, EOFError, zlib.error):
+            return None
+        if len(raw_json) > CI_GRAPH_MAX_UNCOMPRESSED_BYTES:
+            return None
+        obj = json.loads(raw_json.decode("utf-8"))
+        if _validate_ci_graph_obj(obj, repo_name, head_sha) is None:
+            return None
+        return obj
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    finally:
+        os.close(dfd)
+
+
+def _ci_cache_save(repo_name: str, head_sha: str, graph: dict) -> Path | None:
+    fname = _ci_cache_filename(repo_name, head_sha)
+    if not fname:
+        return None
+    cdir = _ci_cache_dir()
+    dfd = _open_verified_private_dir_safe(cdir, create=True)
+    if dfd is None:
+        return None
+    try:
+        payload = gzip.compress(json.dumps(graph, separators=(",", ":")).encode("utf-8"), compresslevel=5)
+        if len(payload) > CI_CACHE_MAX_BYTES:
+            return None
+        tmp_name = f".{fname}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dfd)
+        try:
+            with os.fdopen(tfd, "wb") as fh:
+                tfd = -1
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            if tfd >= 0:
+                os.close(tfd)
+            try:
+                os.unlink(tmp_name, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp_name, fname, src_dir_fd=dfd, dst_dir_fd=dfd)
+        # Keep only the newest hydrated artifact for THIS exact repo (never delete prefix-matching siblings like grandma-tv-ios!)
+        rn_tok = _safe_repo_token(repo_name)
+        same_repo_re = re.compile(rf"^{re.escape(rn_tok)}-[0-9a-f]{{12}}\.json\.gz$") if rn_tok else None
+        if same_repo_re is not None:
+            for existing in sorted(os.listdir(dfd)):
+                if existing != fname and same_repo_re.fullmatch(existing):
+                    try:
+                        os.unlink(existing, dir_fd=dfd)
+                    except OSError:
+                        pass
+        _evict_cache_dir_fd(
+            dfd,
+            keep_name=fname,
+            max_files=CI_CACHE_MAX_FILES,
+            max_bytes=CI_CACHE_MAX_BYTES,
+            ttl_s=CI_CACHE_TTL_S,
+            owned_re=CI_CACHE_FILE_RE,
+        )
+        return cdir / fname
+    except OSError:
+        return None
+    finally:
+        os.close(dfd)
+
+
+def _git_head_and_dirty(root_res: Path) -> tuple[str | None, list[str] | None]:
+    """Return (head_sha, dirty_rel_paths) or (None, None) if not a clean-inspectable git checkout."""
+    if not (root_res / ".git").exists():
+        return None, None
+    genv = _sanitized_git_env()
+    try:
+        r_head = subprocess.run(
+            _git_cmd(root_res, ["rev-parse", "HEAD"]),
+            capture_output=True,
+            text=True,
+            env=genv,
+            timeout=10,
+        )
+        if r_head.returncode != 0:
+            return None, None
+        head_sha = r_head.stdout.strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
+            return None, None
+        r_st = subprocess.run(
+            _git_cmd(root_res, ["status", "--porcelain=v1", "-z", "-uall"]),
+            capture_output=True,
+            env=genv,
+            timeout=15,
+        )
+        if r_st.returncode != 0:
+            return head_sha, None
+        dirty: list[str] = []
+        raw_parts = r_st.stdout.split(b"\x00")
+        i = 0
+        while i < len(raw_parts):
+            entry = raw_parts[i]
+            i += 1
+            if not entry or len(entry) < 4:
+                continue
+            code = entry[:2].decode("utf-8", errors="replace")
+            rel = entry[3:].decode("utf-8", errors="replace").replace("\\", "/")
+            if any(ch in code for ch in ("D", "R", "C", "U", "T")):
+                return head_sha, None
+            dirty.append(rel)
+            if code[0] in ("R", "C") and i < len(raw_parts):
+                i += 1
+        return head_sha, dirty
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None
+
+
+HYDRATION_CAP_ENV_KEYS = (
+    "FLEET_REPO_MAP_TS_MAX_FILES",
+    "FLEET_REPO_MAP_GO_MAX_FILES",
+    "FLEET_REPO_MAP_PY_MAX_FILES",
+    "FLEET_REPO_MAP_RS_MAX_FILES",
+    "FLEET_REPO_MAP_TSCONFIG_MAX_FILES",
+    "FLEET_REPO_MAP_WORKSPACE_PKG_MAX_FILES",
+    "FLEET_REPO_MAP_TURSO_SCHEMA_MAX_FILES",
+    "FLEET_REPO_MAP_TURSO_MIG_MAX_FILES",
+    "FLEET_REPO_MAP_GO_MOD_MAX_FILES",
+)
+
+
+def _is_default_full_checkout(root_res: Path) -> bool:
+    """Return True only if checkout is non-sparse and uses default analysis limits (exact CI equivalence)."""
+    for k in HYDRATION_CAP_ENV_KEYS:
+        if os.environ.get(k, "").strip():
+            return False
+    genv = _sanitized_git_env()
+    try:
+        r_sp = subprocess.run(
+            _git_cmd(root_res, ["config", "--bool", "--get", "core.sparseCheckout"]),
+            capture_output=True,
+            text=True,
+            env=genv,
+            timeout=5,
+        )
+        if r_sp.returncode == 0 and r_sp.stdout.strip().lower() == "true":
+            return False
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return True
+
+
+def _has_gitignored_discovery_files(root_res: Path) -> bool:
+    """Return True if ANY non-pruned gitignored file exists (universal equivalence across configs/manifests/SQL/code).
+
+    Uses `--directory` so heavy ignored directories (`node_modules/`, `.next/`, `target/`, etc.)
+    collapse to a single top-level entry in <5ms without negative pathspec compatibility issues.
+    """
+    genv = _sanitized_git_env()
+    try:
+        r = subprocess.run(
+            _git_cmd(root_res, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]),
+            capture_output=True,
+            env=genv,
+            timeout=15,
+        )
+        if r.returncode != 0:
+            return True
+        for raw_p in r.stdout.split(b"\x00"):
+            if not raw_p:
+                continue
+            rel = raw_p.decode("utf-8", errors="replace").replace("\\", "/").rstrip("/")
+            if not rel:
+                continue
+            if _match_cleanroom(rel):
+                return True
+            parts = rel.split("/")
+            if parts[0] in PRUNE_DIRS:
+                continue
+            # Any non-pruned ignored entry (manifest, CLAUDE.md, tsconfig, SQL, source, etc.)
+            # may affect local graph discovery -> conservatively rebuild for exact cold equivalence!
+            return True
+        return False
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+
+
+def _try_hydrated_graph(root_res: Path, fp: str | None) -> dict | None:
+    """Unified clean-tree-only hydration fast-path (100% equivalent to fresh cold build on HEAD).
+
+    Only activates when `_compute_live_fingerprint` succeeded (`fp` is non-None), working tree
+    has zero dirty/untracked/deleted/typechanged entries, no gitignored discovery files exist,
+    and the hydrated graph's embedded `git_head` + `tool_version` + `repo` match exact `HEAD`.
+    Dirty branches fall through to a fresh full build (cached under `fp` in live LRU cache).
+    """
+    if not fp:
+        return None
+    if not _is_default_full_checkout(root_res):
+        return None
+    head_sha, dirty = _git_head_and_dirty(root_res)
+    if not head_sha or dirty is None or len(dirty) > 0:
+        return None
+    if _has_gitignored_discovery_files(root_res):
+        return None
+    repo_name = _repo_name(root_res)
+    if _match_cleanroom(repo_name):
+        return None
+    base_graph = _ci_cache_load(repo_name, head_sha)
+    if base_graph is None:
+        return None
+    # Require embedded git_head match AND matching TS parser availability for exact cold-vs-warm equivalence
+    if str(base_graph.get("git_head") or "").lower() != head_sha.lower():
+        return None
+    ci_ts_parser = str((base_graph.get("stats") or {}).get("ts_parser") or "none")
+    if ci_ts_parser == "partial-regex-fallback":
+        return None
+    if ci_ts_parser not in ("none", "typescript-ast", "regex-fallback"):
+        return None
+    if ci_ts_parser != "none":
+        local_ts_ast = _resolve_ts_runtime_trusted(root_res) is not None
+        expected_parser = "typescript-ast" if local_ts_ast else "regex-fallback"
+        if ci_ts_parser != expected_parser:
+            return None
+    base_graph["hydrated_from_ci"] = True
+    base_graph["hydrated_sha"] = head_sha
+    _live_cache_save(root_res, "graph", "full", "", fp, base_graph)
+    return base_graph
+
+
+def _resolve_repo_slug(root_res: Path) -> str | None:
+    genv = _sanitized_git_env()
+    try:
+        r = subprocess.run(
+            _git_cmd(root_res, ["remote", "get-url", "origin"]),
+            capture_output=True,
+            text=True,
+            env=genv,
+            timeout=10,
+        )
+        if r.returncode != 0:
+            return None
+        url = r.stdout.strip()
+        m = re.search(r"github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?$", url)
+        if m:
+            slug = m.group(1)
+            _check_path_cleanroom(slug, "origin_slug")
+            return slug
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _hydrate_ci_graph(
+    root_res: Path | None,
+    repo_slug: str | None = None,
+    sha: str | None = None,
+    artifact_name: str = "repo-graph",
+    allow_latest: bool = False,
+    force: bool = False,
+) -> dict:
+    """Download and cache a verified repo-graph.json CI artifact for fast local queries."""
+    if repo_slug:
+        _check_path_cleanroom(repo_slug, "repo_slug")
+    _check_path_cleanroom(artifact_name, "artifact_name")
+    slug = repo_slug or (_resolve_repo_slug(root_res) if root_res else None)
+    if not slug or not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", slug):
+        return {"ok": False, "error": f"invalid or unresolved GitHub repo slug: {slug!r}"}
+    repo_name = slug.split("/", 1)[1]
+    _safe_repo_token(repo_name)
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", artifact_name):
+        return {"ok": False, "error": f"invalid artifact name: {artifact_name!r}"}
+
+    target_sha = sha
+    if not target_sha and root_res:
+        target_sha, _ = _git_head_and_dirty(root_res)
+    if target_sha and not re.fullmatch(r"[0-9a-fA-F]{7,40}", target_sha):
+        return {"ok": False, "error": f"invalid sha: {target_sha!r}"}
+
+    if target_sha and not force:
+        existing = _ci_cache_load(repo_name, target_sha)
+        if existing is not None:
+            return {
+                "ok": True,
+                "repo": repo_name,
+                "sha": target_sha,
+                "cached": True,
+                "path": str(_ci_cache_dir() / (_ci_cache_filename(repo_name, target_sha) or "")),
+            }
+
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        return {"ok": False, "error": "gh CLI not available in PATH"}
+    try:
+        r_list = subprocess.run(
+            [gh_bin, "api", f"repos/{slug}/actions/artifacts?name={artifact_name}&per_page=15"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if r_list.returncode != 0:
+            return {"ok": False, "error": f"gh api artifacts failed rc={r_list.returncode}: {r_list.stderr.strip()[:160]}"}
+        data = json.loads(r_list.stdout)
+        arts = [a for a in data.get("artifacts", []) if not a.get("expired")]
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        return {"ok": False, "error": f"artifact list error: {exc}"}
+
+    chosen = None
+    explicit_sha = target_sha
+    if explicit_sha:
+        tlow = explicit_sha.lower()
+        for a in arts:
+            wsha = str((a.get("workflow_run") or {}).get("head_sha") or "").lower()
+            if len(wsha) >= 7 and wsha.startswith(tlow):
+                chosen = a
+                target_sha = wsha
+                break
+    if chosen is None and (allow_latest or not explicit_sha) and arts:
+        chosen = arts[0]
+        wsha0 = str((chosen.get("workflow_run") or {}).get("head_sha") or "")
+        if re.fullmatch(r"[0-9a-fA-F]{7,40}", wsha0):
+            target_sha = wsha0
+
+    if chosen is None:
+        return {"ok": False, "repo": repo_name, "sha": target_sha or "", "error": "no matching non-expired repo-graph artifact found"}
+
+    # Re-check local CI cache after resolving latest artifact's head_sha (avoids re-downloading unchanged zips)
+    if target_sha and not force:
+        existing2 = _ci_cache_load(repo_name, target_sha)
+        if existing2 is not None:
+            return {
+                "ok": True,
+                "repo": repo_name,
+                "sha": target_sha,
+                "cached": True,
+                "path": str(_ci_cache_dir() / (_ci_cache_filename(repo_name, target_sha) or "")),
+            }
+
+    art_id = chosen.get("id")
+    if not isinstance(art_id, int):
+        return {"ok": False, "error": "invalid artifact id"}
+
+    with tempfile.TemporaryDirectory(prefix="frm-hydrate-") as td:
+        os.chmod(td, 0o700)
+        zip_path = Path(td) / "artifact.zip"
+        try:
+            r_dl = subprocess.run(
+                [gh_bin, "api", f"repos/{slug}/actions/artifacts/{art_id}/zip"],
+                capture_output=True,
+                timeout=60,
+            )
+            if r_dl.returncode != 0 or not r_dl.stdout:
+                return {"ok": False, "error": f"artifact download failed rc={r_dl.returncode}"}
+            if len(r_dl.stdout) > CI_CACHE_MAX_BYTES:
+                return {"ok": False, "error": "downloaded artifact zip exceeds size cap"}
+            zip_path.write_bytes(r_dl.stdout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "error": f"download error: {exc}"}
+
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                target_info = None
+                for zi in zf.infolist():
+                    # Clean-room guard EVERY zip member name BEFORE any skip/filter!
+                    _check_path_cleanroom(zi.filename, "artifact_zip_member")
+                    norm = zi.filename.replace("\\", "/")
+                    if norm.startswith("/") or ".." in Path(norm).parts:
+                        continue
+                    if (zi.external_attr >> 16) & 0o170000 == 0o120000:
+                        continue
+                    if norm == "repo-graph.json" or norm.endswith("/repo-graph.json"):
+                        target_info = zi
+                if target_info is None:
+                    return {"ok": False, "error": "repo-graph.json not found in artifact zip"}
+                if target_info.file_size > CI_GRAPH_MAX_UNCOMPRESSED_BYTES:
+                    return {"ok": False, "error": "uncompressed repo-graph.json exceeds size cap"}
+                with zf.open(target_info, "r") as zfh:
+                    raw = zfh.read(CI_GRAPH_MAX_UNCOMPRESSED_BYTES + 1)
+                if len(raw) > CI_GRAPH_MAX_UNCOMPRESSED_BYTES:
+                    return {"ok": False, "error": "uncompressed repo-graph.json exceeded stream cap"}
+                graph = json.loads(raw.decode("utf-8"))
+        except (OSError, zipfile.BadZipFile, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            return {"ok": False, "error": f"artifact parse error: {exc}"}
+
+    req_sha_prefix = explicit_sha if (explicit_sha and not allow_latest) else None
+    cache_sha = _validate_ci_graph_obj(graph, repo_name, expected_sha_prefix=req_sha_prefix)
+    if not cache_sha:
+        return {
+            "ok": False,
+            "error": f"downloaded graph failed validation (expected version={VERSION}, repo={repo_name}, incomplete=False, non-sparse, valid git_head)",
+        }
+
+    saved = _ci_cache_save(repo_name, cache_sha, graph)
+    if saved is None:
+        return {"ok": False, "error": "failed to write private CI cache"}
+    return {
+        "ok": True,
+        "repo": repo_name,
+        "sha": cache_sha,
+        "artifact_id": art_id,
+        "tool_version": graph.get("tool_version", ""),
+        "cached": False,
+        "path": str(saved),
+        "bytes_gz": saved.stat().st_size,
+    }
+
+
+def _build_staged_snapshot_graph(root_res: Path) -> tuple[dict | None, str | None]:
+    """Materialize the exact Git index snapshot into a private temp dir and build its repo-graph.
+
+    Ensures `--staged` queries reflect exact staged blob contents rather than unstaged working-tree edits.
+    """
+    if not (root_res / ".git").exists():
+        return None, "not a git repository"
+    genv = _sanitized_git_env()
+    try:
+        r_ls = subprocess.run(
+            _git_cmd(root_res, ["ls-files", "--stage", "-z"]),
+            capture_output=True,
+            env=genv,
+            timeout=15,
+        )
+        if r_ls.returncode != 0:
+            return None, f"git ls-files --stage failed rc={r_ls.returncode}"
+        for ent in r_ls.stdout.split(b"\x00"):
+            if not ent or b"\t" not in ent:
+                continue
+            meta_b, path_b = ent.split(b"\t", 1)
+            rel = path_b.decode("utf-8", errors="replace").replace("\\", "/")
+            if _match_cleanroom(rel):
+                _refuse(f"staged index entry matched clean-room token: {rel!r}")
+            parts = meta_b.decode("ascii", errors="replace").split()
+            if parts and parts[0] == "120000" and len(parts) >= 2:
+                r_cat = subprocess.run(
+                    _git_cmd(root_res, ["cat-file", "blob", parts[1]]),
+                    capture_output=True,
+                    env=genv,
+                    timeout=5,
+                )
+                if r_cat.returncode == 0:
+                    tgt = r_cat.stdout.decode("utf-8", errors="replace").strip()
+                    if _match_cleanroom(tgt):
+                        _refuse(f"staged symlink {rel!r} points to clean-room path")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"git index inspection failed: {exc}"
+
+    repo_label = _repo_name(root_res)
+    with tempfile.TemporaryDirectory(prefix="frm-staged-") as td:
+        snap_dir = Path(td).resolve()
+        try:
+            r_co = subprocess.run(
+                _git_cmd(root_res, ["checkout-index", "--all", "--force", "--ignore-skip-worktree-bits", f"--prefix={snap_dir}/"]),
+                capture_output=True,
+                env=genv,
+                timeout=60,
+            )
+            if r_co.returncode != 0:
+                return None, f"git checkout-index failed: {r_co.stderr.decode('utf-8', errors='replace').strip()[:160]}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, f"git checkout-index error: {exc}"
+        g_snap, _ = build_repo_graph(snap_dir, no_cache=True, use_live_cache=False, repo_name_override=repo_label)
+        return g_snap, None
+
+
+def _git_changed_files(root_res: Path, base_ref: str = "origin/main", staged: bool = False) -> tuple[list[str], str | None]:
+    if not (root_res / ".git").exists():
+        return [], "not a git repository"
+    if not staged and (not base_ref or base_ref.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._/~^@-]+", base_ref)):
+        return [], f"invalid base ref: {base_ref!r}"
+    genv = _sanitized_git_env()
+    changed: set[str] = set()
+    try:
+        if staged:
+            r = subprocess.run(
+                _git_cmd(root_res, ["diff", "--cached", "--name-only", "-z"]),
+                capture_output=True,
+                env=genv,
+                timeout=15,
+            )
+            if r.returncode != 0:
+                return [], r.stderr.decode("utf-8", errors="replace").strip()[:160]
+            for p_b in r.stdout.split(b"\x00"):
+                if p_b:
+                    changed.add(p_b.decode("utf-8", errors="replace").replace("\\", "/"))
+        else:
+            r1 = subprocess.run(
+                _git_cmd(root_res, ["diff", "--name-only", "-z", f"{base_ref}...HEAD"]),
+                capture_output=True,
+                env=genv,
+                timeout=15,
+            )
+            if r1.returncode != 0:
+                return [], f"git diff failed for base {base_ref!r}: {r1.stderr.decode('utf-8', errors='replace').strip()[:160]}"
+            for p_b in r1.stdout.split(b"\x00"):
+                if p_b:
+                    changed.add(p_b.decode("utf-8", errors="replace").replace("\\", "/"))
+            r2 = subprocess.run(
+                _git_cmd(root_res, ["status", "--porcelain=v1", "-z", "-uall"]),
+                capture_output=True,
+                env=genv,
+                timeout=15,
+            )
+            if r2.returncode != 0:
+                return [], f"git status failed rc={r2.returncode}: {r2.stderr.decode('utf-8', errors='replace').strip()[:160]}"
+            raw_parts = r2.stdout.split(b"\x00")
+            i = 0
+            while i < len(raw_parts):
+                ent = raw_parts[i]
+                i += 1
+                if len(ent) >= 4:
+                    rel = ent[3:].decode("utf-8", errors="replace").replace("\\", "/")
+                    changed.add(rel)
+                    if ent[:1] in (b"R", b"C") and i < len(raw_parts):
+                        i += 1
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [], str(exc)
+    out = [f for f in sorted(changed) if not _match_cleanroom(f)]
+    return out, None
+
+
+def _suggest_hz_test_command(tests: list[str], stacks: list[str]) -> str | None:
+    if not tests:
+        return None
+    ts_tests = [t for t in tests if t.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"))][:12]
+    go_tests = [t for t in tests if t.endswith("_test.go")][:12]
+    py_tests = [t for t in tests if t.endswith(".py")][:12]
+    if ts_tests:
+        return "hz npx vitest run " + " ".join(shlex.quote(t) for t in ts_tests)
+    if go_tests:
+        pkgs = sorted({f"./{Path(t).parent.as_posix()}" for t in go_tests})[:8]
+        return "hz go test " + " ".join(shlex.quote(p) for p in pkgs)
+    if py_tests:
+        return "hz python3 -m unittest " + " ".join(shlex.quote(t) for t in py_tests)
+    return None
+
+
+def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
+    """Compute exact blast radius, risk flags, governing docs, and minimal test set for a diff."""
+    files_map = graph["nodes"]["files"]
+    routes = graph["nodes"]["routes"]
+    sql_rpcs = graph["nodes"]["sql_rpcs"]
+    sql_tables = graph["nodes"]["sql_tables"]
+    hub_files = {h["file"] for h in graph.get("hubs", [])[:10]}
+
+    route_by_file: dict[str, list[dict]] = collections.defaultdict(list)
+    for rt in routes:
+        rf = rt.get("file", "")
+        if rf:
+            route_by_file[rf].append(rt)
+        for hf in rt.get("handler_files") or []:
+            if hf and hf != rf:
+                route_by_file[hf].append(rt)
+
+    norm_changed = [re.sub(r"^(?:\./)+", "", f.strip().replace("\\", "/")) for f in changed_files if f.strip()]
+    changed_details: list[dict] = []
+    importers_1: set[str] = set()
+    importers_2: set[str] = set()
+    impacted_table_keys: set[str] = set()
+    impacted_rpc_keys: set[str] = set()
+    docs_set: set[str] = set()
+    tests_set: set[str] = set()
+    risk_flags: set[str] = set()
+    changed_set = set(norm_changed)
+
+    for cf in norm_changed:
+        nd = files_map.get(cf, {})
+        kind = nd.get("kind") or _classify_file_kind(cf)
+        if kind == "workflow" or cf.startswith(".github/workflows/"):
+            risk_flags.add("workflow_change")
+        if kind == "sql-migration" or cf.endswith(".sql"):
+            risk_flags.add("migration_change")
+            for tk, tv in sql_tables.items():
+                if tv.get("file") == cf or cf in (tv.get("sql_files") or []):
+                    impacted_table_keys.add(tk)
+            for rk, rv in sql_rpcs.items():
+                if rv.get("file") == cf or cf in (rv.get("sql_files") or []) or cf in (rv.get("touched_files") or []) or cf in (rv.get("grant_files") or []):
+                    impacted_rpc_keys.add(rk)
+        if cf in hub_files:
+            risk_flags.add("shared_core_hub")
+        if _is_test_file(cf):
+            tests_set.add(cf)
+        for tk in nd.get("sql_tables", []):
+            impacted_table_keys.add(tk)
+        for rk in nd.get("sql_rpcs", []):
+            impacted_rpc_keys.add(rk)
+        importers_1.update(x for x in nd.get("imported_by", []) if x not in changed_set)
+        tests_set.update(nd.get("tested_by", []))
+        docs_set.update(nd.get("governing_docs", []))
+        changed_details.append({
+            "file": cf,
+            "kind": kind,
+            "lang": nd.get("lang", ""),
+            "exports": nd.get("exports", [])[:12],
+            "sql_tables": nd.get("sql_tables", []),
+            "sql_rpcs": nd.get("sql_rpcs", []),
+            "governing_docs": nd.get("governing_docs", []),
+        })
+
+    for f1 in list(importers_1):
+        nd = files_map.get(f1, {})
+        tests_set.update(nd.get("tested_by", []))
+        docs_set.update(nd.get("governing_docs", []))
+        for f2 in nd.get("imported_by", []):
+            if f2 not in changed_set and f2 not in importers_1:
+                importers_2.add(f2)
+
+    for f2 in list(importers_2):
+        nd = files_map.get(f2, {})
+        tests_set.update(nd.get("tested_by", []))
+
+    # Collect impacted routes/actions from changed files, 1-2 hop importers, and impacted SQL tables/RPCs
+    impacted_routes: list[dict] = []
+    impacted_actions: list[dict] = []
+    seen_rt: set[tuple[str, str]] = set()
+
+    def _add_route(rt: dict) -> None:
+        key = (rt.get("file", ""), rt.get("route", ""))
+        if key in seen_rt:
+            return
+        seen_rt.add(key)
+        rec = {
+            "route": rt.get("route"),
+            "file": rt.get("file"),
+            "methods": rt.get("methods", []),
+            "auth_class": rt.get("auth_class"),
+            "uses_service_role": bool(rt.get("uses_service_role")),
+            "has_unguarded_method": bool(rt.get("has_unguarded_method")),
+        }
+        if rec["uses_service_role"]:
+            risk_flags.add("service_role_route")
+        if rec["auth_class"] == "public-or-unclassified":
+            risk_flags.add("unclassified_route")
+        if rec["has_unguarded_method"]:
+            risk_flags.add("unguarded_method_route")
+        if rt.get("kind") == "server-action":
+            impacted_actions.append(rec)
+        else:
+            impacted_routes.append(rec)
+        rf = rt.get("file", "")
+        if rf in files_map:
+            tests_set.update(files_map[rf].get("tested_by", []))
+            docs_set.update(files_map[rf].get("governing_docs", []))
+
+    for f_hit in sorted(changed_set | importers_1 | importers_2):
+        for rt in route_by_file.get(f_hit, []):
+            _add_route(rt)
+            for tn in rt.get("tables", []):
+                dt, _ = _resolve_sql_table_ref(tn, sql_tables)
+                impacted_table_keys.update(dt)
+            for rn in rt.get("rpcs", []):
+                dr, _ = _resolve_sql_rpc_ref(rn, sql_rpcs)
+                impacted_rpc_keys.update(dr)
+            for tk in rt.get("transitive_tables", []):
+                impacted_table_keys.add(tk)
+            for rk in rt.get("transitive_rpcs", []):
+                impacted_rpc_keys.add(rk)
+
+    for tk in sorted(impacted_table_keys):
+        tv = sql_tables.get(tk)
+        if not tv:
+            continue
+        if not tv.get("rls_enabled") and tv.get("dialect") != "sqlite":
+            risk_flags.add("rls_disabled_table")
+        for rc in tv.get("route_callers", []) + tv.get("transitive_route_callers", []):
+            _add_route(rc)
+
+    for rk in sorted(impacted_rpc_keys):
+        rv = sql_rpcs.get(rk)
+        if not rv:
+            continue
+        if str(rv.get("security", "")).upper() == "DEFINER":
+            risk_flags.add("security_definer_rpc")
+        for rc in rv.get("route_callers", []) + rv.get("transitive_route_callers", []):
+            _add_route(rc)
+
+    tests_sorted = sorted(tests_set)
+    return {
+        "ok": True,
+        "repo": graph["repo"],
+        "incomplete": bool(graph.get("incomplete")),
+        "changed_count": len(norm_changed),
+        "changed_files": changed_details,
+        "impacted_files_1hop": sorted(importers_1)[:80],
+        "impacted_files_2hop": sorted(importers_2)[:80],
+        "impacted_routes": impacted_routes[:80],
+        "impacted_actions": impacted_actions[:40],
+        "impacted_tables": {
+            tk: {
+                "rls_enabled": bool(sql_tables[tk].get("rls_enabled")),
+                "force_rls": bool(sql_tables[tk].get("force_rls", False)),
+                "policy_count": len(sql_tables[tk].get("policies", [])),
+                "file": sql_tables[tk].get("file", ""),
+            }
+            for tk in sorted(impacted_table_keys)
+            if tk in sql_tables
+        },
+        "impacted_rpcs": {
+            rk: {
+                "name": sql_rpcs[rk].get("name"),
+                "security": sql_rpcs[rk].get("security"),
+                "file": sql_rpcs[rk].get("file", ""),
+            }
+            for rk in sorted(impacted_rpc_keys)
+            if rk in sql_rpcs
+        },
+        "risk_flags": sorted(risk_flags),
+        "governing_docs": sorted(docs_set)[:20],
+        "affected_tests": tests_sorted[:60],
+        "affected_test_count": len(tests_sorted),
+        "hz_test_command": _suggest_hz_test_command(tests_sorted, graph.get("stacks", [])),
+    }
+
+
+def _build_brief(
+    graph: dict,
+    targets: list[str],
+    *,
+    diff_files: list[str] | None = None,
+    max_tokens: int = 1500,
+) -> tuple[dict, str]:
+    """Build a compact, token-budgeted agent orientation packet."""
+    stats = graph.get("stats", {})
+    top_hubs = [
+        {"file": h["file"], "in": h["in_degree"], "out": h["out_degree"], "exports": h.get("exports", [])[:4]}
+        for h in graph.get("hubs", [])[:6]
+    ]
+    payload: dict = {
+        "ok": True,
+        "repo": graph["repo"],
+        "tool_version": graph.get("tool_version", VERSION),
+        "stacks": graph.get("stacks", []),
+        "hydrated_from_ci": bool(graph.get("hydrated_from_ci", False)),
+        "stats": {
+            "files": stats.get("indexed_code_files", 0),
+            "api_routes": stats.get("api_routes", 0),
+            "sql_tables": stats.get("sql_tables", 0),
+            "sql_rpcs": stats.get("sql_rpcs", 0),
+            "cycles": stats.get("cycles", 0),
+        },
+        "top_hubs": top_hubs,
+    }
+    lines = [
+        f"# Brief: `{graph['repo']}`",
+        f"- **Stacks:** {', '.join(f'`{x}`' for x in graph.get('stacks', [])) or 'generic'} · "
+        f"**Files:** `{stats.get('indexed_code_files', 0)}` · **Routes:** `{stats.get('api_routes', 0)}` · "
+        f"**Tables:** `{stats.get('sql_tables', 0)}` · **RPCs:** `{stats.get('sql_rpcs', 0)}` · "
+        f"**Runtime cycles:** `{stats.get('cycles', 0)}`",
+    ]
+    if top_hubs:
+        hub_s = ", ".join(f"`{h['file']}` ({h['in']} in)" for h in top_hubs[:5])
+        lines.append(f"- **Top hubs:** {hub_s}")
+
+    if diff_files is not None:
+        di = _query_diff_impact(graph, diff_files)
+        payload["diff_impact"] = di
+        lines.append(f"\n## Diff Impact ({di['changed_count']} changed)")
+        if di["risk_flags"]:
+            lines.append("- **Risk flags:** " + ", ".join(f"`{x}`" for x in di["risk_flags"]))
+        if di["impacted_routes"]:
+            rt_s = ", ".join(f"`{r['route']}` [{r['auth_class']}]" for r in di["impacted_routes"][:10])
+            lines.append(f"- **Impacted routes ({len(di['impacted_routes'])}):** {rt_s}")
+        if di["impacted_tables"]:
+            tb_s = ", ".join(f"`{k}` (rls={v['rls_enabled']})" for k, v in list(di["impacted_tables"].items())[:10])
+            lines.append(f"- **Impacted tables ({len(di['impacted_tables'])}):** {tb_s}")
+        if di["impacted_rpcs"]:
+            rp_s = ", ".join(f"`{k}` ({v['security']})" for k, v in list(di["impacted_rpcs"].items())[:8])
+            lines.append(f"- **Impacted RPCs ({len(di['impacted_rpcs'])}):** {rp_s}")
+        if di["governing_docs"]:
+            lines.append("- **Governing docs:** " + ", ".join(f"`{d}`" for d in di["governing_docs"][:8]))
+        if di["affected_tests"]:
+            lines.append(f"- **Affected tests ({di['affected_test_count']}):** " + ", ".join(f"`{t}`" for t in di["affected_tests"][:10]))
+        if di.get("hz_test_command"):
+            lines.append(f"- **Selective verify:** `{di['hz_test_command']}`")
+
+    if targets:
+        t_items: list[dict] = []
+        for t in targets[:8]:
+            sl = _query_slice(graph, t, hops=1)
+            br = _query_blast_radius(graph, t)
+            t_items.append({"target": t, "slice": sl, "blast_radius": br})
+            lines.append(f"\n## Target `{t}`")
+            if sl["matched_files"]:
+                lines.append("- **Files:** " + ", ".join(f"`{x}`" for x in sl["matched_files"][:6]))
+            if sl["callers_1hop"]:
+                lines.append("- **Callers (1-hop):** " + ", ".join(f"`{x}`" for x in sl["callers_1hop"][:8]))
+            if sl["callees_1hop"]:
+                lines.append("- **Callees (1-hop):** " + ", ".join(f"`{x}`" for x in sl["callees_1hop"][:8]))
+            if br["api_routes"]:
+                lines.append("- **Routes:** " + ", ".join(f"`{r['route']}` [{r['auth_class']}]" for r in br["api_routes"][:8]))
+            if br.get("service_files"):
+                lines.append("- **Service modules:** " + ", ".join(f"`{x}`" for x in br["service_files"][:8]))
+            if br["tables"]:
+                lines.append("- **Tables:** " + ", ".join(f"`{k}` (rls={v['rls_enabled']}, pol={v['policy_count']})" for k, v in list(br["tables"].items())[:8]))
+            if br["rpcs"]:
+                lines.append("- **RPCs:** " + ", ".join(f"`{k}` ({v['security']})" for k, v in list(br["rpcs"].items())[:8]))
+            gdocs = sorted(set(sl.get("governing_docs", [])) | set(br.get("governing_docs", [])))
+            if gdocs:
+                lines.append("- **Governing docs:** " + ", ".join(f"`{d}`" for d in gdocs[:6]))
+            tests = sorted(set(sl.get("tests", [])) | set(br.get("tests", [])))
+            if tests:
+                lines.append(f"- **Tests ({len(tests)}):** " + ", ".join(f"`{x}`" for x in tests[:8]))
+        payload["targets"] = t_items
+
+    md = "\n".join(lines) + "\n"
+    char_budget = max(800, max_tokens * 4)
+    if len(md) > char_budget:
+        md = md[: char_budget - 42].rstrip() + "\n\n_...truncated to token budget..._\n"
+    return payload, md
+
+
+def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 * 1024) -> tuple[dict | None, str | None]:
+    """Read an external JSON file strictly refusing symlinks, clean-room paths, FIFOs, and oversized files."""
+    raw_str = str(path)
+    _check_path_cleanroom(raw_str, label)
+    if ".." in path.parts:
+        return None, f"refusing parent traversal in {label}: {raw_str}"
+    anchored = path if path.is_absolute() else (Path(os.getcwd()) / path)
+    if not anchored.name or anchored.name in (".", ".."):
+        return None, f"invalid {label} path: {raw_str}"
+    if os.path.lexists(anchored) and anchored.is_symlink():
+        try:
+            _check_path_cleanroom(str(anchored.resolve()), f"{label}_symlink_resolved")
+        except OSError:
+            pass
+        return None, f"refusing symlink in {label}: {anchored}"
+    pfd = _open_dir_fd_no_symlink(anchored.parent, create=False)
+    if pfd is None:
+        return None, f"{label} parent missing or symlinked: {raw_str}"
+    try:
+        fd = os.open(
+            anchored.name,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=pfd,
+        )
+    except OSError as exc:
+        return None, f"{label} open error: {exc}"
+    finally:
+        os.close(pfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"{label} must be a regular file"
+        if st.st_size > max_bytes:
+            return None, f"{label} exceeds {max_bytes} byte cap"
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None, f"{label} exceeded read cap"
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            return None, f"{label} must be a JSON object"
+        return parsed, None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"{label} read/parse error: {exc}"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _load_all_hydrated_graphs() -> dict[str, tuple[str, dict]]:
+    """Load newest hydrated graph per non-cleanroom repo from CI cache (aligned with tool_version & TTL)."""
+    cdir = _ci_cache_dir()
+    dfd = _open_verified_private_dir_safe(cdir, create=False)
+    if dfd is None:
+        return {}
+    by_repo: dict[str, tuple[float, str, dict]] = {}
+    now = time.time()
+    try:
+        for name in sorted(os.listdir(dfd)):
+            if not CI_CACHE_FILE_RE.fullmatch(name):
+                continue
+            if _match_cleanroom(name):
+                continue
+            try:
+                fd = os.open(
+                    name,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                    dir_fd=dfd,
+                )
+            except OSError:
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+                    continue
+                if (now - st.st_mtime) > CI_CACHE_TTL_S or st.st_size > CI_CACHE_MAX_BYTES:
+                    continue
+                ctime = st.st_ctime
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw_gz = fh.read(CI_CACHE_MAX_BYTES + 1)
+                if len(raw_gz) > CI_CACHE_MAX_BYTES:
+                    continue
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            try:
+                with gzip.GzipFile(fileobj=__import__("io").BytesIO(raw_gz), mode="rb") as gzf:
+                    raw = gzf.read(CI_GRAPH_MAX_UNCOMPRESSED_BYTES + 1)
+                if len(raw) > CI_GRAPH_MAX_UNCOMPRESSED_BYTES:
+                    continue
+                obj = json.loads(raw.decode("utf-8"))
+            except (OSError, EOFError, zlib.error, ValueError, json.JSONDecodeError):
+                continue
+            m_fn = re.fullmatch(r"([A-Za-z0-9._-]+)-([0-9a-f]{12})\.json\.gz", name)
+            if not m_fn:
+                continue
+            fn_repo, fn_sha12 = m_fn.group(1), m_fn.group(2)
+            if _match_cleanroom(fn_repo):
+                continue
+            valid_sha = _validate_ci_graph_obj(obj, fn_repo, fn_sha12)
+            if valid_sha is None:
+                continue
+            sha = valid_sha[:12]
+            prev = by_repo.get(fn_repo)
+            if prev is None or ctime > prev[0]:
+                by_repo[fn_repo] = (ctime, sha, obj)
+    finally:
+        os.close(dfd)
+    return {k: (v[1], v[2]) for k, v in sorted(by_repo.items())}
+
+
+def _build_fleet_graph(
+    topology_path: Path | None = None,
+    hydrated_graphs: dict[str, tuple[str, dict]] | None = None,
+) -> tuple[dict, str]:
+    """Stitch all hydrated non-cleanroom repo-graph.json artifacts into a cross-repo contract graph."""
+    loaded = hydrated_graphs if hydrated_graphs is not None else _load_all_hydrated_graphs()
+    repos_summary: dict[str, dict] = {}
+    pkg_consumers: dict[str, dict[str, list[dict]]] = collections.defaultdict(lambda: collections.defaultdict(list))
+    ci_pin_consumers: dict[str, list[dict]] = collections.defaultdict(list)
+    openapi_providers: dict[str, dict] = {}
+
+    # Package name -> provider repo mapping
+    pkg_providers = {
+        "@kj/vault-core": "vault-core",
+        "@kjgryboski/vault-core": "vault-core",
+    }
+
+    for rname, (sha, g) in loaded.items():
+        st = g.get("stats", {})
+        repos_summary[rname] = {
+            "sha": sha,
+            "tool_version": g.get("tool_version", ""),
+            "stacks": g.get("stacks", []),
+            "files": st.get("indexed_code_files", 0),
+            "api_routes": st.get("api_routes", 0),
+            "sql_tables": st.get("sql_tables", 0),
+            "sql_rpcs": st.get("sql_rpcs", 0),
+            "cycles": st.get("cycles", 0),
+            "top_hubs": [h["file"] for h in g.get("hubs", [])[:5]],
+        }
+        files_map = g.get("nodes", {}).get("files", {})
+        seen_pkg_file: dict[tuple[str, str], dict] = {}
+        for frel, nd in files_map.items():
+            for epkg in nd.get("external_pkg_imports", []):
+                parts = epkg.split("/")
+                base_pkg = "/".join(parts[:2]) if len(parts) >= 2 else epkg
+                k_pf = (base_pkg, frel)
+                if k_pf in seen_pkg_file:
+                    if epkg not in seen_pkg_file[k_pf]["specs"]:
+                        seen_pkg_file[k_pf]["specs"].append(epkg)
+                else:
+                    rec_pf = {
+                        "file": frel,
+                        "spec": epkg,
+                        "specs": [epkg],
+                        "tested_by": nd.get("tested_by", [])[:5],
+                        "imported_by_count": len(nd.get("imported_by", [])),
+                    }
+                    seen_pkg_file[k_pf] = rec_pf
+                    pkg_consumers[base_pkg][rname].append(rec_pf)
+        if "openapi-postgres" in g.get("stacks", []):
+            openapi_providers[rname] = {
+                "routes": st.get("api_routes", 0),
+                "tables": st.get("sql_tables", 0),
+                "rpcs": st.get("sql_rpcs", 0),
+            }
+        for wf in g.get("nodes", {}).get("workflows", []):
+            wf_file = wf.get("file", "")
+            if wf_file:
+                ci_pin_consumers[rname].append({
+                    "workflow": wf_file,
+                    "triggers": wf.get("triggers", []),
+                    "runners": wf.get("runners", []),
+                })
+
+    topo_pins: dict = {}
+    topo_error: str | None = None
+    if topology_path is not None:
+        td, terr = _safe_read_external_json(topology_path, "topology")
+        if terr or not isinstance(td, dict):
+            topo_error = terr or "invalid topology JSON"
+        else:
+            scan_obj = td.get("scan")
+            if isinstance(scan_obj, dict) and "pins" in scan_obj:
+                if isinstance(scan_obj["pins"], dict):
+                    topo_pins = scan_obj["pins"]
+                else:
+                    topo_error = "invalid topology schema: scan.pins must be an object"
+            elif "pins" in td:
+                if isinstance(td["pins"], dict):
+                    topo_pins = td["pins"]
+                else:
+                    topo_error = "invalid topology schema: pins must be an object"
+            else:
+                topo_error = "invalid topology schema: missing scan.pins or pins object"
+
+    vault_core_exports: dict[str, list[str]] = {}
+    if "vault-core" in loaded:
+        vc_files = loaded["vault-core"][1].get("nodes", {}).get("files", {})
+        for frel, nd in sorted(vc_files.items()):
+            if nd.get("exports") and not _is_test_file(frel):
+                vault_core_exports[frel] = nd["exports"]
+
+    fg: dict = {
+        "ok": topo_error is None,
+        **({"error": topo_error} if topo_error else {}),
+        "schema_version": 1,
+        "tool_version": VERSION,
+        "repo_count": len(repos_summary),
+        "repos": repos_summary,
+        "contracts": {
+            "shared_packages": {
+                pkg: {
+                    "provider_repo": pkg_providers.get(pkg, "unknown"),
+                    "provider_exports": vault_core_exports if pkg_providers.get(pkg) == "vault-core" else {},
+                    "consumers": {rn: flist for rn, flist in sorted(cmap.items())},
+                    "consumer_file_count": sum(len(v) for v in cmap.values()),
+                }
+                for pkg, cmap in sorted(pkg_consumers.items())
+            },
+            "openapi_providers": openapi_providers,
+            "workflow_inventory": dict(sorted(ci_pin_consumers.items())),
+            "topology_pins": topo_pins,
+        },
+    }
+
+    md_lines = [
+        "# Fleet Contract Graph",
+        "",
+        f"- **Hydrated repositories:** `{len(repos_summary)}` · **Tool version:** `{VERSION}`",
+        "",
+        "## Hydrated Repo Graphs",
+        "",
+        "| Repo | SHA | Stacks | Files | Routes | Tables | RPCs | Runtime Cycles |",
+        "|---|---|---|---:|---:|---:|---:|---:|",
+    ]
+    for rname, rs in sorted(repos_summary.items()):
+        md_lines.append(
+            f"| `{rname}` | `{rs['sha']}` | {', '.join(rs['stacks'])} | {rs['files']} | {rs['api_routes']} | {rs['sql_tables']} | {rs['sql_rpcs']} | {rs['cycles']} |"
+        )
+    if fg["contracts"]["shared_packages"]:
+        md_lines.extend(["", "## Shared Package Contracts", ""])
+        for pkg, info in sorted(fg["contracts"]["shared_packages"].items()):
+            c_summary = ", ".join(f"`{rn}` ({len(fl)} files)" for rn, fl in sorted(info["consumers"].items()))
+            md_lines.append(f"- **`{pkg}`** (provider: `{info['provider_repo']}`) → {c_summary}")
+    md_lines.append("")
+    return fg, "\n".join(md_lines)
+
+
+def _query_fleet_impact(query: str, topology_path: Path | None = None) -> dict:
+    """Answer cross-repo blast radius for `<repo>:<file_or_symbol>` or `<@scope/pkg>`."""
+    _check_path_cleanroom(query, "fleet_impact_query")
+    loaded = _load_all_hydrated_graphs()
+    fg, _ = _build_fleet_graph(topology_path=topology_path, hydrated_graphs=loaded)
+    if not fg.get("ok", True):
+        return {"ok": False, "query": query.strip(), "error": fg.get("error", "topology error")}
+    q = query.strip()
+
+    # Package query (`@kj/vault-core` or `vault-core:...`)
+    target_repo = ""
+    target_sub = ""
+    if ":" in q and not q.startswith("@"):
+        target_repo, target_sub = q.split(":", 1)
+        target_repo = target_repo.strip()
+        target_sub = target_sub.strip()
+    elif q.startswith("@"):
+        q_parts = q.split("/")
+        base_pkg = "/".join(q_parts[:2]) if len(q_parts) >= 2 else q
+        pkg_info = fg["contracts"]["shared_packages"].get(base_pkg)
+        filtered_consumers: dict[str, list[dict]] = {}
+        if pkg_info:
+            for cons_repo, flist in pkg_info["consumers"].items():
+                if len(q_parts) > 2:
+                    matched = [
+                        rec for rec in flist
+                        if any(sp == q or sp.startswith(q + "/") for sp in (rec.get("specs") or [rec["spec"]]))
+                    ]
+                else:
+                    matched = list(flist)
+                if matched:
+                    filtered_consumers[cons_repo] = matched
+        c_count = sum(len(v) for v in filtered_consumers.values())
+        return {
+            "ok": bool(pkg_info and (len(q_parts) <= 2 or c_count > 0)),
+            "query": q,
+            "kind": "package",
+            "package": base_pkg,
+            "provider_repo": pkg_info["provider_repo"] if pkg_info else None,
+            "cross_repo_consumers": filtered_consumers,
+            "cross_repo_consumer_files": c_count,
+            "consumers": filtered_consumers,
+            "consumer_file_count": c_count,
+        }
+    else:
+        target_repo = q
+
+    local_br = None
+    matched_provider_files: list[str] = []
+    match_stems: set[str] = set()
+    if target_sub:
+        match_stems.add(Path(target_sub).stem.lower())
+    if target_repo in loaded and target_sub:
+        prov_graph = loaded[target_repo][1]
+        local_br = _query_blast_radius(prov_graph, target_sub)
+        prov_files = prov_graph.get("nodes", {}).get("files", {})
+        ts_lo = target_sub.lower()
+        for pf, pnd in sorted(prov_files.items()):
+            exps = pnd.get("exports") or []
+            if pf == target_sub or pf.lower() == ts_lo or target_sub in exps or any(e.lower() == ts_lo for e in exps):
+                matched_provider_files.append(pf)
+                p_stem = Path(pf).stem.lower()
+                if p_stem and p_stem != "index":
+                    match_stems.add(p_stem)
+                # Also match relative subpath without `src/` prefix and extension (e.g. `src/crypto.ts` -> `crypto`)
+                rel_no_src = re.sub(r"^src/", "", pf)
+                rel_no_ext = re.sub(r"\.(?:[cm]?tsx?|[cm]?jsx?)$", "", rel_no_src).lower()
+                if rel_no_ext.endswith("/index"):
+                    rel_no_ext = rel_no_ext[:-6]
+                if rel_no_ext and rel_no_ext != "index":
+                    match_stems.add(rel_no_ext)
+
+    downstream: dict[str, list[dict]] = {}
+    for pkg, info in fg["contracts"]["shared_packages"].items():
+        if info["provider_repo"] != target_repo:
+            continue
+        for cons_repo, flist in info["consumers"].items():
+            matched_files = [
+                rec for rec in flist
+                if not match_stems
+                or any(
+                    sp == pkg or any(ms in sp.lower() for ms in match_stems)
+                    for sp in (rec.get("specs") or [rec["spec"]])
+                )
+            ]
+            if matched_files:
+                ex_list = downstream.setdefault(cons_repo, [])
+                ex_files = {x["file"] for x in ex_list}
+                for mf in matched_files:
+                    if mf["file"] not in ex_files:
+                        ex_list.append(mf)
+                        ex_files.add(mf["file"])
+
+    ci_downstream: list[str] = []
+    if target_repo == "fleet-ci-gate":
+        ci_downstream = sorted(r for r in loaded if r != "fleet-ci-gate")
+
+    return {
+        "ok": bool(local_br or downstream or ci_downstream or target_repo in loaded),
+        "query": q,
+        "repo": target_repo,
+        "target": target_sub,
+        "matched_provider_files": matched_provider_files,
+        "local_blast_radius": local_br,
+        "cross_repo_consumers": downstream,
+        "cross_repo_consumer_files": sum(len(v) for v in downstream.values()),
+        "ci_downstream_repos": ci_downstream,
+    }
+
+
+def _parse_iso_dt(val: str | None) -> datetime.datetime | None:
+    if not val or not isinstance(val, str):
+        return None
+    s_val = val.strip()
+    if s_val.endswith("Z"):
+        s_val = s_val[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s_val)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _safe_nonneg_int(val: object, field: str) -> int:
+    if val is None:
+        return 0
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"invalid numeric telemetry count for {field}: {val!r}")
+    iv = int(val)
+    if iv < 0 or iv != val:
+        raise ValueError(f"telemetry count for {field} must be a non-negative integer: {val!r}")
+    return iv
+
+
+def _compute_runtime_overlay(
+    graph: dict,
+    telemetry_path: Path,
+    *,
+    min_window_days: int = 30,
+    extra_safelist: list[str] | None = None,
+) -> dict:
+    """Safely overlay offline read-only runtime telemetry JSON onto repo-graph.json (stats_reset + safelist guarded)."""
+    tel, terr = _safe_read_external_json(telemetry_path, "telemetry", max_bytes=16 * 1024 * 1024)
+    if terr or tel is None:
+        return {"ok": False, "error": terr or "telemetry read failed"}
+
+    stats_reset_dt = _parse_iso_dt(tel.get("stats_reset"))
+    collected_dt = _parse_iso_dt(tel.get("collected_at"))
+    window_days: float | None = None
+    window_sufficient = False
+    warning: str | None = None
+    if stats_reset_dt is None:
+        warning = "stats_reset missing or invalid; refusing dead_candidate verdicts"
+    elif collected_dt is None:
+        warning = "collected_at missing or invalid; refusing dead_candidate verdicts (no wall-clock fallback)"
+    else:
+        delta_s = (collected_dt - stats_reset_dt).total_seconds()
+        window_days = round(delta_s / 86400.0, 4)
+        if graph.get("incomplete") or graph.get("sparse"):
+            warning = "static repo-graph is incomplete or sparse; refusing dead_candidate verdicts"
+        elif delta_s >= float(min_window_days) * 86400.0:
+            window_sufficient = True
+        else:
+            warning = f"observation window ({round(delta_s / 86400.0, 2)}d) < {min_window_days}d; refusing dead_candidate verdicts"
+
+    safelist_pats = list(DEFAULT_OVERLAY_SAFELIST) + [x.strip() for x in (extra_safelist or []) if x.strip()]
+
+    def _is_safelisted(name: str, is_route: bool = False) -> bool:
+        low = name.lower()
+        if is_route:
+            segs = [seg for seg in low.strip("/").split("/") if seg]
+            return any(fnmatch.fnmatch(low, pat.lower()) for pat in safelist_pats) or any(
+                fnmatch.fnmatch(seg, pat.lower()) for seg in segs for pat in safelist_pats
+            )
+        base = low.split(".")[-1]
+        return any(fnmatch.fnmatch(base, pat.lower()) or fnmatch.fnmatch(low, pat.lower()) for pat in safelist_pats)
+
+    has_tables_obs = isinstance(tel.get("tables"), list)
+    has_rpcs_obs = isinstance(tel.get("rpcs"), list)
+    has_routes_obs = isinstance(tel.get("routes"), list)
+
+    rt_tables_qual: dict[str, int] = {}
+    rt_tables_bare: dict[str, int] = {}
+    rt_rpcs_qual: dict[str, int] = {}
+    rt_rpcs_bare: dict[str, int] = {}
+    rt_routes: dict[str, int] = {}
+
+    rt_rpcs_sig: dict[str, int] = {}
+    tbl_counter_keys = ("seq_scan", "idx_scan", "n_tup_ins", "n_tup_upd", "n_tup_del", "hits")
+    rpc_counter_keys = ("calls", "hits")
+    rt_counter_keys = ("hits", "requests")
+
+    try:
+        if has_tables_obs:
+            for row in tel["tables"]:
+                if not isinstance(row, dict) or not row.get("name"):
+                    continue
+                present_k = [k for k in tbl_counter_keys if row.get(k) is not None]
+                if not present_k:
+                    continue  # No measured counter present; keep unobserved instead of synthetic zero
+                raw_name = str(row["name"]).strip().lower()
+                sch = str(row.get("schema") or "").strip().lower()
+                if "." in raw_name:
+                    qname = raw_name
+                    bname = raw_name.split(".", 1)[1]
+                elif sch:
+                    qname = f"{sch}.{raw_name}"
+                    bname = raw_name
+                else:
+                    qname = ""
+                    bname = raw_name
+                hits = sum(_safe_nonneg_int(row.get(k), k) for k in present_k)
+                if qname:
+                    rt_tables_qual[qname] = rt_tables_qual.get(qname, 0) + hits
+                else:
+                    rt_tables_bare[bname] = rt_tables_bare.get(bname, 0) + hits
+
+        if has_rpcs_obs:
+            for row in tel["rpcs"]:
+                if not isinstance(row, dict) or not row.get("name"):
+                    continue
+                present_k = [k for k in rpc_counter_keys if row.get(k) is not None]
+                if not present_k:
+                    continue  # No measured counter present; keep unobserved
+                raw_full = str(row["name"]).strip().lower()
+                sch = str(row.get("schema") or "").strip().lower()
+                hits = _safe_nonneg_int(row.get(present_k[0]), present_k[0])
+                if "(" in raw_full:
+                    sig_k = raw_full if "." in raw_full.split("(", 1)[0] else (f"{sch}.{raw_full}" if sch else raw_full)
+                    rt_rpcs_sig[sig_k] = rt_rpcs_sig.get(sig_k, 0) + hits
+                else:
+                    if "." in raw_full:
+                        rt_rpcs_qual[raw_full] = rt_rpcs_qual.get(raw_full, 0) + hits
+                    elif sch:
+                        rt_rpcs_qual[f"{sch}.{raw_full}"] = rt_rpcs_qual.get(f"{sch}.{raw_full}", 0) + hits
+                    else:
+                        rt_rpcs_bare[raw_full] = rt_rpcs_bare.get(raw_full, 0) + hits
+
+        if has_routes_obs:
+            for row in tel["routes"]:
+                if not isinstance(row, dict) or not row.get("route"):
+                    continue
+                present_k = [k for k in rt_counter_keys if row.get(k) is not None]
+                if not present_k:
+                    continue  # No measured counter present; keep unobserved
+                rpath = str(row["route"]).rstrip("/") or "/"
+                hits = _safe_nonneg_int(row.get(present_k[0]), present_k[0])
+                rt_routes[rpath] = rt_routes.get(rpath, 0) + hits
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    sql_tables = graph.get("nodes", {}).get("sql_tables", {})
+    sql_rpcs = graph.get("nodes", {}).get("sql_rpcs", {})
+    routes = graph.get("nodes", {}).get("routes", [])
+
+    dead_tables: list[str] = []
+    safelisted_tables: list[str] = []
+    static_only_tables: list[str] = []
+    runtime_unlinked_tables: list[str] = []
+    unobserved_tables: list[str] = []
+
+    tbl_bare_counts: dict[str, int] = collections.Counter(
+        (tv.get("name") or tk.split(".")[-1]).lower() for tk, tv in sql_tables.items()
+    )
+
+    for tk, tv in sorted(sql_tables.items()):
+        tkl = tk.lower()
+        tname = (tv.get("name") or tk.split(".")[-1]).lower()
+        has_static = bool(tv.get("route_callers") or tv.get("transitive_route_callers") or tv.get("service_files"))
+        if not has_tables_obs:
+            unobserved_tables.append(tk)
+            continue
+        if tkl in rt_tables_qual:
+            hits = rt_tables_qual[tkl]
+        elif tname in rt_tables_bare and tbl_bare_counts[tname] == 1:
+            hits = rt_tables_bare[tname]
+        else:
+            unobserved_tables.append(tk)
+            continue
+        if hits > 0 and not has_static:
+            runtime_unlinked_tables.append(tk)
+        elif hits == 0:
+            if _is_safelisted(tkl):
+                safelisted_tables.append(tk)
+            elif has_static:
+                static_only_tables.append(tk)
+            elif window_sufficient:
+                dead_tables.append(tk)
+
+    dead_rpcs: list[str] = []
+    safelisted_rpcs: list[str] = []
+    static_only_rpcs: list[str] = []
+    runtime_unlinked_rpcs: list[str] = []
+    unobserved_rpcs: list[str] = []
+
+    # Count overloads per schema-qualified & bare name so signature-less telemetry never conflates overloads
+    rpc_sch_counts: dict[str, int] = collections.Counter(_sql_rpc_schema_name(k) for k in sql_rpcs)
+    rpc_bare_counts: dict[str, int] = collections.Counter(_sql_rpc_base_name(k) for k in sql_rpcs)
+
+    for rk, rv in sorted(sql_rpcs.items()):
+        r_sig = rk.strip().lower()
+        r_sig_nosch = r_sig.split(".", 1)[-1]
+        r_sch = _sql_rpc_schema_name(rk)
+        r_bare = _sql_rpc_base_name(rk)
+        has_static = bool(rv.get("route_callers") or rv.get("transitive_route_callers") or rv.get("service_files"))
+        if not has_rpcs_obs:
+            unobserved_rpcs.append(rk)
+            continue
+        if r_sig in rt_rpcs_sig:
+            hits = rt_rpcs_sig[r_sig]
+        elif r_sig_nosch in rt_rpcs_sig and rpc_bare_counts[r_bare] == 1:
+            hits = rt_rpcs_sig[r_sig_nosch]
+        elif r_sch in rt_rpcs_qual and rpc_sch_counts[r_sch] == 1:
+            hits = rt_rpcs_qual[r_sch]
+        elif r_bare in rt_rpcs_bare and rpc_bare_counts[r_bare] == 1:
+            hits = rt_rpcs_bare[r_bare]
+        else:
+            unobserved_rpcs.append(rk)
+            continue
+        if hits > 0 and not has_static:
+            runtime_unlinked_rpcs.append(rk)
+        elif hits == 0:
+            if _is_safelisted(r_sch):
+                safelisted_rpcs.append(rk)
+            elif has_static:
+                static_only_rpcs.append(rk)
+            elif window_sufficient:
+                dead_rpcs.append(rk)
+
+    zero_hit_routes: list[str] = []
+    unobserved_routes: list[str] = []
+    for rt in routes:
+        if rt.get("kind") and rt.get("kind") != "api-route":
+            continue
+        rpath = (rt.get("route") or "").rstrip("/") or "/"
+        if not rpath:
+            continue
+        if not has_routes_obs or rpath not in rt_routes:
+            unobserved_routes.append(rpath)
+            continue
+        if rt_routes[rpath] == 0 and window_sufficient and not _is_safelisted(rpath, is_route=True):
+            zero_hit_routes.append(rpath)
+
+    return {
+        "ok": True,
+        "repo": graph["repo"],
+        "stats_reset": tel.get("stats_reset"),
+        "collected_at": collected_dt.isoformat() if collected_dt else tel.get("collected_at"),
+        "window_days": window_days,
+        "min_window_days": min_window_days,
+        "window_sufficient": window_sufficient,
+        "warning": warning,
+        "observed_sections": {
+            "tables": has_tables_obs,
+            "rpcs": has_rpcs_obs,
+            "routes": has_routes_obs,
+        },
+        "counts": {
+            "dead_table_candidates": len(dead_tables),
+            "safelisted_zero_hit_tables": len(safelisted_tables),
+            "static_only_zero_hit_tables": len(static_only_tables),
+            "runtime_unlinked_tables": len(runtime_unlinked_tables),
+            "unobserved_tables": len(unobserved_tables),
+            "dead_rpc_candidates": len(dead_rpcs),
+            "safelisted_zero_hit_rpcs": len(safelisted_rpcs),
+            "static_only_zero_hit_rpcs": len(static_only_rpcs),
+            "runtime_unlinked_rpcs": len(runtime_unlinked_rpcs),
+            "unobserved_rpcs": len(unobserved_rpcs),
+            "zero_hit_routes": len(zero_hit_routes),
+            "unobserved_routes": len(unobserved_routes),
+        },
+        "dead_table_candidates": dead_tables[:100],
+        "safelisted_zero_hit_tables": safelisted_tables[:50],
+        "static_only_zero_hit_tables": static_only_tables[:50],
+        "runtime_unlinked_tables": runtime_unlinked_tables[:50],
+        "dead_rpc_candidates": dead_rpcs[:100],
+        "runtime_unlinked_rpcs": runtime_unlinked_rpcs[:50],
+        "zero_hit_routes": sorted(set(zero_hit_routes))[:100],
+    }
+
+
+def _atomic_write_external(out_path: Path, content: str) -> None:
+    """Safe clean-room-checked, symlink-refusing atomic write for external `--output` paths."""
+    _check_path_cleanroom(str(out_path), "output")
+    if ".." in out_path.parts:
+        _refuse(f"output path contains parent traversal: {out_path!r}")
+    anchored = out_path if out_path.is_absolute() else (Path(os.getcwd()) / out_path)
+    if os.path.lexists(anchored) and anchored.is_symlink():
+        _refuse(f"refusing symlink target in output path: {anchored}")
+    dir_fd = _open_dir_fd_no_symlink(anchored.parent, create=True, mode=0o755)
+    if dir_fd is None:
+        _refuse(f"refusing symlinked or unsafe parent in output path: {out_path}")
+    _check_path_cleanroom(str(anchored.parent.resolve()), "output_parent")
     tmp_name = f".{out_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     fd = -1
     created_tmp = False
@@ -4020,6 +7029,11 @@ def render_markdown_body(snap: dict, max_lines: int = 250, mode: str | None = No
     if snap["docs_subdirs"]:
         lines.extend(["", f"**`docs/` sections:** {', '.join(f'`{d}/`' for d in snap['docs_subdirs'][:16])}"])
 
+    if is_struct:
+        lines.extend([
+            "",
+            "- **Quick queries:** `fleet-repo-map brief <path> --live` · `fleet-repo-map diff-impact --base origin/main --live` · `fleet-repo-map blast-radius <table|rpc|route|file> --live`",
+        ])
     lines.extend(["", FENCE_END])
     if len(lines) > max_lines:
         lines = lines[: max_lines - 2] + ["_...truncated to max-lines budget..._", FENCE_END]
@@ -4067,12 +7081,120 @@ def build_target_content(root_res: Path, target_rel: str, snap: dict, max_lines:
 
 
 def _run_subcommand(cmd: str, rest: list[str]) -> int:
+    if cmd == "hydrate":
+        check_cleanroom(root=Path(os.getcwd()), raw_root=os.getcwd())
+        ap = argparse.ArgumentParser(prog="fleet-repo-map hydrate")
+        ap.add_argument("--root", default=None)
+        ap.add_argument("--repo", default=None, help="GitHub owner/repo slug")
+        ap.add_argument("--sha", default=None, help="Target commit SHA (defaults to HEAD)")
+        ap.add_argument("--artifact", default="repo-graph")
+        ap.add_argument("--allow-latest", action="store_true", help="Fallback to latest artifact if exact SHA unavailable")
+        ap.add_argument("--force", action="store_true")
+        ap.add_argument("--json", action="store_true")
+        args = ap.parse_args(rest)
+        root_res: Path | None = None
+        if args.root:
+            check_cleanroom(raw_root=args.root)
+            rpath = Path(args.root)
+            check_cleanroom(root=rpath, raw_root=args.root)
+            if not rpath.is_dir():
+                sys.stderr.write(f"fleet-repo-map: root not found: {args.root}\n")
+                return 1
+            root_res = rpath.resolve()
+        elif not args.repo:
+            check_cleanroom(raw_root=os.getcwd())
+            rpath = Path(os.getcwd())
+            check_cleanroom(root=rpath, raw_root=os.getcwd())
+            root_res = rpath.resolve()
+        res = _hydrate_ci_graph(
+            root_res,
+            repo_slug=args.repo,
+            sha=args.sha,
+            artifact_name=args.artifact,
+            allow_latest=bool(args.allow_latest),
+            force=bool(args.force),
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            if res.get("ok"):
+                print(f"fleet-repo-map hydrate: OK {res.get('repo')}@{str(res.get('sha', ''))[:12]} (cached={res.get('cached')}) -> {res.get('path')}")
+            else:
+                print(f"fleet-repo-map hydrate: ERROR {res.get('error')}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
+
+    if cmd == "fleet-graph":
+        check_cleanroom(root=Path(os.getcwd()), raw_root=os.getcwd())
+        ap = argparse.ArgumentParser(prog="fleet-repo-map fleet-graph")
+        ap.add_argument("--topology", default=None, help="Optional path to fleet-topology.json")
+        ap.add_argument("--output", default=None, help="Optional JSON output path")
+        ap.add_argument("--markdown-out", default=None, help="Optional Markdown summary output path")
+        ap.add_argument("--json", action="store_true")
+        args = ap.parse_args(rest)
+
+        def _prepare_ext_out(raw_out: str, label: str) -> Path:
+            _check_path_cleanroom(raw_out, label)
+            p_raw = Path(raw_out)
+            if ".." in p_raw.parts:
+                _refuse(f"{label} contains parent traversal: {raw_out!r}")
+            return p_raw if p_raw.is_absolute() else (Path(os.getcwd()) / p_raw)
+
+        out_p = _prepare_ext_out(args.output, "output") if args.output else None
+        md_out_p = _prepare_ext_out(args.markdown_out, "markdown_out") if args.markdown_out else None
+        topo_p = Path(args.topology) if args.topology else None
+        if args.topology:
+            _check_path_cleanroom(args.topology, "topology")
+        fg, md = _build_fleet_graph(topology_path=topo_p)
+        if not fg.get("ok", True):
+            if args.json:
+                print(json.dumps(fg, indent=2, sort_keys=True))
+            else:
+                print(f"fleet-repo-map fleet-graph: ERROR {fg.get('error')}", file=sys.stderr)
+            return 1
+        if out_p is not None:
+            _atomic_write_external(out_p, json.dumps(fg, indent=2, sort_keys=True) + "\n")
+        if md_out_p is not None:
+            _atomic_write_external(md_out_p, md)
+        if args.json:
+            print(json.dumps(fg, indent=2, sort_keys=True))
+        elif not args.output:
+            sys.stdout.write(md)
+        else:
+            print(f"fleet-repo-map fleet-graph: wrote {args.output} ({fg['repo_count']} repos)")
+        return 0
+
+    if cmd == "fleet-impact":
+        check_cleanroom(root=Path(os.getcwd()), raw_root=os.getcwd())
+        ap = argparse.ArgumentParser(prog="fleet-repo-map fleet-impact")
+        ap.add_argument("target", help="<repo>:<file_or_symbol> or <@scope/pkg>")
+        ap.add_argument("--topology", default=None)
+        ap.add_argument("--json", action="store_true")
+        ap.add_argument("--strict-exit", action="store_true")
+        args = ap.parse_args(rest)
+        topo_p = Path(args.topology) if args.topology else None
+        res = _query_fleet_impact(args.target, topology_path=topo_p)
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            print(f"Fleet impact `{args.target}` (ok={res['ok']}, cross_repo_files={res.get('cross_repo_consumer_files', 0)})")
+            for rn, flist in sorted((res.get("cross_repo_consumers") or {}).items()):
+                print(f"  {rn}: {len(flist)} file(s) — " + ", ".join(x["file"] for x in flist[:6]))
+            if res.get("error"):
+                print(f"fleet-repo-map fleet-impact: ERROR {res['error']}", file=sys.stderr)
+            if res.get("ci_downstream_repos"):
+                print("  CI downstream:", ", ".join(res["ci_downstream_repos"]))
+        if res.get("error"):
+            return 1
+        return 1 if (args.strict_exit and not res["ok"]) else 0
+
     ap = argparse.ArgumentParser(prog=f"fleet-repo-map {cmd}")
     if cmd in ("slice", "blast-radius"):
         ap.add_argument("target", help="Repo-relative file path, API route, SQL table, or RPC name")
+    elif cmd == "brief":
+        ap.add_argument("targets", nargs="*", help="Optional files, routes, tables, or RPCs")
     ap.add_argument("--root", default=os.getcwd())
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--live", action="store_true", help="Use bounded working-tree LRU cache")
+    ap.add_argument("--live", action="store_true", help="Use bounded working-tree LRU cache + CI hydration")
     ap.add_argument("--no-cache", action="store_true")
     if cmd == "graph":
         ap.add_argument("--output", default=None, help="Write unified repo-graph.json to path")
@@ -4080,12 +7202,37 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--strict-exit", action="store_true", help="Exit 1 when target is not found (ok=False)")
     if cmd == "slice":
         ap.add_argument("--hops", type=int, choices=(1, 2), default=1)
+    elif cmd == "diff-impact":
+        ap.add_argument("--base", default="origin/main", help="Git base ref (default: origin/main)")
+        ap.add_argument("--staged", action="store_true", help="Inspect only staged git diff")
+        ap.add_argument("--files", default=None, help="Comma-separated explicit repo-relative files")
+    elif cmd == "brief":
+        ap.add_argument("--diff", action="store_true", help="Include git diff-impact section")
+        ap.add_argument("--base", default="origin/main")
+        ap.add_argument("--staged", action="store_true")
+        ap.add_argument("--max-tokens", type=int, default=1500)
+    elif cmd == "overlay":
+        ap.add_argument("--telemetry", required=True, help="Path to read-only runtime telemetry JSON")
+        ap.add_argument("--min-window-days", type=int, default=30)
+        ap.add_argument("--safelist", default="", help="Comma-separated extra glob safelist patterns")
     args = ap.parse_args(rest)
 
     raw_root = args.root
     check_cleanroom(raw_root=raw_root)
     if cmd in ("slice", "blast-radius") and _match_cleanroom(args.target):
         _refuse(f"target {args.target!r} matched clean-room token")
+    if cmd == "brief":
+        for t in (args.targets or []):
+            if _match_cleanroom(t):
+                _refuse(f"target {t!r} matched clean-room token")
+    if cmd in ("diff-impact", "brief") and getattr(args, "base", None):
+        _check_path_cleanroom(args.base, "base")
+    if cmd == "diff-impact" and args.files:
+        _check_path_cleanroom(args.files, "files")
+    if cmd == "overlay":
+        _check_path_cleanroom(args.telemetry, "telemetry")
+        if args.safelist:
+            _check_path_cleanroom(args.safelist, "safelist")
     root = Path(raw_root)
     check_cleanroom(root=root, raw_root=raw_root)
     if not root.is_dir():
@@ -4093,8 +7240,19 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         return 1
     root_res = root.resolve()
 
-    use_live = (bool(args.live) or cmd in ("slice", "blast-radius")) and not bool(args.no_cache)
-    graph, cache_hit = build_repo_graph(root_res, no_cache=bool(args.no_cache), use_live_cache=use_live)
+    use_staged_snap = (
+        (cmd == "diff-impact" and bool(args.staged) and not args.files)
+        or (cmd == "brief" and bool(args.diff) and bool(args.staged))
+    )
+    if use_staged_snap:
+        snap_g, snap_err = _build_staged_snapshot_graph(root_res)
+        if snap_err or snap_g is None:
+            sys.stderr.write(f"fleet-repo-map {cmd}: {snap_err}\n")
+            return 3
+        graph, cache_hit = snap_g, False
+    else:
+        use_live = (bool(args.live) or cmd in ("slice", "blast-radius", "diff-impact", "brief", "overlay")) and not bool(args.no_cache)
+        graph, cache_hit = build_repo_graph(root_res, no_cache=bool(args.no_cache), use_live_cache=use_live)
 
     if cmd == "graph":
         text = json.dumps(graph, indent=2, sort_keys=True) + "\n"
@@ -4151,6 +7309,74 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
                 print("  Docs:       ", ", ".join(res["governing_docs"][:8]))
         return 1 if (args.strict_exit and not res["ok"]) else 0
 
+    if cmd == "diff-impact":
+        if args.files:
+            cfiles = [x.strip() for x in args.files.split(",") if x.strip()]
+            gerr = None
+        else:
+            cfiles, gerr = _git_changed_files(root_res, base_ref=args.base, staged=bool(args.staged))
+        if gerr:
+            sys.stderr.write(f"fleet-repo-map diff-impact: {gerr}\n")
+            return 3
+        res = _query_diff_impact(graph, cfiles)
+        res["cache_hit"] = cache_hit
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            print(f"Diff impact in `{res['repo']}` (changed={res['changed_count']}, cache_hit={cache_hit})")
+            if res["risk_flags"]:
+                print("  Risk flags: ", ", ".join(res["risk_flags"]))
+            if res["impacted_routes"]:
+                print("  Routes:     ", ", ".join(f"{r['route']}[{r['auth_class']}]" for r in res["impacted_routes"][:10]))
+            if res["impacted_tables"]:
+                print("  Tables:     ", ", ".join(f"{k}(rls={v['rls_enabled']})" for k, v in list(res["impacted_tables"].items())[:10]))
+            if res["impacted_rpcs"]:
+                print("  RPCs:       ", ", ".join(f"{k}({v['security']})" for k, v in list(res["impacted_rpcs"].items())[:8]))
+            if res["governing_docs"]:
+                print("  Docs:       ", ", ".join(res["governing_docs"][:8]))
+            if res["affected_tests"]:
+                print(f"  Tests ({res['affected_test_count']}): ", ", ".join(res["affected_tests"][:10]))
+            if res.get("hz_test_command"):
+                print("  Verify cmd: ", res["hz_test_command"])
+        return 0
+
+    if cmd == "brief":
+        df_list: list[str] | None = None
+        if args.diff:
+            df_list, gerr = _git_changed_files(root_res, base_ref=args.base, staged=bool(args.staged))
+            if gerr:
+                sys.stderr.write(f"fleet-repo-map brief: {gerr}\n")
+                return 3
+        payload, md = _build_brief(graph, list(args.targets or []), diff_files=df_list, max_tokens=max(200, args.max_tokens))
+        payload["cache_hit"] = cache_hit
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            sys.stdout.write(md)
+        return 0
+
+    if cmd == "overlay":
+        extra_sl = [x for x in (args.safelist or "").split(",") if x.strip()]
+        res = _compute_runtime_overlay(
+            graph,
+            Path(args.telemetry),
+            min_window_days=max(1, args.min_window_days),
+            extra_safelist=extra_sl,
+        )
+        res["cache_hit"] = cache_hit
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            if not res.get("ok"):
+                print(f"fleet-repo-map overlay: ERROR {res.get('error')}", file=sys.stderr)
+                return 1
+            print(f"Runtime overlay `{res['repo']}` (window_days={res['window_days']}, sufficient={res['window_sufficient']})")
+            if res.get("warning"):
+                print(f"  WARNING: {res['warning']}")
+            for k, v in sorted(res["counts"].items()):
+                print(f"  {k}: {v}")
+        return 0 if res.get("ok") else 1
+
     # blast-radius
     res = _query_blast_radius(graph, args.target)
     res["cache_hit"] = cache_hit
@@ -4170,6 +7396,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             print("  Migrations: ", ", ".join(res["migrations"][:8]))
         if res["api_routes"]:
             print("  API routes: ", ", ".join(f"{r['route']}[{r['auth_class']}]" for r in res["api_routes"][:10]))
+        if res.get("service_files"):
+            print("  Services:   ", ", ".join(res["service_files"][:10]))
         if res["server_actions"]:
             print("  Actions:    ", ", ".join(r["file"] for r in res["server_actions"][:8]))
         if res.get("service_role_routes"):
@@ -4188,14 +7416,19 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
 
 
 def _split_subcommand_argv(raw_argv: list[str]) -> tuple[str | None, list[str]]:
-    """Recognize graph/slice/blast-radius even when preceded by global flags like --root <dir>."""
-    val_flags = {"--root", "--target", "--mode", "--max-lines", "--output", "--hops"}
+    """Recognize subcommands even when preceded by global flags like --root <dir>."""
+    val_flags = {
+        "--root", "--target", "--mode", "--max-lines", "--output", "--hops",
+        "--base", "--files", "--max-tokens", "--repo", "--sha", "--artifact",
+        "--topology", "--markdown-out", "--telemetry", "--min-window-days", "--safelist",
+    }
+    subcmds = ("graph", "slice", "blast-radius", "diff-impact", "brief", "hydrate", "fleet-graph", "fleet-impact", "overlay")
     i = 0
     while i < len(raw_argv):
         tok = raw_argv[i]
         if tok == "--":
             break
-        if tok in ("graph", "slice", "blast-radius"):
+        if tok in subcmds:
             return tok, raw_argv[:i] + raw_argv[i + 1 :]
         if tok in val_flags:
             i += 2
