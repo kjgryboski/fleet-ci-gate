@@ -5851,13 +5851,19 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         r_tbls_raw = {x.lower() for x in it.get("tables", [])}
         r_def_rpcs: set[str] = set()
         r_amb_rpcs: set[str] = set()
+        # Only references with the queried name can intersect the matched keys.
+        # Keep all overloads and schemas available to the ambiguity resolver.
         for rn in it.get("rpcs", []):
+            if not matched_rpc_keys or _sql_rpc_base_name(rn) != q_short:
+                continue
             dr, ar = _resolve_sql_rpc_ref(rn, sql_rpcs)
             r_def_rpcs.update(dr)
             r_amb_rpcs.update(ar)
         r_def_tbls: set[str] = set()
         r_amb_tbls: set[str] = set()
         for tn in it.get("tables", []):
+            if not matched_table_keys or tn.strip().lower().rsplit(".", 1)[-1] != q_short:
+                continue
             dt, at = _resolve_sql_table_ref(tn, sql_tables)
             r_def_tbls.update(dt)
             r_amb_tbls.update(at)
