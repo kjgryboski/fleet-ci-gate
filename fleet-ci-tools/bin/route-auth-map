@@ -339,7 +339,7 @@ def _check_git_cleanroom(root: Path) -> None:
                     _refuse(f"git:rev-parse matched {hit!r}")
         elif has_git:
             _refuse("git:rev-parse failed on git repository")
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         if has_git:
             _refuse(f"git:rev-parse error ({type(exc).__name__})")
     if not has_git and not git_discovered:
@@ -354,6 +354,7 @@ def _check_git_cleanroom(root: Path) -> None:
                 env=env,
                 capture_output=True,
                 text=True,
+                errors="surrogateescape",
                 timeout=5,
             )
             if r.returncode == 0:
@@ -363,7 +364,7 @@ def _check_git_cleanroom(root: Path) -> None:
                         _refuse(f"git:{args[0]} matched {hit!r}")
             elif r.returncode not in (0, 1):
                 _refuse(f"git:{args[0]} unexpected exit {r.returncode}")
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
             _refuse(f"git:{args[0]} error ({type(exc).__name__})")
 
 
@@ -2453,13 +2454,15 @@ def _route_url_from_rel(rel: str) -> str:
     return "/" + "/".join(parts)
 
 
-def _extract_exports(code: str) -> list[str]:
+def _extract_exports(code: str, include_reexports: bool = True) -> list[str]:
     names: set[str] = set()
     for m in EXPORT_FN_RE.finditer(code):
         names.add(m.group(1))
     for m in EXPORT_CONST_RE.finditer(code):
         names.add(m.group(1))
     for m in EXPORT_BRACE_RE.finditer(code):
+        if not include_reexports and re.match(r"\s*from\b", code[m.end():]):
+            continue
         for item in m.group(1).split(","):
             tok = item.strip()
             if not tok or tok.startswith("type "):
@@ -3163,8 +3166,11 @@ def _resolve_sibling_delegations(
                 continue
             sib_rel, sib_src = sib
             if Path(sib_rel).parent != Path(e["file"]).parent:
-                # Do not infer a guard from a private helper with a matching name.
-                exports = _extract_exports(mask_ts_string_literals(strip_ts_comments(sib_src)))
+                # Do not infer a guard from a private helper with a matching name or re-export alias.
+                exports = _extract_exports(
+                    mask_ts_string_literals(strip_ts_comments(sib_src)),
+                    include_reexports=False,
+                )
                 if sym_label.split(".", 1)[0] not in exports:
                     continue
             if target_stem not in sib_cache:
@@ -3945,6 +3951,12 @@ def _fmt_entry(e: dict) -> str:
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(errors="backslashreplace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Stateless Next.js route/action -> auth/client -> RPC/table map (v2)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("route", "rpc", "table"):
@@ -3972,8 +3984,11 @@ def main() -> int:
         hint = " Use --root PATH for the repository."
         if token.startswith("-"):
             options = re.findall(r"--[\w-]+", parser.format_usage())
-            match = difflib.get_close_matches(token, options, n=1, cutoff=0.7)
-            hint = f" Did you mean {match[0]}?" if match else ""
+            if token in options:
+                hint = f" Put {token} after the subcommand '{args.cmd}'."
+            else:
+                match = difflib.get_close_matches(token, options, n=1, cutoff=0.7)
+                hint = f" Did you mean {match[0]}?" if match else ""
         parser.error(f"unrecognized arguments: {' '.join(extra)}{hint}")
 
     no_cache = bool(args.no_cache or os.environ.get("ROUTE_AUTH_MAP_NO_CACHE") == "1")

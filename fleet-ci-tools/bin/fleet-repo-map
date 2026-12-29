@@ -51,7 +51,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-VERSION = "2.3.1"
+VERSION = "2.3.2"
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -166,7 +166,7 @@ def _check_git_cleanroom(root: Path) -> None:
                 _check_path_cleanroom(ln, "git:rev-parse")
         elif has_git:
             _refuse("git:rev-parse failed on git repository")
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         if has_git:
             _refuse(f"git:rev-parse error ({type(exc).__name__})")
     if not has_git and not git_discovered:
@@ -181,6 +181,7 @@ def _check_git_cleanroom(root: Path) -> None:
                 env=env,
                 capture_output=True,
                 text=True,
+                errors="surrogateescape",
                 timeout=5,
             )
             if r.returncode == 0:
@@ -190,7 +191,7 @@ def _check_git_cleanroom(root: Path) -> None:
                         _refuse(f"git:{args[0]} matched {hit!r}")
             elif r.returncode not in (0, 1):
                 _refuse(f"git:{args[0]} unexpected exit {r.returncode}")
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
             _refuse(f"git:{args[0]} error ({type(exc).__name__})")
 
 
@@ -489,6 +490,7 @@ def _repo_name(root: Path) -> str:
                 env=_sanitized_git_env(),
                 capture_output=True,
                 text=True,
+                errors="surrogateescape",
                 timeout=3,
             )
             if r.returncode == 0:
@@ -989,7 +991,10 @@ def _inspect_nextjs_turso(root_res: Path, files: list[str]) -> dict:
         uniq = sorted(set(routes))
         info["manifest_routes"] = len(uniq)
         if not prefixes:
-            prefixes.update("/".join(rt.split("/")[:3]) for rt in uniq)
+            prefixes.update(
+                "/" + "/".join([x for x in rt.split("/") if x][:2])
+                for rt in uniq
+            )
     info["top_route_prefixes"] = sorted(prefixes.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
     rmc, err = _safe_read_text_rel(root_res, "src/lib/runtime-migration-catalog.generated.ts")
     if not err and rmc:
@@ -1955,7 +1960,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
     if rt:
         try:
             st_ts = os.stat(rt[1])
-            h.update(f"tsrt:{rt[0]}:{rt[1]}:{st_ts.st_size}:{st_ts.st_mtime_ns}\n".encode("utf-8"))
+            h.update(os.fsencode(f"tsrt:{rt[0]}:{rt[1]}:{st_ts.st_size}:{st_ts.st_mtime_ns}\n"))
         except OSError:
             h.update(b"tsrt:err\n")
     else:
@@ -1965,7 +1970,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
         if tp:
             try:
                 st = os.stat(tp)
-                h.update(f"tool:{tool_name}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+                h.update(os.fsencode(f"tool:{tool_name}:{st.st_size}:{st.st_mtime_ns}\n"))
             except OSError:
                 pass
     try:
@@ -1979,7 +1984,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
         is_sparse = r_sparse.returncode == 0 and r_sparse.stdout.strip().lower() == "true"
         h.update(f"sparse:{int(is_sparse)}\n".encode("utf-8"))
         if is_sparse:
-            r_sp = subprocess.run(_git_cmd(root_res, ["rev-parse", "--git-path", "info/sparse-checkout"]), env=_sanitized_git_env(), capture_output=True, text=True, timeout=5)
+            r_sp = subprocess.run(_git_cmd(root_res, ["rev-parse", "--git-path", "info/sparse-checkout"]), env=_sanitized_git_env(), capture_output=True, text=True, errors="surrogateescape", timeout=5)
             if r_sp.returncode != 0:
                 return None
             sp_raw = r_sp.stdout.strip()
@@ -6407,7 +6412,7 @@ def _has_gitignored_discovery_files(root_res: Path) -> bool:
         for raw_p in r.stdout.split(b"\x00"):
             if not raw_p:
                 continue
-            rel = raw_p.decode("utf-8", errors="replace").replace("\\", "/").rstrip("/")
+            rel = os.fsdecode(raw_p).replace("\\", "/").rstrip("/")
             if not rel:
                 continue
             if _match_cleanroom(rel):
@@ -6472,6 +6477,7 @@ def _resolve_repo_slug(root_res: Path) -> str | None:
             _git_cmd(root_res, ["remote", "get-url", "origin"]),
             capture_output=True,
             text=True,
+            errors="surrogateescape",
             env=genv,
             timeout=10,
         )
@@ -7065,7 +7071,7 @@ def _render_diff_impact_markdown(res: dict) -> str:
             lines.append(f"- `{r.get('route')}` (`{r.get('auth_class')}`{sr}{ug}) — `{r.get('file')}`{_rpc_note(r)}")
     actions = [a for a in res.get("impacted_actions", []) if a.get("via_rpc")]
     if actions:
-        lines.extend(["", "**Server actions reached through RPCs (up to 15)**"])
+        lines.extend(["", "**Server actions reached through RPCs (up to 15):**"])
         for a in actions[:15]:
             lines.append(f"- `{a['file']}`{_rpc_note(a)}")
     if tables:
@@ -7357,7 +7363,7 @@ def _build_brief(
                 lines.append(f"- **Tests ({len(tests)}):** " + ", ".join(f"`{x}`" for x in tests[:8]))
         payload["targets"] = t_items
 
-    md = "\n".join(lines) + "\n"
+    md = _markdown_text("\n".join(lines) + "\n")
     char_budget = max(800, max_tokens * 4)
     if len(md) > char_budget:
         md = md[: char_budget - 42].rstrip() + "\n\n_...truncated to token budget..._\n"
@@ -7613,7 +7619,7 @@ def _build_fleet_graph(
             c_summary = ", ".join(f"`{rn}` ({len(fl)} {'file' if len(fl) == 1 else 'files'})" for rn, fl in sorted(info["consumers"].items()))
             md_lines.append(f"- **`{pkg}`** (provider: `{info['provider_repo']}`) → {c_summary}")
     md_lines.append("")
-    return fg, "\n".join(md_lines)
+    return fg, _markdown_text("\n".join(md_lines))
 
 
 def _query_fleet_impact(query: str, topology_path: Path | None = None) -> dict:
@@ -8879,6 +8885,12 @@ def _split_subcommand_argv(raw_argv: list[str]) -> tuple[str | None, list[str]]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(errors="backslashreplace")
+            except Exception:
+                pass
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     sub_cmd, sub_rest = _split_subcommand_argv(raw_argv)
     if sub_cmd is not None:

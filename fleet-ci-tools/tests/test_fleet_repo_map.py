@@ -28,7 +28,7 @@ class TestFleetRepoMap(unittest.TestCase):
     def test_version(self):
         r = self._run("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.3.1")
+        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.3.2")
 
     def test_cleanroom_exit_2(self):
         for tok in ("ledgercheck", "lcui", "fliff-kalshi-tracker"):
@@ -778,7 +778,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
     def test_version_is_1_0_1(self) -> None:
         r = self._run("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("2.3.1", r.stdout)
+        self.assertIn("2.3.2", r.stdout)
 
     def test_git_ls_files_error_exits_3(self) -> None:
         import shutil, stat

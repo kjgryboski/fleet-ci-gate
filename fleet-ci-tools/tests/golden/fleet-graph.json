@@ -18,12 +18,12 @@
       "stacks": [
         "nextjs-supabase"
       ],
-      "tool_version": "2.3.1",
+      "tool_version": "<version>",
       "top_hubs": [
         "app/api/feed/route.ts"
       ]
     }
   },
   "schema_version": 1,
-  "tool_version": "2.3.1"
+  "tool_version": "<version>"
 }

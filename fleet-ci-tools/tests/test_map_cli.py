@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -20,18 +21,38 @@ class MapCliTests(unittest.TestCase):
         self.base = Path(td.name)
         self.root = self.base / "workspace"
         self.root.mkdir()
-        self.env = dict(os.environ, XDG_RUNTIME_DIR=td.name, FLEET_REPO_MAP_STATE_DIR=str(self.base / "state"))
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith((
+                "GIT_",
+                "TSGO_LSP_",
+                "ROUTE_AUTH_MAP_",
+                "SQL_RPC_MAP_",
+                "FLEET_REPO_MAP_",
+            ))
+            and k != "FLYWHEEL_BEAD"
+        }
+        clean_env["XDG_RUNTIME_DIR"] = td.name
+        clean_env["FLEET_REPO_MAP_STATE_DIR"] = str(self.base / "state")
+        self.env = clean_env
+        self.git_env = dict(clean_env, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
 
     def git(self, *args):
-        subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+        subprocess.run(["git", *args], cwd=self.root, env=self.git_env, check=True, capture_output=True)
 
     def commit(self):
         self.git("init", "-q", "-b", "fixture")
         self.git("add", ".")
-        self.git("-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-qm", "fixture")
+        self.git(
+            "-c", "user.name=Fixture",
+            "-c", "user.email=test@example.org",
+            "-c", "commit.gpgsign=false",
+            "commit", "-qm", "fixture",
+        )
 
     def cli(self, tool, *args):
-        return subprocess.run([BIN / tool, *args], env=self.env, cwd=self.root, capture_output=True, timeout=30)
+        return subprocess.run([sys.executable, str(BIN / tool), *args], env=self.env, cwd=self.root, capture_output=True, timeout=30)
 
     def read_json(self, tool, *args):
         p = self.cli(tool, *args, "--json")
@@ -76,9 +97,10 @@ class MapCliTests(unittest.TestCase):
             "health.json": ("health", "--no-cache", "--json"),
             "fleet-graph.json": ("fleet-graph", "--json"),
         }
+        version = self.cli(tool, "--version").stdout.decode().split()[-1]
         for name, args in cases.items():
             expected = (Path(__file__).parent / "golden" / name).read_text(encoding="utf-8")
-            expected = expected.replace("<head>", head[:12]).replace("<parser>", parser)
+            expected = expected.replace("<head>", head[:12]).replace("<parser>", parser).replace("<version>", version)
             for seed in ("0", "11"):
                 with self.subTest(output=name, seed=seed):
                     self.env["PYTHONHASHSEED"] = seed
@@ -173,7 +195,7 @@ class MapCliTests(unittest.TestCase):
                     self.assertEqual(row["method_auth"][method]["auth_guards"],
                                      ["requireUser", "requireOwner", "requireAdmin"])
 
-    @unittest.skipUnless(os.name == "posix", "POSIX byte paths")
+    @unittest.skipUnless(os.name == "posix" and sys.platform != "darwin", "POSIX Linux byte paths")
     def test_non_utf8_paths_round_trip_through_caches_and_dirty_diff(self):
         self.root = self.base / os.fsdecode(b"app-\xff")
         route = os.fsdecode(b"src/app/api/items-\xfe/route.ts")
@@ -192,8 +214,18 @@ class MapCliTests(unittest.TestCase):
             self.assertEqual(audit["items"][0]["file"], route)
             self.assertEqual(dump["tables"]["public.items"]["file"], mig)
         graph = self.read_json("fleet-repo-map", "graph", "--live")
+        graph2 = self.read_json("fleet-repo-map", "graph", "--live")
         self.assertEqual(graph, self.read_json("fleet-repo-map", "graph", "--no-cache"))
+        self.assertEqual(graph, graph2)
         self.assertIn(route, graph["nodes"]["files"])
+        # Non-JSON text outputs must never raise UnicodeEncodeError on surrogate-escaped paths.
+        for tool_name, cmd_args in (
+            ("fleet-repo-map", ("brief", "--live")),
+            ("fleet-repo-map", ("health", "--live")),
+            ("route-auth-map", ("audit",)),
+        ):
+            txt_p = self.cli(tool_name, *cmd_args)
+            self.assertEqual(txt_p.returncode, 0, txt_p.stderr)
         (self.root / route).write_text("export function GET() { return null; }\n")
         summary = self.base / "summary.md"
         impact = self.read_json("fleet-repo-map", "diff-impact", "--base", "HEAD", "--live",
@@ -205,3 +237,41 @@ class MapCliTests(unittest.TestCase):
             self.assertTrue(self.read_json("fleet-repo-map", "--mode", "structural", option)["ok"])
         doc = self.root / "docs/generated/REPO-MAP.md"
         self.assertIn(r"app-\udcff", doc.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(os.name == "posix" and sys.platform != "darwin", "POSIX Linux byte paths")
+    def test_cleanroom_refuses_non_utf8_git_remote_and_branch_and_capabilities(self):
+        # Capabilities must enforce clean-room exit 2 with empty stdout.
+        cr_dir = self.base / "ledgercheck"
+        cr_dir.mkdir()
+        p_cap = self.cli("fleet-repo-map", "capabilities", "--root", str(cr_dir), "--json")
+        self.assertEqual(p_cap.returncode, 2)
+        self.assertEqual(p_cap.stdout, b"")
+        self.assertIn(b"refused", p_cap.stderr.lower())
+
+        # Non-UTF-8 remote URL and branch containing a clean-room token must refuse with exit 2 (not exit 1 UnicodeDecodeError).
+        for mode in ("remote", "branch"):
+            repo = self.base / f"nonutf8-{mode}"
+            repo.mkdir()
+            (repo / "README.md").write_text("demo\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=self.git_env, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=repo, env=self.git_env, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "init"],
+                cwd=repo, env=self.git_env, check=True, capture_output=True,
+            )
+            if mode == "remote":
+                bad_remote = os.fsdecode(b"/tmp/app-\xff/ledgercheck.git")
+                subprocess.run(["git", "remote", "add", "origin", bad_remote], cwd=repo, env=self.git_env, check=True, capture_output=True)
+            else:
+                bad_branch = os.fsdecode(b"feat-\xff-lcui")
+                subprocess.run(["git", "checkout", "-q", "-b", bad_branch], cwd=repo, env=self.git_env, check=True, capture_output=True)
+            for tool_name, cmd_args in (
+                ("fleet-repo-map", ("capabilities", "--root", str(repo), "--json")),
+                ("fleet-repo-map", ("--root", str(repo), "--check", "--mode", "structural")),
+                ("route-auth-map", ("audit", "--root", str(repo), "--json")),
+            ):
+                with self.subTest(mode=mode, tool=tool_name, cmd=cmd_args[0]):
+                    res = self.cli(tool_name, *cmd_args)
+                    self.assertEqual(res.returncode, 2, f"expected exit 2, got {res.returncode}: {res.stderr!r}")
+                    self.assertEqual(res.stdout, b"")
+                    self.assertIn(b"refused", res.stderr.lower())
