@@ -10,7 +10,7 @@ generated_by: fleet-repo-map
 <!-- fleet-repo-map:start -->
 ## Automated Repository Map — `fleet-ci-gate`
 
-- **Stacks:** `generic` · **Mode:** `structural` · **Workflows:** `6`
+- **Stacks:** `node` · **Mode:** `structural` · **Workflows:** `6`
 - **Entry docs:** `README.md` · **`docs/INDEX.md`:** `absent`
 
 ### Top-Level Directories
