@@ -31,7 +31,9 @@ import collections
 import ast
 import difflib
 import fnmatch
+import gzip
 import hashlib
+import zlib
 import time
 import errno
 import json
@@ -45,7 +47,7 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -60,6 +62,7 @@ SQL_MIGRATION_ROOT_PREFIXES = (
     "supabase/migrations/",
     "packages/migrate/",
     "db/migrations/",
+    "api/schema/",
 )
 GIT_ENV_STRIP = (
     "GIT_DIR",
@@ -1104,19 +1107,31 @@ def _inspect_python_swift_design(root_res: Path, files: list[str], stacks: list[
 # `slice` and `blast-radius` Subcommands.
 # ===========================================================================
 GRAPH_SCHEMA_VERSION = 1
-LIVE_CACHE_VERSION = 2
-def _safe_int_env(key: str, default: int) -> int:
+LIVE_CACHE_VERSION = 3
+def _safe_int_env(key: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(key, "").strip()
     if not raw:
-        return default
+        return max(minimum, default)
     try:
-        return int(raw)
+        return max(minimum, int(raw))
     except ValueError:
-        return default
+        return max(minimum, default)
 
 
-LIVE_CACHE_TTL_S = _safe_int_env("FLEET_REPO_MAP_CACHE_TTL_S", 7200)
-LIVE_CACHE_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_CACHE_MAX_FILES", 8)
+LIVE_CACHE_TTL_S = _safe_int_env("FLEET_REPO_MAP_CACHE_TTL_S", 7200, 0)
+LIVE_CACHE_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_CACHE_MAX_FILES", 8, 1)
+LIVE_CACHE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_CACHE_MAX_BYTES", 15 * 1024 * 1024, 1)
+LIVE_CACHE_MAX_DECOMPRESSED = 64 * 1024 * 1024
+TS_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_TS_MAX_FILES", 25000, 1)
+GO_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_GO_MAX_FILES", 5000, 1)
+PY_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_PY_MAX_FILES", 5000, 1)
+RS_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_RS_MAX_FILES", 5000, 1)
+TSCONFIG_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_TSCONFIG_MAX_FILES", 256, 1)
+WORKSPACE_PKG_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_WORKSPACE_PKG_MAX_FILES", 256, 1)
+GO_MOD_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_GO_MOD_MAX_FILES", 128, 1)
+TURSO_SCHEMA_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_TURSO_SCHEMA_MAX_FILES", 256, 1)
+TURSO_MIG_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_TURSO_MIG_MAX_FILES", 2048, 1)
+TS_BATCH_SIZE = 800
 
 TS_GRAPH_NODE_SCRIPT = r"""
 const fs = require("fs");
@@ -1137,8 +1152,11 @@ for (const item of input.files) {
   const apiRefs = [];
   const pushU = (arr, v, cap) => { if (v && !arr.includes(v) && arr.length < cap) arr.push(v); };
 
+  function hasModifier(node, syntaxKind) {
+    return Boolean(node.modifiers && node.modifiers.some((m) => m.kind === syntaxKind));
+  }
   function hasExport(node) {
-    return Boolean(node.modifiers && node.modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
+    return hasModifier(node, ts.SyntaxKind.ExportKeyword);
   }
 
   for (const st of sf.statements) {
@@ -1149,21 +1167,32 @@ for (const item of input.files) {
         pushU(specs, st.moduleSpecifier.text, 128);
       }
       if (st.exportClause && ts.isNamedExports(st.exportClause)) {
-        for (const el of st.exportClause.elements) pushU(exps, el.name.text, 16);
+        for (const el of st.exportClause.elements) pushU(exps, el.name.text, 32);
+      } else if (st.exportClause && ts.isNamespaceExport(st.exportClause)) {
+        pushU(exps, st.exportClause.name.text, 32);
       }
     } else if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isInterfaceDeclaration(st) ||
                 ts.isTypeAliasDeclaration(st) || ts.isEnumDeclaration(st)) && hasExport(st)) {
-      pushU(exps, st.name ? st.name.text : "default", 16);
+      if (st.name) pushU(exps, st.name.text, 32);
+      if (!st.name || hasModifier(st, ts.SyntaxKind.DefaultKeyword)) pushU(exps, "default", 32);
     } else if (ts.isVariableStatement(st) && hasExport(st)) {
       for (const d of st.declarationList.declarations) {
-        if (ts.isIdentifier(d.name)) pushU(exps, d.name.text, 16);
+        if (ts.isIdentifier(d.name)) pushU(exps, d.name.text, 32);
       }
     } else if (ts.isExportAssignment(st)) {
-      pushU(exps, "default", 16);
+      pushU(exps, "default", 32);
     }
   }
 
-  // Scan dynamic imports / require() and `/api/...` route strings (for test -> route linkage)
+  function extractApiRef(text) {
+    const m = text.match(/(\/api\/[A-Za-z0-9_.\-\[\]\/*]+)/);
+    if (m) {
+      const cleaned = m[1].split("?")[0].replace(/\/+$/, "");
+      if (cleaned && cleaned !== "/api") pushU(apiRefs, cleaned, 32);
+    }
+  }
+
+  // Scan dynamic imports / require() and `/api/...` route strings & template expressions (for test -> route linkage)
   function walk(node) {
     if (ts.isCallExpression(node) && node.arguments && node.arguments.length >= 1) {
       const a0 = node.arguments[0];
@@ -1175,8 +1204,13 @@ for (const item of input.files) {
         }
       }
     } else if (item.is_test && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))) {
-      const m = node.text.match(/(\/api\/[A-Za-z0-9_.\-\[\]\/]+)/);
-      if (m) pushU(apiRefs, m[1].replace(/\/+$/, ""), 32);
+      extractApiRef(node.text);
+    } else if (item.is_test && ts.isTemplateExpression(node)) {
+      let assembled = node.head.text || "";
+      for (const sp of node.templateSpans) {
+        assembled += "*" + (sp.literal.text || "");
+      }
+      extractApiRef(assembled);
     }
     ts.forEachChild(node, walk);
   }
@@ -1214,6 +1248,10 @@ def _resolve_ts_runtime_trusted(root_res: Path | None = None) -> tuple[str, str]
         _check_path_cleanroom(env_nm, "env:FLEET_CI_TOOLS_NODE_MODULES")
         candidates.append(Path(env_nm))
     candidates.append(Path("/opt/fleet-ci-tools/node_modules"))
+    try:
+        candidates.append(Path.home() / ".local" / "lib" / "fleet-ci-tools" / "node_modules")
+    except (RuntimeError, KeyError, OSError):
+        pass
     candidates.append(Path(__file__).resolve().parent.parent / "node_modules")
     for base in candidates:
         ts_js = base / "typescript" / "lib" / "typescript.js"
@@ -1238,86 +1276,129 @@ def _resolve_ts_runtime_trusted(root_res: Path | None = None) -> tuple[str, str]
     return None
 
 
-def _safe_cache_dir(p: Path) -> Path | None:
+def _candidate_cache_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        dirs.append(Path(xdg) / "fleet-repo-map")
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    tmp_dir = Path(f"/tmp/fleet-repo-map-{uid}")
+    if tmp_dir not in dirs:
+        dirs.append(tmp_dir)
+    return dirs
+
+
+def _open_verified_private_dir_safe(p: Path, create: bool = True) -> int | None:
+    """Open private UID-owned 0700 cache dir via O_DIRECTORY|O_NOFOLLOW + fstat verification."""
+    _check_path_cleanroom(str(p), "cache_dir")
+    try:
+        if os.path.lexists(p):
+            _check_path_cleanroom(str(p.resolve()), "cache_dir_resolved")
+    except OSError:
+        pass
     try:
         if p.parent.is_symlink():
             return None
-        if os.path.lexists(p):
-            st = os.lstat(p)
-            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        if create:
+            if p.is_symlink():
                 return None
-            if hasattr(os, "getuid") and st.st_uid != os.getuid():
-                return None
-            if (st.st_mode & 0o077) != 0:
-                return None
-            return p
-        p.mkdir(parents=True, mode=0o700, exist_ok=True)
-        st = os.lstat(p)
-        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            if not os.path.lexists(p):
+                p.mkdir(parents=True, mode=0o700, exist_ok=True)
+        dfd = os.open(str(p), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            os.close(dfd)
             return None
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            os.close(dfd)
             return None
         if (st.st_mode & 0o077) != 0:
-            return None
-        return p
+            if not create:
+                os.close(dfd)
+                return None
+            os.fchmod(dfd, 0o700)
+            st2 = os.fstat(dfd)
+            if (
+                not stat.S_ISDIR(st2.st_mode)
+                or (hasattr(os, "getuid") and st2.st_uid != os.getuid())
+                or (st2.st_mode & 0o077) != 0
+            ):
+                os.close(dfd)
+                return None
+        return dfd
     except OSError:
+        try:
+            os.close(dfd)
+        except OSError:
+            pass
         return None
 
 
-def _live_cache_dirs() -> tuple[Path | None, list[Path]]:
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    tmp_dir = Path(f"/tmp/fleet-repo-map-{uid}")
-    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-    primary: Path | None = None
-    sweep: list[Path] = []
-    if xdg:
-        xp = Path(xdg) / "fleet-repo-map"
-        primary = _safe_cache_dir(xp)
-        if primary is not None:
-            sweep.append(primary)
-        if tmp_dir.exists():
-            td = _safe_cache_dir(tmp_dir)
-            if td is not None and td != primary:
-                sweep.append(td)
-    if primary is None:
-        primary = _safe_cache_dir(tmp_dir)
-        if primary is not None:
-            sweep.append(primary)
-    return primary, sweep
-
-
-def _evict_cache_dir(cdir: Path, keep_name: str | None = None) -> None:
+def _evict_cache_dir_fd(
+    dfd: int,
+    keep_name: str | None = None,
+    max_files: int | None = None,
+    max_bytes: int | None = None,
+) -> tuple[int, int]:
+    """Enforce TTL, file count, and byte cap on a verified dir_fd; return (kept_files, kept_bytes)."""
+    limit_files = LIVE_CACHE_MAX_FILES if max_files is None else max(0, max_files)
+    limit_bytes = LIVE_CACHE_MAX_BYTES if max_bytes is None else max(0, max_bytes)
     now = time.time()
-    entries: list[tuple[float, Path]] = []
+    entries: list[tuple[float, str, int]] = []
+    keep_count = 0
+    keep_bytes = 0
     try:
-        for child in cdir.iterdir():
-            if not child.name.endswith(".json"):
-                continue
-            try:
-                st = os.lstat(child)
-                if not stat.S_ISREG(st.st_mode):
+        with os.scandir(dfd) as it:
+            for ent in it:
+                name = ent.name
+                is_tmp = name.startswith(".") and name.endswith(".tmp")
+                is_cache = name.endswith(".json.gz") or name.endswith(".json")
+                if not is_cache and not is_tmp:
                     continue
-                if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                try:
+                    st = ent.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                        continue
+                except OSError:
                     continue
-                if keep_name and child.name == keep_name:
-                    entries.append((now + 1e9, child))
+                if is_tmp:
+                    if (now - st.st_mtime) > 300:
+                        try:
+                            os.unlink(name, dir_fd=dfd)
+                        except OSError:
+                            pass
+                    continue
+                if keep_name and name == keep_name:
+                    keep_count += 1
+                    keep_bytes += st.st_size
                     continue
                 if LIVE_CACHE_TTL_S > 0 and (now - st.st_mtime) > LIVE_CACHE_TTL_S:
-                    child.unlink(missing_ok=True)
+                    try:
+                        os.unlink(name, dir_fd=dfd)
+                    except OSError:
+                        pass
                     continue
-                entries.append((st.st_mtime, child))
-            except OSError:
-                continue
-        entries.sort(key=lambda x: x[0], reverse=True)
-        for _mt, old in entries[max(1, LIVE_CACHE_MAX_FILES):]:
-            if keep_name and old.name == keep_name:
-                continue
+                entries.append((st.st_mtime, name, st.st_size))
+        allowed_files = max(0, limit_files - keep_count)
+        total_bytes = keep_bytes + sum(sz for _, _, sz in entries)
+        entries.sort(key=lambda x: x[0])
+        while entries and (len(entries) > allowed_files or total_bytes > limit_bytes):
+            _, old_name, old_sz = entries.pop(0)
             try:
-                old.unlink(missing_ok=True)
+                os.unlink(old_name, dir_fd=dfd)
+                total_bytes -= old_sz
+            except FileNotFoundError:
+                total_bytes -= old_sz
             except OSError:
-                pass
+                continue
+        return keep_count + len(entries), total_bytes
     except OSError:
-        pass
+        return keep_count + len(entries), keep_bytes + sum(sz for _, _, sz in entries)
 
 
 def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: str) -> str | None:
@@ -1325,6 +1406,11 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
     h = hashlib.sha256()
     env_cfg = os.environ.get('FLEET_CI_TOOLS_NODE_MODULES', '')
     h.update(f"v{VERSION}|c{LIVE_CACHE_VERSION}|g{GRAPH_SCHEMA_VERSION}|{kind}|{mode}|{target_rel}|{root_res}|{env_cfg}\n".encode("utf-8"))
+    h.update(
+        f"caps:{TS_MAX_FILES}:{GO_MAX_FILES}:{PY_MAX_FILES}:{RS_MAX_FILES}:"
+        f"{TSCONFIG_MAX_FILES}:{WORKSPACE_PKG_MAX_FILES}:{GO_MOD_MAX_FILES}:"
+        f"{TURSO_SCHEMA_MAX_FILES}:{TURSO_MIG_MAX_FILES}\n".encode("utf-8")
+    )
     rt = _resolve_ts_runtime_trusted(root_res)
     if rt:
         try:
@@ -1631,53 +1717,75 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
 
 
 def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: str) -> dict | None:
-    primary, _ = _live_cache_dirs()
-    if primary is None:
-        return None
     key = hashlib.sha256(f"{root_res}|{kind}|{mode}|{target_rel}".encode("utf-8")).hexdigest()[:24]
-    cpath = primary / f"{kind}-{key}.json"
-    try:
-        fd = os.open(str(cpath), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    fname = f"{kind}-{key}.json.gz"
+    for cdir in _candidate_cache_dirs():
+        dfd = _open_verified_private_dir_safe(cdir, create=False)
+        if dfd is None:
+            continue
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                return None
-            if hasattr(os, "getuid") and st.st_uid != os.getuid():
-                return None
-            if LIVE_CACHE_TTL_S > 0 and (time.time() - st.st_mtime) > LIVE_CACHE_TTL_S:
-                return None
-            with os.fdopen(fd, "r", encoding="utf-8") as fh:
-                fd = -1
-                data = json.load(fh)
+            fd = -1
+            try:
+                fd = os.open(
+                    fname,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                    dir_fd=dfd,
+                )
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                    continue
+                if LIVE_CACHE_TTL_S > 0 and (time.time() - st.st_mtime) > LIVE_CACHE_TTL_S:
+                    continue
+                if st.st_size > LIVE_CACHE_MAX_BYTES:
+                    continue
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    with gzip.GzipFile(fileobj=fh, mode="rb") as gzf:
+                        raw = gzf.read(LIVE_CACHE_MAX_DECOMPRESSED + 1)
+                if len(raw) > LIVE_CACHE_MAX_DECOMPRESSED:
+                    continue
+                data = json.loads(raw.decode("utf-8"))
+            except (
+                OSError,
+                EOFError,
+                gzip.BadGzipFile,
+                zlib.error,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                ValueError,
+            ):
+                continue
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            if not isinstance(data, dict):
+                continue
+            if (
+                data.get("_cache_version") != LIVE_CACHE_VERSION
+                or data.get("_fingerprint") != fp
+                or data.get("_root") != str(root_res)
+                or data.get("_kind") != kind
+            ):
+                continue
+            try:
+                os.utime(fname, None, dir_fd=dfd, follow_symlinks=False)  # dir_fd + no-follow LRU touch
+            except OSError:
+                pass
+            return data.get("payload")
         finally:
-            if fd >= 0:
-                os.close(fd)
-        if not isinstance(data, dict):
-            return None
-        if (
-            data.get("_cache_version") != LIVE_CACHE_VERSION
-            or data.get("_fingerprint") != fp
-            or data.get("_root") != str(root_res)
-            or data.get("_kind") != kind
-        ):
-            return None
-        try:
-            os.utime(cpath, None)  # True LRU touch
-        except OSError:
-            pass
-        return data.get("payload")
-    except (OSError, json.JSONDecodeError, ValueError):
-        return None
+            os.close(dfd)
+    return None
 
 
 def _live_cache_save(root_res: Path, kind: str, mode: str, target_rel: str, fp: str, payload: dict) -> None:
-    primary, sweep_dirs = _live_cache_dirs()
-    if primary is None:
-        return
     key = hashlib.sha256(f"{root_res}|{kind}|{mode}|{target_rel}".encode("utf-8")).hexdigest()[:24]
-    fname = f"{kind}-{key}.json"
-    cpath = primary / fname
-    blob = json.dumps(
+    fname = f"{kind}-{key}.json.gz"
+    blob_raw = json.dumps(
         {
             "_cache_version": LIVE_CACHE_VERSION,
             "_fingerprint": fp,
@@ -1687,25 +1795,70 @@ def _live_cache_save(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
         },
         separators=(",", ":"),
         sort_keys=True,
-    )
-    tmp = primary / f".{fname}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    try:
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    ).encode("utf-8")
+    if len(blob_raw) > LIVE_CACHE_MAX_DECOMPRESSED:
+        return
+    blob_gz = gzip.compress(blob_raw, compresslevel=1)
+    if len(blob_gz) > LIVE_CACHE_MAX_BYTES:
+        return
+    cands = _candidate_cache_dirs()
+    for cdir in cands:
+        dfd = _open_verified_private_dir_safe(cdir, create=True)
+        if dfd is None:
+            continue
+        tmp_name = f".{fname}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        fd = -1
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=dfd,
+            )
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
                 fd = -1
-                fh.write(blob)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        os.replace(str(tmp), str(cpath))
-    except OSError:
-        try:
-            tmp.unlink(missing_ok=True)
+                fh.write(blob_gz)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, fname, src_dir_fd=dfd, dst_dir_fd=dfd)
+            active_files, active_bytes = _evict_cache_dir_fd(
+                dfd, keep_name=fname, max_files=LIVE_CACHE_MAX_FILES, max_bytes=LIVE_CACHE_MAX_BYTES
+            )
+            active_st = os.fstat(dfd)
+            seen_ids: set[tuple[int, int]] = {(active_st.st_dev, active_st.st_ino)}
+            rem_files = max(0, LIVE_CACHE_MAX_FILES - active_files)
+            rem_bytes = max(0, LIVE_CACHE_MAX_BYTES - active_bytes)
+            for other_d in cands:
+                odfd = _open_verified_private_dir_safe(other_d, create=False)
+                if odfd is None:
+                    continue
+                try:
+                    ost = os.fstat(odfd)
+                    oid = (ost.st_dev, ost.st_ino)
+                    if oid in seen_ids:
+                        continue
+                    seen_ids.add(oid)
+                    ofiles, obytes = _evict_cache_dir_fd(
+                        odfd, keep_name=None, max_files=rem_files, max_bytes=rem_bytes
+                    )
+                    rem_files = max(0, rem_files - ofiles)
+                    rem_bytes = max(0, rem_bytes - obytes)
+                finally:
+                    os.close(odfd)
+            return
         except OSError:
-            pass
-    for sd in sweep_dirs:
-        _evict_cache_dir(sd, keep_name=fname if sd == primary else None)
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_name, dir_fd=dfd)
+            except OSError:
+                pass
+        finally:
+            os.close(dfd)
 
 
 def _is_test_file(rel: str) -> bool:
@@ -1722,7 +1875,10 @@ def _classify_file_kind(rel: str) -> str:
         return "test"
     if rel.startswith(".github/workflows/") and rel.endswith((".yml", ".yaml")):
         return "workflow"
-    if rel.startswith(SQL_MIGRATION_ROOT_PREFIXES) and rel.lower().endswith(".sql"):
+    if (
+        rel.startswith(SQL_MIGRATION_ROOT_PREFIXES)
+        or rel.startswith(("src/db/migrations/", "drizzle/"))
+    ) and rel.lower().endswith(".sql"):
         return "sql-migration"
     if rel.startswith(("src/app/api/", "app/api/")) and re.search(r"/route\.[cm]?[jt]sx?$", rel):
         return "api-route"
@@ -1808,47 +1964,264 @@ def _strip_jsonc_comments_and_trailing_commas(raw: str) -> str:
     return "".join(res)
 
 
-def _load_tsconfig_aliases(root_res: Path) -> list[tuple[str, list[str]]]:
-    """Read safe root-contained tsconfig.json compilerOptions.paths + baseUrl (with @/* fallback)."""
-    default_fallback = [("@/*", ["src/*", "*"])]
-    raw, err = _safe_read_text_rel(root_res, "tsconfig.json")
-    if err or not raw:
-        return default_fallback
-    cleaned = _strip_jsonc_comments_and_trailing_commas(raw)
-    try:
-        data = json.loads(cleaned)
-    except json.JSONDecodeError:
-        return default_fallback
-    co = data.get("compilerOptions") if isinstance(data, dict) else None
-    if not isinstance(co, dict):
-        return default_fallback
-    base_url = str(co.get("baseUrl") or ".").strip().strip("/")
-    if base_url == ".":
-        base_url = ""
-    paths = co.get("paths")
+def _resolve_tsconfig_options(
+    root_res: Path,
+    tsconfig_rel: str,
+    *,
+    allowed_files: set[str] | None,
+    parsed_cache: dict[str, dict | None],
+    budget_state: dict,
+    _seen: frozenset[str] = frozenset(),
+    _depth: int = 0,
+) -> tuple[dict | None, str, str, str, bool]:
+    """Resolve effective TS compilerOptions (paths, paths_dir, baseUrl, baseUrl_dir, has_base_url)
+    using a shared deduplicated budget and tracked/allowed inventory so cold and warm cache match."""
+    tdir = "" if "/" not in tsconfig_rel else tsconfig_rel.rsplit("/", 1)[0]
+    if tsconfig_rel in _seen or _depth > 4:
+        return None, tdir, "", tdir, False
+
+    if tsconfig_rel in parsed_cache:
+        data = parsed_cache[tsconfig_rel]
+    else:
+        if len(parsed_cache) >= TSCONFIG_MAX_FILES:
+            budget_state["truncated"] += 1
+            return None, tdir, "", tdir, False
+        raw, err = _safe_read_text_rel(root_res, tsconfig_rel, max_bytes=256 * 1024)
+        if err == "too-large":
+            parsed_cache[tsconfig_rel] = None
+            budget_state["skipped_large"].add(tsconfig_rel)
+            budget_state["errors"].append(f"tsconfig exceeded size cap: {tsconfig_rel}")
+            return None, tdir, "", tdir, False
+        if err or not raw:
+            parsed_cache[tsconfig_rel] = None
+            return None, tdir, "", tdir, False
+        cleaned = _strip_jsonc_comments_and_trailing_commas(raw)
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            parsed = None
+        data = parsed if isinstance(parsed, dict) else None
+        parsed_cache[tsconfig_rel] = data
+
+    if data is None:
+        return None, tdir, "", tdir, False
+
+    eff_paths: dict | None = None
+    paths_dir = tdir
+    eff_base_url = ""
+    base_url_dir = tdir
+    has_base_url = False
+
+    ext = data.get("extends")
+    if isinstance(ext, str) and ext.strip().startswith("."):
+        ext_norm = ext.strip()
+        cand_rel = (
+            os.path.normpath(os.path.join(tdir, ext_norm)).replace("\\", "/")
+            if tdir
+            else os.path.normpath(ext_norm).replace("\\", "/")
+        )
+        if not cand_rel.startswith("..") and not _match_cleanroom(cand_rel):
+            for ext_cand in (cand_rel, f"{cand_rel}.json", f"{cand_rel}/tsconfig.json"):
+                if ext_cand in _seen or ext_cand.startswith(".."):
+                    continue
+                # Only consult files in the tracked/allowed inventory (or root tsconfig.json) so warm cache
+                # and cold runs always inspect the exact same fingerprinted file set!
+                if allowed_files is not None and ext_cand not in allowed_files:
+                    continue
+                if allowed_files is None and not os.path.lexists(root_res / ext_cand):
+                    continue
+                eff_paths, paths_dir, eff_base_url, base_url_dir, has_base_url = _resolve_tsconfig_options(
+                    root_res,
+                    ext_cand,
+                    allowed_files=allowed_files,
+                    parsed_cache=parsed_cache,
+                    budget_state=budget_state,
+                    _seen=_seen | {tsconfig_rel},
+                    _depth=_depth + 1,
+                )
+                break
+
+    co = data.get("compilerOptions")
+    if isinstance(co, dict):
+        if isinstance(co.get("baseUrl"), str):
+            bu = co["baseUrl"].strip().strip("/")
+            eff_base_url = "" if bu == "." else bu
+            base_url_dir = tdir
+            has_base_url = True
+        if isinstance(co.get("paths"), dict):
+            # TypeScript whole-object replacement semantics for compilerOptions.paths
+            eff_paths = co["paths"]
+            paths_dir = tdir
+
+    return eff_paths, paths_dir, eff_base_url, base_url_dir, has_base_url
+
+
+def _compile_tsconfig_aliases(
+    tdir: str,
+    eff_paths: dict | None,
+    paths_dir: str,
+    eff_base_url: str,
+    base_url_dir: str,
+    has_base_url: bool,
+) -> list[tuple[str, list[str]]]:
+    """Emit repo-relative alias rules honoring TS baseUrl origin & top-level @/* fallback."""
+    fallback_tgts = [f"{tdir}/src/*", f"{tdir}/*"] if tdir else ["src/*", "*"]
     out: list[tuple[str, list[str]]] = []
-    if isinstance(paths, dict):
-        for pat, targets in paths.items():
+    if isinstance(eff_paths, dict):
+        if has_base_url:
+            if eff_base_url:
+                anchor = (
+                    os.path.normpath(f"{base_url_dir}/{eff_base_url}").replace("\\", "/")
+                    if base_url_dir
+                    else eff_base_url
+                )
+            else:
+                anchor = base_url_dir
+        else:
+            anchor = paths_dir
+        for pat, targets in eff_paths.items():
             if not isinstance(pat, str) or not isinstance(targets, list):
                 continue
-            norm_tgts = []
+            norm_tgts: list[str] = []
             for t in targets:
                 if not isinstance(t, str):
                     continue
                 t_norm = re.sub(r"^\./+", "", t)
-                if base_url and not t_norm.startswith(base_url + "/"):
-                    t_norm = f"{base_url}/{t_norm}"
-                norm_tgts.append(t_norm)
+                if anchor:
+                    t_norm = os.path.normpath(f"{anchor}/{t_norm}").replace("\\", "/")
+                else:
+                    t_norm = os.path.normpath(t_norm).replace("\\", "/")
+                if not t_norm.startswith(".."):
+                    norm_tgts.append(t_norm)
             if norm_tgts:
                 out.append((pat, norm_tgts))
     if not any(p.startswith("@/") for p, _ in out):
-        out.append(("@/*", ["src/*", "*"]))
+        out.append(("@/*", fallback_tgts))
     return out
 
 
-def _resolve_ts_spec(src_rel: str, spec: str, files_set: set[str], aliases: list[tuple[str, list[str]]]) -> str | None:
+def _parse_single_tsconfig(root_res: Path, tsconfig_rel: str) -> list[tuple[str, list[str]]]:
+    """Parse one root-contained tsconfig.json into repo-relative alias rules."""
+    tdir = "" if "/" not in tsconfig_rel else tsconfig_rel.rsplit("/", 1)[0]
+    budget_state: dict = {"truncated": 0, "skipped_large": set(), "errors": []}
+    opts = _resolve_tsconfig_options(
+        root_res,
+        tsconfig_rel,
+        allowed_files=None,
+        parsed_cache={},
+        budget_state=budget_state,
+    )
+    return _compile_tsconfig_aliases(tdir, *opts)
+
+
+def _load_tsconfig_aliases(root_res: Path) -> list[tuple[str, list[str]]]:
+    """Backwards-compatible root tsconfig alias loader."""
+    return _parse_single_tsconfig(root_res, "tsconfig.json")
+
+
+def _load_monorepo_ts_context(root_res: Path, mat_set: set[str], files_set: set[str]) -> dict:
+    """Load nearest-ancestor tsconfig aliases across monorepo subprojects + workspace package entries."""
+    by_dir: dict[str, list[tuple[str, list[str]]]] = {}
+    tsconfigs = sorted(
+        (
+            f for f in mat_set
+            if (f == "tsconfig.json" or f.endswith("/tsconfig.json"))
+            and not _match_cleanroom(f)
+            and not f.startswith(("vendor/", "node_modules/", ".next/", "dist/", "build/"))
+        ),
+        key=lambda p: (0 if p == "tsconfig.json" else 1, p),
+    )
+    allowed_ts_files = set(mat_set)
+    if os.path.lexists(root_res / "tsconfig.json"):
+        allowed_ts_files.add("tsconfig.json")
+        if "tsconfig.json" not in tsconfigs:
+            tsconfigs.insert(0, "tsconfig.json")
+
+    parsed_cache: dict[str, dict | None] = {}
+    budget_state: dict = {"truncated": 0, "skipped_large": set(), "errors": []}
+    for tc in tsconfigs:
+        tdir = "" if "/" not in tc else tc.rsplit("/", 1)[0]
+        if tc not in parsed_cache and len(parsed_cache) >= TSCONFIG_MAX_FILES:
+            budget_state["truncated"] += 1
+            continue
+        opts = _resolve_tsconfig_options(
+            root_res,
+            tc,
+            allowed_files=allowed_ts_files,
+            parsed_cache=parsed_cache,
+            budget_state=budget_state,
+        )
+        by_dir[tdir] = _compile_tsconfig_aliases(tdir, *opts)
+    if "" not in by_dir:
+        by_dir[""] = [("@/*", ["src/*", "*"])]
+    ordered_dirs = sorted([d for d in by_dir if d], key=lambda d: (-d.count("/"), -len(d), d))
+
+    workspace_pkgs: dict[str, tuple[str, list[str]]] = {}
+    pkg_jsons = sorted(
+        f for f in mat_set
+        if f.endswith("/package.json")
+        and f.count("/") == 2
+        and f.startswith(("packages/", "apps/", "libs/"))
+        and not _match_cleanroom(f)
+    )
+    truncated_workspace_pkgs = max(0, len(pkg_jsons) - WORKSPACE_PKG_MAX_FILES)
+    skipped_large_pkgs: list[str] = []
+    for pj in pkg_jsons[:WORKSPACE_PKG_MAX_FILES]:
+        raw, err = _safe_read_text_rel(root_res, pj, max_bytes=64 * 1024)
+        if err == "too-large":
+            skipped_large_pkgs.append(pj)
+            continue
+        if err or not raw:
+            continue
+        try:
+            pd = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(pd, dict):
+            continue
+        pkg_name = pd.get("name")
+        if not isinstance(pkg_name, str) or not pkg_name.strip():
+            continue
+        pdir = pj.rsplit("/", 1)[0]
+        entry_cands: list[str] = []
+        for field in ("source", "main", "module"):
+            v = pd.get(field)
+            if isinstance(v, str) and v.strip():
+                rel_v = re.sub(r"^\./+", "", v.strip())
+                cand = os.path.normpath(f"{pdir}/{rel_v}").replace("\\", "/")
+                if not cand.startswith(".."):
+                    entry_cands.append(cand)
+        for fallback in (f"{pdir}/src/index", f"{pdir}/index", f"{pdir}/src"):
+            if fallback not in entry_cands:
+                entry_cands.append(fallback)
+        workspace_pkgs[pkg_name.strip()] = (pdir, entry_cands)
+    return {
+        "by_dir": by_dir,
+        "ordered_dirs": ordered_dirs,
+        "workspace_pkgs": workspace_pkgs,
+        "truncated_tsconfigs": budget_state["truncated"],
+        "truncated_workspace_pkgs": truncated_workspace_pkgs,
+        "skipped_large_pkgs": skipped_large_pkgs,
+        "skipped_large_tsconfigs": sorted(budget_state["skipped_large"]),
+        "tsconfig_errors": budget_state["errors"],
+    }
+
+def _aliases_for_src(src_rel: str, ts_ctx: dict) -> list[tuple[str, list[str]]]:
+    for d in ts_ctx["ordered_dirs"]:
+        if src_rel.startswith(d + "/"):
+            return ts_ctx["by_dir"][d]
+    return ts_ctx["by_dir"][""]
+
+
+def _resolve_ts_spec(src_rel: str, spec: str, files_set: set[str], aliases_or_ctx: list[tuple[str, list[str]]] | dict) -> str | None:
     if not spec or spec.startswith(("http://", "https://", "node:")):
         return None
+    if isinstance(aliases_or_ctx, dict):
+        aliases = _aliases_for_src(src_rel, aliases_or_ctx)
+        workspace_pkgs = aliases_or_ctx.get("workspace_pkgs", {})
+    else:
+        aliases = aliases_or_ctx
+        workspace_pkgs = {}
     candidates: list[str] = []
     if spec.startswith("."):
         parent = str(Path(src_rel).parent)
@@ -1856,6 +2229,17 @@ def _resolve_ts_spec(src_rel: str, spec: str, files_set: set[str], aliases: list
         if not joined.startswith(".."):
             candidates.append(joined)
     else:
+        if spec in workspace_pkgs:
+            _, entry_cands = workspace_pkgs[spec]
+            candidates.extend(entry_cands)
+        else:
+            for pkg_name, (pdir, _entry_cands) in workspace_pkgs.items():
+                if spec.startswith(pkg_name + "/"):
+                    sub = spec[len(pkg_name) + 1 :]
+                    if not sub or sub.startswith("/") or "\\" in sub or any(seg in ("", ".", "..") for seg in sub.split("/")):
+                        continue
+                    candidates.append(os.path.normpath(f"{pdir}/src/{sub}").replace("\\", "/"))
+                    candidates.append(os.path.normpath(f"{pdir}/{sub}").replace("\\", "/"))
         for pat, tgts in aliases:
             if pat.endswith("*"):
                 prefix = pat[:-1]
@@ -1932,80 +2316,133 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
             rs_files.append(rel)
             lang_map[rel] = "rust"
 
-    truncated_files = (
-        max(0, len(ts_files) - 4000)
-        + max(0, len(go_files) - 2000)
-        + max(0, len(py_files) - 1500)
-        + max(0, len(rs_files) - 1500)
-    )
+    # Prioritize production files ahead of tests/fixtures if any ceiling is ever reached
+    ts_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
+    go_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
+    py_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
+    rs_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
 
-    # 1. TypeScript / JavaScript extraction (batched Node + typescript@5.9.3 when available)
+    truncated_files = (
+        max(0, len(ts_files) - TS_MAX_FILES)
+        + max(0, len(go_files) - GO_MAX_FILES)
+        + max(0, len(py_files) - PY_MAX_FILES)
+        + max(0, len(rs_files) - RS_MAX_FILES)
+    )
+    skipped_large_paths: set[str] = set()
+    discovery_errors: list[str] = []
+    ts_parser = "none"
+
+    # 1. TypeScript / JavaScript extraction (chunked Node + typescript@5.9.3 AST when available)
     if ts_files:
-        aliases = _load_tsconfig_aliases(root_res)
+        ts_ctx = _load_monorepo_ts_context(root_res, mat_set, files_set)
+        if ts_ctx.get("truncated_tsconfigs", 0) > 0:
+            n_tc = ts_ctx["truncated_tsconfigs"]
+            truncated_files += n_tc
+            discovery_errors.append(f"tsconfig discovery truncated {n_tc} file(s) (cap={TSCONFIG_MAX_FILES})")
+        if ts_ctx.get("skipped_large_tsconfigs"):
+            skipped_large_paths.update(ts_ctx["skipped_large_tsconfigs"])
+            discovery_errors.extend(ts_ctx.get("tsconfig_errors", []))
+        if ts_ctx.get("truncated_workspace_pkgs", 0) > 0:
+            n_wp = ts_ctx["truncated_workspace_pkgs"]
+            truncated_files += n_wp
+            discovery_errors.append(f"workspace package.json discovery truncated {n_wp} file(s) (cap={WORKSPACE_PKG_MAX_FILES})")
+        if ts_ctx.get("skipped_large_pkgs"):
+            skipped_large_paths.update(ts_ctx["skipped_large_pkgs"])
+            discovery_errors.append(f"workspace package.json exceeded size cap: {', '.join(ts_ctx['skipped_large_pkgs'][:5])}")
         ts_payload_files: list[dict] = []
         ts_sources: dict[str, str] = {}
-        for rel in ts_files[:4000]:
+        for rel in ts_files[:TS_MAX_FILES]:
             txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
             if err == "too-large":
-                truncated_files += 1
+                skipped_large_paths.add(rel)
                 continue
             if err or txt is None:
                 continue
             ts_sources[rel] = txt
             ts_payload_files.append({"rel": rel, "src": txt, "is_test": _is_test_file(rel)})
 
-        ts_parsed: dict[str, dict] | None = None
+        ts_parsed: dict[str, dict] = {}
         rt = _resolve_ts_runtime_trusted(root_res)
         if rt and ts_payload_files:
             node_bin, ts_js = rt
-            try:
-                proc = subprocess.run(
-                    [node_bin, "-e", TS_GRAPH_NODE_SCRIPT],
-                    input=json.dumps({"ts_js_path": ts_js, "files": ts_payload_files}),
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if proc.returncode == 0:
-                    ts_parsed = json.loads(proc.stdout)
-            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-                ts_parsed = None
+            batches_ok = 0
+            batches_fail = 0
+            for start in range(0, len(ts_payload_files), TS_BATCH_SIZE):
+                chunk = ts_payload_files[start : start + TS_BATCH_SIZE]
+                try:
+                    proc = subprocess.run(
+                        [node_bin, "-e", TS_GRAPH_NODE_SCRIPT],
+                        input=json.dumps({"ts_js_path": ts_js, "files": chunk}),
+                        capture_output=True,
+                        text=True,
+                        timeout=45,
+                    )
+                    if proc.returncode == 0:
+                        parsed_chunk = json.loads(proc.stdout)
+                        if isinstance(parsed_chunk, dict):
+                            ts_parsed.update(parsed_chunk)
+                            batches_ok += 1
+                            continue
+                except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                    pass
+                batches_fail += 1
+            if batches_ok > 0 and batches_fail == 0:
+                ts_parser = "typescript-ast"
+            elif batches_ok > 0:
+                ts_parser = "partial-regex-fallback"
+            else:
+                ts_parser = "regex-fallback"
+        elif ts_payload_files:
+            ts_parser = "regex-fallback"
 
         for rel, txt in ts_sources.items():
-            if ts_parsed and rel in ts_parsed:
+            if rel in ts_parsed:
                 rec = ts_parsed[rel]
                 specs = rec.get("specs", [])
                 exps = rec.get("exports", [])
                 api_refs = rec.get("api_refs", [])
             else:
                 specs = [m.group(1) or m.group(2) for m in TS_IMPORT_FALLBACK_RE.finditer(txt)]
-                exps = list(dict.fromkeys(m.group(1) for m in TS_EXPORT_FALLBACK_RE.finditer(txt)))[:16]
-                api_refs = (
-                    list(dict.fromkeys(m.group(1).rstrip("/") for m in re.finditer(r"['\"](/api/[A-Za-z0-9_.\-\[\]/]+)['\"]", txt)))[:32]
-                    if _is_test_file(rel)
-                    else []
-                )
+                exps = list(dict.fromkeys(m.group(1) for m in TS_EXPORT_FALLBACK_RE.finditer(txt)))[:32]
+                if _is_test_file(rel):
+                    raw_refs: list[str] = []
+                    for m in re.finditer(r"['\"`](?:[^'\"`]*?)(/api/[A-Za-z0-9_.\-\[\]/${}*]+)(?:\?[^'\"`]*)?['\"`]", txt):
+                        norm_r = re.sub(r"\$\{[^}]+\}", "*", m.group(1)).split("?")[0].rstrip("/")
+                        if norm_r and norm_r != "/api" and norm_r not in raw_refs:
+                            raw_refs.append(norm_r)
+                    api_refs = raw_refs[:32]
+                else:
+                    api_refs = []
             if exps:
                 exports_map[rel] = exps
             for sp in specs:
-                tgt = _resolve_ts_spec(rel, sp, files_set, aliases)
+                tgt = _resolve_ts_spec(rel, sp, files_set, ts_ctx)
                 if tgt:
                     edges[rel].add(tgt)
             for ar in api_refs:
                 test_api_refs[rel].add(ar)
 
-    # 2. Go extraction (package-level import resolution via go.mod)
+    # 2. Go extraction (dynamic go.mod discovery across monorepos)
     if go_files:
         go_mod_prefixes: list[tuple[str, str]] = []
-        for gm in ("go.mod", "api/go.mod"):
-            if gm in mat_set:
-                gtxt, gerr = _safe_read_text_rel(root_res, gm)
-                if not gerr and gtxt:
-                    mm = re.search(r"(?m)^\s*module\s+(\S+)", gtxt)
-                    if mm:
-                        base_dir = "" if gm == "go.mod" else gm.rsplit("/", 1)[0]
-                        go_mod_prefixes.append((mm.group(1), base_dir))
-        # Map Go package dir -> canonical representative non-test file (for hub edges)
+        go_mods = sorted(
+            f for f in mat_set
+            if (f == "go.mod" or f.endswith("/go.mod"))
+            and not _match_cleanroom(f)
+            and not f.startswith(("vendor/", "node_modules/"))
+        )
+        if len(go_mods) > GO_MOD_MAX_FILES:
+            n_gm = len(go_mods) - GO_MOD_MAX_FILES
+            truncated_files += n_gm
+            discovery_errors.append(f"go.mod discovery truncated {n_gm} file(s) (cap={GO_MOD_MAX_FILES})")
+        for gm in go_mods[:GO_MOD_MAX_FILES]:
+            gtxt, gerr = _safe_read_text_rel(root_res, gm)
+            if not gerr and gtxt:
+                mm = re.search(r"(?m)^\s*module\s+(\S+)", gtxt)
+                if mm:
+                    base_dir = "" if gm == "go.mod" else gm.rsplit("/", 1)[0]
+                    go_mod_prefixes.append((mm.group(1), base_dir))
+        go_mod_prefixes.sort(key=lambda pair: -len(pair[0]))
         go_pkg_rep: dict[str, str] = {}
         for rel in sorted(go_files):
             if rel.endswith("_test.go"):
@@ -2013,10 +2450,10 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
             d = str(Path(rel).parent).replace("\\", "/")
             if d not in go_pkg_rep:
                 go_pkg_rep[d] = rel
-        for rel in go_files[:2000]:
+        for rel in go_files[:GO_MAX_FILES]:
             txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
             if err == "too-large":
-                truncated_files += 1
+                skipped_large_paths.add(rel)
                 continue
             if err or txt is None:
                 continue
@@ -2047,10 +2484,10 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                 parts = rel[:-3].split("/")
                 if parts[0] in ("src", "scripts", "lib") and len(parts) > 1:
                     py_mod_to_file[".".join(parts[1:])] = rel
-        for rel in py_files[:1500]:
+        for rel in py_files[:PY_MAX_FILES]:
             txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
             if err == "too-large":
-                truncated_files += 1
+                skipped_large_paths.add(rel)
                 continue
             if err or txt is None:
                 continue
@@ -2093,10 +2530,10 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
 
     # 4. Rust extraction
     if rs_files:
-        for rel in rs_files[:1500]:
+        for rel in rs_files[:RS_MAX_FILES]:
             txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
             if err == "too-large":
-                truncated_files += 1
+                skipped_large_paths.add(rel)
                 continue
             if err or txt is None:
                 continue
@@ -2232,6 +2669,10 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
         "cycles": cycles[:20],
         "cycle_count": len(cycles),
         "truncated_files": truncated_files,
+        "skipped_large_files": len(skipped_large_paths),
+        "skipped_large_paths": sorted(skipped_large_paths),
+        "ts_parser": ts_parser,
+        "discovery_errors": discovery_errors,
     }
 
 
@@ -2383,6 +2824,215 @@ def _looks_like_file_path(q: str) -> bool:
     return "/" in q or q.lower().endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs", ".sql", ".md", ".yml", ".yaml", ".json"))
 
 
+def _route_matches_test_ref(rurl: str, cand_ref: str) -> bool:
+    """Match API route patterns (Next.js [param], [...slug], [[...slug]]) against static or wildcard test refs."""
+    if not rurl or not cand_ref:
+        return False
+    r_norm = rurl.rstrip("/")
+    c_norm = cand_ref.split("?")[0].rstrip("/")
+    if not r_norm or not c_norm:
+        return False
+    if c_norm == r_norm:
+        return True
+    r_has_dyn = "[" in r_norm
+    c_has_wild = "*" in c_norm
+    if not r_has_dyn and not c_has_wild:
+        return r_norm.startswith(c_norm + "/") or c_norm.startswith(r_norm + "/")
+    r_segs = [s for s in r_norm.split("/") if s]
+    c_segs = [s for s in c_norm.split("/") if s]
+    i = 0
+    j = 0
+    while i < len(r_segs) and j < len(c_segs):
+        rs = r_segs[i]
+        cs = c_segs[j]
+        if rs.startswith("[[...") and rs.endswith("]]"):
+            return True
+        if rs.startswith("[...") and rs.endswith("]"):
+            return True
+        if (rs.startswith("[") and rs.endswith("]")) or cs == "*":
+            i += 1
+            j += 1
+            continue
+        if "*" in cs:
+            if not fnmatch.fnmatchcase(rs, cs):
+                return False
+            i += 1
+            j += 1
+            continue
+        if rs != cs:
+            return False
+        i += 1
+        j += 1
+    if i < len(r_segs) and r_segs[i].startswith("[[...") and r_segs[i].endswith("]]"):
+        return True
+    return i == len(r_segs) and j == len(c_segs)
+
+
+DRIZZLE_SQLITE_TABLE_RE = re.compile(
+    r"export\s+const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*sqliteTable\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]"
+)
+SQLITE_CREATE_TABLE_RE = re.compile(
+    r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _extract_turso_tables(
+    root_res: Path,
+    files: list[str],
+    mat_set: set[str],
+    stacks: list[str],
+    routes_items: list[dict],
+) -> tuple[dict[str, dict], dict[str, list[dict]], int, list[str], set[str]]:
+    """Extract SQLite/Turso/Drizzle tables (sqliteTable + src/db/migrations/*.sql) and link route callers."""
+    has_turso_surface = (
+        "nextjs-turso" in stacks
+        or any(f.startswith(("src/db/", "db/")) and "schema" in Path(f).name.lower() for f in mat_set)
+        or any(f.startswith(("src/db/migrations/", "drizzle/")) and f.endswith(".sql") for f in mat_set)
+    )
+    if not has_turso_surface:
+        return {}, {}, 0, [], set()
+
+    tables: dict[str, dict] = {}
+    sym_to_tkey: dict[str, str] = {}
+    tname_to_tkey: dict[str, str] = {}
+    trunc_count = 0
+    trunc_errors: list[str] = []
+
+    schema_files = sorted(
+        f for f in mat_set
+        if f.startswith(("src/db/", "db/"))
+        and f.endswith((".ts", ".tsx"))
+        and "schema" in Path(f).name.lower()
+        and not _is_test_file(f)
+        and not _match_cleanroom(f)
+    )
+    if len(schema_files) > TURSO_SCHEMA_MAX_FILES:
+        n_sc = len(schema_files) - TURSO_SCHEMA_MAX_FILES
+        trunc_count += n_sc
+        trunc_errors.append(f"turso schema discovery truncated {n_sc} file(s) (cap={TURSO_SCHEMA_MAX_FILES})")
+    turso_skipped_large: set[str] = set()
+    for rel in schema_files[:TURSO_SCHEMA_MAX_FILES]:
+        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+        if err == "too-large":
+            turso_skipped_large.add(rel)
+            trunc_errors.append(f"turso schema exceeded size cap: {rel}")
+            continue
+        if err or not txt:
+            continue
+        for m in DRIZZLE_SQLITE_TABLE_RE.finditer(txt):
+            sym, tname = m.group(1), m.group(2)
+            tkey = f"sqlite.{tname.lower()}"
+            line_no = txt.count("\n", 0, m.start()) + 1
+            if tkey not in tables:
+                tables[tkey] = {
+                    "key": tkey,
+                    "name": tname.lower(),
+                    "schema": "sqlite",
+                    "dialect": "sqlite",
+                    "symbol": sym,
+                    "file": rel,
+                    "line": line_no,
+                    "created_in": f"{rel}:{line_no}",
+                    "dropped": False,
+                    "rls_enabled": False,
+                    "force_rls": False,
+                    "rls_uncertain": False,
+                    "rls_forced_uncertain": False,
+                    "policies": [],
+                    "triggers": [],
+                    "sql_files": [],
+                }
+            sym_to_tkey[sym] = tkey
+            tname_to_tkey[tname.lower()] = tkey
+
+    mig_files = sorted(
+        f for f in mat_set
+        if f.startswith(("src/db/migrations/", "drizzle/"))
+        and f.lower().endswith(".sql")
+        and not _match_cleanroom(f)
+    )
+    if len(mig_files) > TURSO_MIG_MAX_FILES:
+        n_mg = len(mig_files) - TURSO_MIG_MAX_FILES
+        trunc_count += n_mg
+        trunc_errors.append(f"turso migration discovery truncated {n_mg} file(s) (cap={TURSO_MIG_MAX_FILES})")
+    for rel in mig_files[:TURSO_MIG_MAX_FILES]:
+        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=512 * 1024)
+        if err == "too-large":
+            turso_skipped_large.add(rel)
+            trunc_errors.append(f"turso migration exceeded size cap: {rel}")
+            continue
+        if err or not txt:
+            continue
+        for m in SQLITE_CREATE_TABLE_RE.finditer(txt):
+            tname = m.group(1).lower()
+            tkey = f"sqlite.{tname}"
+            line_no = txt.count("\n", 0, m.start()) + 1
+            if tkey not in tables:
+                tables[tkey] = {
+                    "key": tkey,
+                    "name": tname,
+                    "schema": "sqlite",
+                    "dialect": "sqlite",
+                    "symbol": "",
+                    "file": rel,
+                    "line": line_no,
+                    "created_in": f"{rel}:{line_no}",
+                    "dropped": False,
+                    "rls_enabled": False,
+                    "force_rls": False,
+                    "rls_uncertain": False,
+                    "rls_forced_uncertain": False,
+                    "policies": [],
+                    "triggers": [],
+                    "sql_files": [rel],
+                }
+            elif rel not in tables[tkey]["sql_files"]:
+                tables[tkey]["sql_files"].append(rel)
+            tname_to_tkey[tname] = tkey
+
+    if not tables:
+        return {}, {}, trunc_count, trunc_errors, turso_skipped_large
+
+    callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
+    seen_rf: dict[str, set[str]] = collections.defaultdict(set)
+    sql_ref_re = re.compile(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?\b", re.IGNORECASE)
+    sym_import_re = re.compile(r"import\s*\{([^}]{1,2000})\}\s*from\s*['\"][^'\"]*db/[^'\"]*schema[^'\"]*['\"]")
+    for it in routes_items:
+        rf = it.get("file", "")
+        if not rf or rf not in mat_set:
+            continue
+        txt, err = _safe_read_text_rel(root_res, rf, max_bytes=256 * 1024)
+        if err or not txt:
+            continue
+        hit_keys: set[str] = set()
+        for sm in sym_import_re.finditer(txt):
+            for tok in sm.group(1).split(","):
+                name = tok.strip().split(" as ", 1)[0].strip()
+                if name in sym_to_tkey:
+                    hit_keys.add(sym_to_tkey[name])
+        for qm in sql_ref_re.finditer(txt):
+            tn = qm.group(1).lower()
+            if tn in tname_to_tkey:
+                hit_keys.add(tname_to_tkey[tn])
+        if not hit_keys:
+            continue
+        summary = {
+            "route": it.get("route", ""),
+            "file": rf,
+            "kind": it.get("kind"),
+            "methods": it.get("methods", []),
+            "auth_class": it.get("auth_class"),
+            "uses_service_role": bool(it.get("uses_service_role")),
+            "has_unguarded_method": bool(it.get("has_unguarded_method")),
+        }
+        for tk in sorted(hit_keys):
+            if rf not in seen_rf[tk]:
+                seen_rf[tk].add(rf)
+                callers_by_key[tk].append(summary)
+    return tables, callers_by_key, trunc_count, trunc_errors, turso_skipped_large
+
+
 def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: bool = False) -> tuple[dict, bool]:
     """Build unified schema-v1 repo-graph.json stitching code graph + route-auth-map + sql-rpc-map."""
     fp: str | None = None
@@ -2401,6 +3051,12 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
 
     incomplete = False
     errors: list[str] = []
+    if cg.get("truncated_files", 0) > 0:
+        incomplete = True
+        errors.append(f"code graph truncated {cg['truncated_files']} file(s) due to file-count cap")
+    if cg.get("discovery_errors"):
+        incomplete = True
+        errors.extend(cg["discovery_errors"])
 
     # Pull full route-auth-map v4 items for ALL Next.js / route / server-action repos
     routes_items: list[dict] = []
@@ -2512,6 +3168,15 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
 
     active_sql_funcs = {k: v for k, v in sorted(sql_dump.get("functions", {}).items()) if not v.get("dropped")}
     active_sql_tables = {k: v for k, v in sorted(sql_dump.get("tables", {}).items()) if not v.get("dropped")}
+    turso_tables, turso_callers, turso_trunc, turso_errors, turso_skipped_large = _extract_turso_tables(
+        root_res, files, set(materialized_files), stacks, routes_items
+    )
+    if turso_trunc > 0 or turso_errors or turso_skipped_large:
+        incomplete = True
+        errors.extend(turso_errors)
+    for tkey, trec in turso_tables.items():
+        if tkey not in active_sql_tables:
+            active_sql_tables[tkey] = trec
     rpc_callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
     rpc_seen_files: dict[str, set[str]] = collections.defaultdict(set)
     rpc_ambig_by_key: dict[str, list[dict]] = collections.defaultdict(list)
@@ -2521,6 +3186,12 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
     table_ambig_by_key: dict[str, list[dict]] = collections.defaultdict(list)
     table_ambig_seen: dict[str, set[str]] = collections.defaultdict(set)
     file_to_route: dict[str, dict] = {}
+    for tkey, tlist_c in turso_callers.items():
+        for rec_c in tlist_c:
+            rf = rec_c.get("file", "")
+            if rf not in table_seen_files[tkey]:
+                table_seen_files[tkey].add(rf)
+                table_callers_by_key[tkey].append(rec_c)
     for it in routes_items:
         f = it.get("file", "")
         rpath = it.get("route", "")
@@ -2573,7 +3244,7 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
         if rinfo:
             rurl = rinfo.get("route", "")
             for cand_ref, tset in route_tested_by.items():
-                if cand_ref == rurl or rurl.startswith(cand_ref + "/") or cand_ref.startswith(rurl + "/"):
+                if _route_matches_test_ref(rurl, cand_ref):
                     tlist.update(tset)
         node: dict = {"kind": kind}
         if rel in cg["lang"]:
@@ -2627,7 +3298,9 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
         "stats": {
             "tracked_files": len(files),
             "indexed_code_files": len(file_nodes),
-            "truncated_files": cg.get("truncated_files", 0),
+            "truncated_files": cg.get("truncated_files", 0) + turso_trunc,
+            "skipped_large_files": len(set(cg.get("skipped_large_paths", [])) | turso_skipped_large),
+            "ts_parser": cg.get("ts_parser", "none"),
             "api_routes": sum(1 for r in routes_items if r.get("kind") == "api-route"),
             "server_actions": sum(1 for r in routes_items if r.get("kind") == "server-action"),
             "sql_migrations": sql_dump.get("migration_count", 0),
@@ -2760,6 +3433,13 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
             else:
                 tables_seen[tn] = {"name": tn, "note": "not in migration index"}
 
+    mf_set = set(matched_files)
+    if mf_set:
+        for tk, tv in sql_tables.items():
+            if tv.get("dialect") == "sqlite" and tk not in tables_seen:
+                if any(rc.get("file") in mf_set for rc in tv.get("route_callers", [])):
+                    tables_seen[tk] = tv
+
     return {
         "ok": bool(matched_files or matched_routes or rpcs_seen or tables_seen),
         "incomplete": bool(graph.get("incomplete")),
@@ -2866,6 +3546,26 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         elif ambig_hit and it.get("file") not in seen_ambig_rf:
             seen_ambig_rf.add(it.get("file", ""))
             ambiguous_routes.append(rec)
+
+    for tv in matched_tables.values():
+        if tv.get("dialect") != "sqlite":
+            continue
+        for rc in tv.get("route_callers", []):
+            rf = rc.get("file", "")
+            if rf and rf not in seen_rf:
+                seen_rf.add(rf)
+                rec = {
+                    "route": rc.get("route"),
+                    "file": rf,
+                    "methods": rc.get("methods", []),
+                    "auth_class": rc.get("auth_class"),
+                    "uses_service_role": bool(rc.get("uses_service_role")),
+                    "has_unguarded_method": bool(rc.get("has_unguarded_method")),
+                }
+                if rc.get("kind") == "server-action":
+                    impacted_actions.append(rec)
+                else:
+                    impacted_routes.append(rec)
 
     seed_files: set[str] = set(seen_rf)
     if q_rel in files_map:
@@ -3000,7 +3700,7 @@ def collect_snapshot(
         fp = _compute_live_fingerprint(root_res, "snapshot", mode, target_rel or "")
         if fp:
             cached = _live_cache_load(root_res, "snapshot", mode, target_rel or "", fp)
-            if isinstance(cached, dict) and cached.get("repo") and not cached.get("is_sparse"):
+            if isinstance(cached, dict) and cached.get("repo") and not cached.get("is_sparse") and not cached.get("incomplete"):
                 live_manifest = _verify_context_manifest(root_res, planned_target_rel=target_rel, is_sparse=False)
                 live_docs_index = _verify_docs_index(root_res, is_sparse=False)
                 if (
@@ -3104,8 +3804,12 @@ def collect_snapshot(
         snap["sparse"] = sparse_info
 
     # Phase 2: PageRank hubs & circular import summary in full mode when source files are materialized
+    snap_incomplete = False
     if mode == "full" and materialized_files:
         cg = _extract_code_graph(root_res, files, materialized_files)
+        if cg.get("truncated_files", 0) > 0 or cg.get("discovery_errors"):
+            snap_incomplete = True
+            snap["incomplete"] = True
         if cg["hubs"] or cg["cycle_count"]:
             snap["code_graph"] = {
                 "hubs": cg["hubs"][:15],
@@ -3113,7 +3817,7 @@ def collect_snapshot(
                 "cycles": cg["cycles"][:5],
             }
 
-    if use_live_cache and not no_cache and fp:
+    if use_live_cache and not no_cache and not snap_incomplete and fp:
         _live_cache_save(root_res, "snapshot", mode, target_rel or "", fp, snap)
     return snap
 
@@ -3372,6 +4076,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     ap.add_argument("--no-cache", action="store_true")
     if cmd == "graph":
         ap.add_argument("--output", default=None, help="Write unified repo-graph.json to path")
+    if cmd in ("slice", "blast-radius"):
+        ap.add_argument("--strict-exit", action="store_true", help="Exit 1 when target is not found (ok=False)")
     if cmd == "slice":
         ap.add_argument("--hops", type=int, choices=(1, 2), default=1)
     args = ap.parse_args(rest)
@@ -3429,15 +4135,21 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
                 print("  Callers(1): ", ", ".join(res["callers_1hop"][:10]))
             if res["callees_1hop"]:
                 print("  Callees(1): ", ", ".join(res["callees_1hop"][:10]))
+            if res.get("callers_2hop"):
+                print("  Callers(2): ", ", ".join(res["callers_2hop"][:10]))
+            if res.get("callees_2hop"):
+                print("  Callees(2): ", ", ".join(res["callees_2hop"][:10]))
             if res["rpcs"]:
                 print("  RPCs:       ", ", ".join(sorted(res["rpcs"].keys())[:10]))
             if res["tables"]:
                 print("  Tables:     ", ", ".join(sorted(res["tables"].keys())[:10]))
+            if res.get("cycles"):
+                print("  Cycles:     ", "; ".join(" -> ".join(c) for c in res["cycles"][:5]))
             if res["tests"]:
                 print("  Tests:      ", ", ".join(res["tests"][:10]))
             if res["governing_docs"]:
                 print("  Docs:       ", ", ".join(res["governing_docs"][:8]))
-        return 0
+        return 1 if (args.strict_exit and not res["ok"]) else 0
 
     # blast-radius
     res = _query_blast_radius(graph, args.target)
@@ -3448,6 +4160,10 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         print(f"Blast radius `{args.target}` in `{res['repo']}` (ok={res['ok']}, cache_hit={cache_hit})")
         if res["tables"]:
             print("  Tables:     ", ", ".join(f"{k}(rls={v['rls_enabled']},pol={v['policy_count']})" for k, v in res["tables"].items()))
+        if res.get("rls_policies"):
+            print("  RLS Policies:", ", ".join(f"{p.get('table')}:{p.get('name', '?')}" for p in res["rls_policies"][:10]))
+        if res.get("triggers"):
+            print("  Triggers:   ", ", ".join(f"{t.get('table')}:{t.get('name', '?')}" for t in res["triggers"][:10]))
         if res["rpcs"]:
             print("  RPCs:       ", ", ".join(f"{k}({v['security']})" for k, v in res["rpcs"].items()))
         if res["migrations"]:
@@ -3456,21 +4172,46 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             print("  API routes: ", ", ".join(f"{r['route']}[{r['auth_class']}]" for r in res["api_routes"][:10]))
         if res["server_actions"]:
             print("  Actions:    ", ", ".join(r["file"] for r in res["server_actions"][:8]))
+        if res.get("service_role_routes"):
+            print("  ServiceRole:", ", ".join(res["service_role_routes"][:10]))
         if res.get("ambiguous_routes"):
             print("  Ambiguous:  ", ", ".join(r["route"] for r in res["ambiguous_routes"][:8]))
         if res["importers_1hop"]:
             print("  Importers:  ", ", ".join(res["importers_1hop"][:10]))
+        if res.get("importers_2hop"):
+            print("  Importers(2):", ", ".join(res["importers_2hop"][:10]))
         if res["tests"]:
             print("  Tests:      ", ", ".join(res["tests"][:10]))
         if res["governing_docs"]:
             print("  Docs:       ", ", ".join(res["governing_docs"][:8]))
-    return 0
+    return 1 if (args.strict_exit and not res["ok"]) else 0
+
+
+def _split_subcommand_argv(raw_argv: list[str]) -> tuple[str | None, list[str]]:
+    """Recognize graph/slice/blast-radius even when preceded by global flags like --root <dir>."""
+    val_flags = {"--root", "--target", "--mode", "--max-lines", "--output", "--hops"}
+    i = 0
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok == "--":
+            break
+        if tok in ("graph", "slice", "blast-radius"):
+            return tok, raw_argv[:i] + raw_argv[i + 1 :]
+        if tok in val_flags:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    return None, raw_argv
 
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and raw_argv[0] in ("graph", "slice", "blast-radius"):
-        return _run_subcommand(raw_argv[0], raw_argv[1:])
+    sub_cmd, sub_rest = _split_subcommand_argv(raw_argv)
+    if sub_cmd is not None:
+        return _run_subcommand(sub_cmd, sub_rest)
 
     ap = argparse.ArgumentParser(description="Deterministic polyglot repository map generator, code graph & manifest verifier")
     ap.add_argument("--version", action="version", version=f"fleet-repo-map {VERSION}")
