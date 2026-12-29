@@ -8423,6 +8423,25 @@ def build_target_content(root_res: Path, target_rel: str, snap: dict, max_lines:
     return header + note + body + "\n"
 
 
+def _parse_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
+    """Suggest corrections without executing them. Syntax errors must stay fail-closed."""
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        token = extra[0].split("=", 1)[0]
+        options = re.findall(r"--[\w-]+", parser.format_usage())
+        hint = ""
+        if token.startswith("-"):
+            match = difflib.get_close_matches(token, options, n=1, cutoff=0.7)
+            if match:
+                hint = f" Did you mean {match[0]}?"
+        elif token == "verify" and "--check" in options:
+            hint = " Use --check --mode structural to verify the map."
+        elif "--root" in options:
+            hint = " Use --root PATH for the repository."
+        parser.error(f"unrecognized arguments: {' '.join(extra)}{hint}")
+    return args
+
+
 def _run_subcommand(cmd: str, rest: list[str]) -> int:
     if cmd == "hydrate":
         check_cleanroom(root=Path(os.getcwd()), raw_root=os.getcwd())
@@ -8434,7 +8453,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--allow-latest", action="store_true", help="Fallback to latest artifact if exact SHA unavailable")
         ap.add_argument("--force", action="store_true")
         ap.add_argument("--json", action="store_true")
-        args = ap.parse_args(rest)
+        args = _parse_args(ap, rest)
         root_res: Path | None = None
         if args.root:
             check_cleanroom(raw_root=args.root)
@@ -8473,7 +8492,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--output", default=None, help="Optional JSON output path")
         ap.add_argument("--markdown-out", default=None, help="Optional Markdown summary output path")
         ap.add_argument("--json", action="store_true")
-        args = ap.parse_args(rest)
+        args = _parse_args(ap, rest)
 
         def _prepare_ext_out(raw_out: str, label: str) -> Path:
             _check_path_cleanroom(raw_out, label)
@@ -8513,7 +8532,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--topology", default=None)
         ap.add_argument("--json", action="store_true")
         ap.add_argument("--strict-exit", action="store_true")
-        args = ap.parse_args(rest)
+        args = _parse_args(ap, rest)
         topo_p = Path(args.topology) if args.topology else None
         res = _query_fleet_impact(args.target, topology_path=topo_p)
         if args.json:
@@ -8560,7 +8579,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--telemetry", required=True, help="Path to read-only runtime telemetry JSON")
         ap.add_argument("--min-window-days", type=int, default=30)
         ap.add_argument("--safelist", default="", help="Comma-separated extra glob safelist patterns")
-    args = ap.parse_args(rest)
+    args = _parse_args(ap, rest)
 
     raw_root = args.root
     check_cleanroom(raw_root=raw_root)
@@ -8841,7 +8860,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--live", action="store_true", help="Use bounded working-tree LRU cache for <150ms local reads")
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--max-lines", type=int, default=250)
-    args = ap.parse_args(raw_argv)
+    args = _parse_args(ap, raw_argv)
 
     raw_root = args.root
     check_cleanroom(raw_root=raw_root)

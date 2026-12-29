@@ -104,6 +104,34 @@ class MapCliTests(unittest.TestCase):
                     self.assertIn(b"--root", p.stderr)
                     self.assertIn(path.encode(), p.stderr)
 
+    def test_invalid_arguments_suggest_flags_and_keep_exit_two(self):
+        for tool, command in (("fleet-repo-map", "graph"), ("route-auth-map", "audit"), ("sql-rpc-map", "dump")):
+            for mistake, hint in (((".",), b"--root PATH"), (("--rooot", "."), b"--root"), (("--jsno",), b"--json")):
+                with self.subTest(tool=tool, mistake=mistake):
+                    p = self.cli(tool, command, *mistake)
+                    self.assertEqual(p.returncode, 2)
+                    self.assertEqual(p.stdout, b"")
+                    self.assertIn(hint, p.stderr.splitlines()[-1])
+        p = self.cli("fleet-repo-map", "verify", "--json")
+        self.assertEqual((p.returncode, p.stdout), (2, b""))
+        self.assertIn(b"--check", p.stderr.splitlines()[-1])
+
+    def test_gate_distinguishes_drift_unsafe_target_and_git_failure(self):
+        (self.root / "README.md").write_text("demo\n")
+        self.commit()
+        args = ("--check", "--mode", "structural", "--no-cache", "--json")
+        drift = self.cli("fleet-repo-map", *args)
+        self.assertEqual((drift.returncode, drift.stderr), (1, b""))
+        self.assertTrue(json.loads(drift.stdout)["missing_target"])
+        unsafe = self.cli("fleet-repo-map", *args, "--target", "../outside.md")
+        self.assertEqual((unsafe.returncode, unsafe.stdout), (2, b""))
+        self.assertIn(b"target", unsafe.stderr)
+        # A truncated index keeps repository discovery working but makes real ls-files fail.
+        (self.root / ".git/index").write_bytes(b"truncated")
+        failed = self.cli("fleet-repo-map", *args)
+        self.assertEqual((failed.returncode, failed.stdout), (3, b""))
+        self.assertIn(b"git ls-files", failed.stderr)
+
     def test_method_guards_are_stable_across_hash_seeds_and_helper_depths(self):
         route = self.root / "app/api/report/route.ts"
         route.parent.mkdir(parents=True)
