@@ -6834,9 +6834,14 @@ def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
     impacted_routes: list[dict] = []
     impacted_actions: list[dict] = []
     seen_rt: set[tuple[str, str]] = set()
+    via_rpcs: dict[tuple[str, str], set[str]] = collections.defaultdict(set)
 
     def _add_route(rt: dict) -> None:
         key = (rt.get("file", ""), rt.get("route", ""))
+        # Direct file/import matches usually arrive before SQL callers. Retain
+        # every distinct entry RPC while counting each route only once.
+        if rt.get("via_rpc"):
+            via_rpcs[key].add(rt["via_rpc"])
         if key in seen_rt:
             return
         seen_rt.add(key)
@@ -6914,6 +6919,20 @@ def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
         for rc in rv.get("route_callers", []) + rv.get("transitive_route_callers", []) + rv.get("rpc_route_callers", []):
             _add_route(rc)
 
+    via_rpc_routes: list[dict] = []
+    impacted_routes = impacted_routes[:80]
+    impacted_actions = impacted_actions[:40]
+    for records in (impacted_routes, impacted_actions):
+        for rec in records:
+            hops = sorted(via_rpcs.get((rec["file"], rec["route"]), ()))
+            if not hops:
+                continue
+            if records is impacted_routes:
+                via_rpc_routes.extend({**rec, "kind": "api-route", "via_rpc": hop} for hop in hops)
+            rec["via_rpc"] = hops[0]
+            if len(hops) > 1:
+                rec["via_rpcs"] = hops
+
     tests_sorted = sorted(tests_set)
     untested_changed = sorted(
         cf
@@ -6942,8 +6961,9 @@ def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
         "changed_files": changed_details,
         "impacted_files_1hop": sorted(importers_1)[:80],
         "impacted_files_2hop": sorted(importers_2)[:80],
-        "impacted_routes": impacted_routes[:80],
-        "impacted_actions": impacted_actions[:40],
+        "impacted_routes": impacted_routes,
+        "via_rpc_api_routes": via_rpc_routes,
+        "impacted_actions": impacted_actions,
         "impacted_tables": {
             tk: {
                 "rls_enabled": bool(sql_tables[tk].get("rls_enabled")),
@@ -6992,13 +7012,26 @@ def _render_diff_impact_markdown(res: dict) -> str:
     lines.append(f"| Untested changed source files | `{res.get('untested_changed_count', len(untested))}` |")
     lines.append(f"| Touched runtime cycles | `{res.get('touched_runtime_cycle_count', len(cycles))}` |")
     lines.append(f"| Affected tests | `{res.get('affected_test_count', 0)}` |")
+
+    def _rpc_note(record: dict) -> str:
+        if not record.get("via_rpc"):
+            return ""
+        hops = record.get("via_rpcs") or [record["via_rpc"]]
+        extra = f" (+{len(hops) - 5} more)" if len(hops) > 5 else ""
+        return " · via_rpc " + ", ".join(f"`{hop}`" for hop in hops[:5]) + extra
+
     if routes:
         lines.append("")
         lines.append("**Touched API Routes (up to 15):**")
         for r in routes[:15]:
             sr = " · `service_role`" if r.get("uses_service_role") else ""
             ug = " · `UNGUARDED_METHOD`" if r.get("has_unguarded_method") else ""
-            lines.append(f"- `{r.get('route')}` (`{r.get('auth_class')}`{sr}{ug}) — `{r.get('file')}`")
+            lines.append(f"- `{r.get('route')}` (`{r.get('auth_class')}`{sr}{ug}) — `{r.get('file')}`{_rpc_note(r)}")
+    actions = [a for a in res.get("impacted_actions", []) if a.get("via_rpc")]
+    if actions:
+        lines.extend(["", "**Server actions reached through RPCs (up to 15)**"])
+        for a in actions[:15]:
+            lines.append(f"- `{a['file']}`{_rpc_note(a)}")
     if tables:
         lines.append("")
         lines.append("**Impacted SQL Tables (up to 15):**")

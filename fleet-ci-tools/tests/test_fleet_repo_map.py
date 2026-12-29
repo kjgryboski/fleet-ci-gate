@@ -3867,11 +3867,62 @@ class MapsV23PrecisionLineageAndHealthTests(unittest.TestCase):
             self.assertIn("private.write_ledger()", br["tables"]["private.secret_ledger"]["referenced_by_rpcs"])
             self.assertIn("public.active_ledger", br["tables"]["private.secret_ledger"]["referenced_by_views"])
 
+            # A changed route is found before the same caller is reached via SQL.
+            # Deduplication must keep the hop even when both paths are present.
+            args = ["diff-impact", "--root", str(root), "--files",
+                    "src/app/api/submit/route.ts,supabase/migrations/20260101000001_schema.sql", "--no-cache"]
+            diff = self._run_cli(args + ["--json"])
+            self.assertEqual(diff.returncode, 0, diff.stderr)
+            impact = json.loads(diff.stdout)
+            route, = impact["impacted_routes"]
+            self.assertEqual(route["via_rpc"], "public.submit_entry()")
+            self.assertEqual(impact["via_rpc_api_routes"], br["via_rpc_api_routes"])
+            summary = Path(td) / "summary.md"
+            md = self._run_cli(args + ["--markdown", "--step-summary", str(summary)])
+            self.assertEqual(md.returncode, 0, md.stderr)
+            self.assertEqual(md.stdout, summary.read_text())
+            self.assertRegex(md.stdout, r"`/api/submit`.*via_rpc.*`public\.submit_entry\(\)`")
+
             r_p = self._run_cli(["blast-radius", "public.parent_items", "--root", str(root), "--no-cache", "--json"])
             self.assertEqual(r_p.returncode, 0, r_p.stderr)
             brp = json.loads(r_p.stdout)
             self.assertIn("public.child_items", brp["tables"]["public.parent_items"]["referenced_by_fks"])
             self.assertIn("private.secret_ledger", brp["tables"]["public.parent_items"]["trigger_touches_tables"])
+
+    def test_diff_impact_multiple_rpc_hops_are_stable_and_actions_remain_separate(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "workspace"
+            (root / "supabase/migrations").mkdir(parents=True)
+            (root / "src/app/api/catalog").mkdir(parents=True)
+            (root / "package.json").write_text('{"dependencies":{"next":"15.0.0"}}')
+            migration = "supabase/migrations/001_catalog.sql"
+            (root / migration).write_text(
+                "CREATE TABLE public.prices (id int);\n"
+                "CREATE TABLE public.items (id int);\n"
+                "CREATE FUNCTION public.pricing() RETURNS SETOF int LANGUAGE SQL AS $$ SELECT id FROM public.prices; $$;\n"
+                "CREATE FUNCTION public.catalog() RETURNS SETOF int LANGUAGE SQL AS $$ SELECT id FROM public.items; $$;\n"
+            )
+            (root / "src/app/api/catalog/route.ts").write_text(
+                'export async function GET() { await db.rpc("pricing"); return db.rpc("catalog"); }\n'
+            )
+            (root / "src/app/actions.ts").write_text(
+                '"use server";\nexport async function lookup() { return db.rpc("catalog"); }\n'
+            )
+            self._init_git(root)
+            self._commit_all(root)
+            summary = Path(td) / "summary.md"
+            p = self._run_cli(["diff-impact", "--root", str(root), "--files", migration,
+                               "--no-cache", "--json", "--step-summary", str(summary)])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            result = json.loads(p.stdout)
+            route, = result["impacted_routes"]
+            action, = result["impacted_actions"]
+            hops = ["public.catalog()", "public.pricing()"]
+            self.assertEqual(route["via_rpcs"], hops)
+            self.assertEqual(action["via_rpc"], hops[0])
+            self.assertEqual([r["via_rpc"] for r in result["via_rpc_api_routes"]], hops)
+            self.assertRegex(summary.read_text(), r"`/api/catalog`.*via_rpc `public\.catalog\(\)`, `public\.pricing\(\)`")
+            self.assertIn("`src/app/actions.ts` · via_rpc `public.catalog()`", summary.read_text())
 
     def test_v23_swift_sqlite_const_design_catalog_health_and_step_summary(self) -> None:
         with tempfile.TemporaryDirectory() as td:
