@@ -114,6 +114,48 @@ class TestFleetRepoMap(unittest.TestCase):
             self.assertIn("**Manifest routes:** `2`", r.stdout)
             self.assertIn("**Migrations:** `2`", r.stdout)
 
+    def test_workspace_stack_and_api_prefix_parity_with_a_root_manifest(self):
+        for adapter, package in (("supabase", "web/monitor"), ("turso", "packages/web")):
+            with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "package.json").write_text('{"name":"root","private":true}')
+                for i in range(9):
+                    p = root / f"apps/other{i}"
+                    p.mkdir(parents=True)
+                    (p / "package.json").write_text("{}")
+                sub = root / package
+                sub.mkdir(parents=True)
+                deps = {"next": "15.0.0"}
+                if adapter == "turso":
+                    deps["drizzle-orm"] = "0.40.0"
+                else:
+                    (root / "supabase/migrations").mkdir(parents=True)
+                    (root / "supabase/migrations/001.sql").write_text("CREATE TABLE items (id int);")
+                (sub / "package.json").write_text(json.dumps({"dependencies": deps}))
+                (root / "docs").mkdir()
+                (root / "docs/package.json").write_text('{"dependencies":{"drizzle-orm":"1"}}')
+                for path in ("web/monitor/app/api/(internal)/status", "web/shop/src/app/api/cart",
+                             "apps/site/app/api/status/live", "apps/admin/src/app/api/accounts",
+                             "src/app/api/local", "app/api"):
+                    route = root / path / "route.ts"
+                    route.parent.mkdir(parents=True)
+                    route.write_text("export function GET() { return Response.json({}); }\n")
+                (root / "web/monitor/app/api/not-a-route.ts").write_text("export const x = 1;")
+                expected = {"/api": 1, "/api/accounts": 1, "/api/cart": 1, "/api/local": 1, "/api/status": 2}
+                for mode in ("structural", "full"):
+                    p = self._run("--root", str(root), "--json", "--mode", mode, "--no-cache")
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    snap = json.loads(p.stdout)
+                    self.assertIn("nextjs-" + adapter, snap["stacks"])
+                    section = snap[adapter]
+                    if mode == "structural":
+                        self.assertEqual(section["route_prefixes"], sorted(expected))
+                    else:
+                        self.assertEqual(section["api_route_files"], sum(expected.values()))
+                        self.assertEqual(dict(section["top_route_prefixes"]), expected)
+                        if adapter == "supabase":
+                            self.assertEqual(section["route_auth_map"]["api_route_count"], 6)
+
     def test_go_openapi_postgres_adapter(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "demo-go"
@@ -953,6 +995,35 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
                 rcr = self._run(*args_c)
                 self.assertEqual(rcr.returncode, 2, f"{sub} failed clean-room exit 2: {rcr.stderr}")
 
+
+    def test_workspace_delegation_invalidates_live_graph_on_ignored_lib_edit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "workspace"
+            cache = Path(td) / "cache"
+            cache.mkdir(mode=0o700)
+            route = root / "web/portal/app/api/monitor/route.ts"
+            handler = root / "web/portal/lib/monitor.ts"
+            route.parent.mkdir(parents=True)
+            handler.parent.mkdir()
+            route.write_text('import { monitor } from "../../../lib/monitor";\nexport const GET = monitor;\n')
+            handler.write_text("export function monitor(req: Request) { return verifyCronSecret(req); }\n")
+            (root / ".gitignore").write_text("web/portal/lib/\n")
+            subprocess.run(["git", "init", "-q", "-b", "fixture", str(root)], check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                            "commit", "-qm", "fixture"], cwd=root, check=True)
+
+            def read_route():
+                p = self._run("slice", route.relative_to(root).as_posix(), "--root", str(root),
+                              "--live", "--json", env_extra={"XDG_RUNTIME_DIR": str(cache)})
+                self.assertEqual(p.returncode, 0, p.stderr)
+                data = json.loads(p.stdout)
+                return data["routes"][0]["auth_class"], data["cache_hit"]
+
+            self.assertEqual(read_route(), ("cron-or-token", False))
+            self.assertEqual(read_route(), ("cron-or-token", True))
+            handler.write_text("export function monitor() { return Response.json({}); }\n")
+            self.assertEqual(read_route(), ("public-or-unclassified", False))
 
     def test_v2_r2_untracked_dir_invalidation_and_turso_structural_gt10_prefixes(self):
         """Astra P1-4 & P1-5 regressions: untracked dir edits invalidate live cache; Turso structural ignores frequency."""

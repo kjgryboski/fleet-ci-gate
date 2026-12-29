@@ -700,25 +700,47 @@ def _parse_workflows(root_res: Path, files: list[str]) -> list[dict]:
     return out
 
 
+WORKSPACE_ROOTS = ("apps/", "web/", "packages/", "libs/")
+NEXT_API_ROUTE_RE = re.compile(
+    r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?app/(api(?:/[^/]+)*)/route\.[cm]?[jt]sx?$"
+)
+
+
+def _next_route_prefixes(files: list[str]) -> collections.Counter[str]:
+    """Count route files per URL prefix, excluding workspace names and route groups."""
+    counts: collections.Counter[str] = collections.Counter()
+    for path in files:
+        match = NEXT_API_ROUTE_RE.match(path)
+        if match:
+            segments = [s for s in match[1].split("/") if not (s.startswith("(") and s.endswith(")"))]
+            counts["/" + "/".join(segments[:2])] += 1
+    return counts
+
+
 def _detect_stacks(root_res: Path, files: list[str]) -> list[str]:
     stacks: list[str] = []
     pj = _safe_read_json_rel(root_res, "package.json")
     pkg_objs: list[dict] = []
     if isinstance(pj, dict):
         pkg_objs.append(pj)
-    else:
-        # Support nested workspace monorepos (e.g. fork/package.json, facility/package.json, apps/*/package.json)
-        skip_top = frozenset({"node_modules", "vendor", "dist", "build", "archive", "archives", "docs", "test", "tests", "__fixtures__"})
-        nested_pjs = sorted(
-            f for f in files
-            if f.endswith("/package.json")
-            and 1 <= f.count("/") <= 2
-            and not any(seg.startswith(".") or seg in skip_top for seg in f.split("/")[:-1])
-        )[:8]
-        for npj in nested_pjs:
-            obj = _safe_read_json_rel(root_res, npj)
-            if isinstance(obj, dict):
-                pkg_objs.append(obj)
+    # A root manifest may only contain tooling. Also inspect conventional and
+    # declared workspaces, retaining the shallow fallback for rootless repos.
+    ws = pj.get("workspaces") if isinstance(pj, dict) else None
+    if isinstance(ws, dict):
+        ws = ws.get("packages")
+    patterns = [p.rstrip("/") for p in ws if isinstance(p, str)] if isinstance(ws, list) else []
+    skip = {"node_modules", "vendor", "dist", "build", "archive", "archives", "docs", "test", "tests", "__fixtures__"}
+    nested = sorted(
+        f for f in files
+        if f.endswith("/package.json") and 1 <= f.count("/") <= 2
+        and not any(seg.startswith(".") or seg in skip for seg in f.split("/")[:-1])
+        and (not isinstance(pj, dict) or f.startswith(WORKSPACE_ROOTS)
+             or any(fnmatch.fnmatchcase(f.rsplit("/", 1)[0], pat) for pat in patterns))
+    )
+    for npj in nested[:WORKSPACE_PKG_MAX_FILES]:
+        obj = _safe_read_json_rel(root_res, npj)
+        if isinstance(obj, dict):
+            pkg_objs.append(obj)
     deps: dict = {}
     for obj in pkg_objs:
         for k in ("dependencies", "devDependencies"):
@@ -878,13 +900,15 @@ def _verify_docs_index(root_res: Path, *, tracked_set: set[str] | None = None, i
 
 
 def _inspect_nextjs_supabase(root_res: Path, files: list[str], no_cache: bool) -> dict:
+    prefixes = _next_route_prefixes(files)
     info: dict = {
         "migration_count": sum(1 for f in files if f.startswith("supabase/migrations/") and f.endswith(".sql")),
-        "api_route_files": sum(1 for f in files if f.startswith(("src/app/api/", "app/api/")) and re.search(r"/route\.[cm]?[jt]sx?$", f)),
+        "api_route_files": sum(prefixes.values()),
+        "top_route_prefixes": sorted(prefixes.items(), key=lambda kv: (-kv[1], kv[0]))[:10],
     }
     ram = _find_sibling_tool("route-auth-map")
     if ram:
-        # Single `audit --json` call gives both counts and route prefixes.
+        # Authorization counts describe materialized files in a sparse checkout.
         use_nc = no_cache and _tool_supports_no_cache(ram)
         if no_cache and not use_nc:
             sys.stderr.write("fleet-repo-map: warning: skipping route-auth-map under --no-cache (missing --no-cache flag)\n")
@@ -913,11 +937,6 @@ def _inspect_nextjs_supabase(root_res: Path, files: list[str], no_cache: bool) -
                         "unclassified_count": sum(1 for e in items if e.get("auth_class") == "public-or-unclassified"),
                         "unguarded_method_count": sum(1 for e in items if e.get("has_unguarded_method")),
                     }
-                    pref: dict[str, int] = collections.Counter()
-                    for e in api_items:
-                        parts = [x for x in str(e.get("route", "")).split("/") if x]
-                        pref["/" + "/".join(parts[:2])] += 1
-                    info["top_route_prefixes"] = sorted(pref.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
             except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
                 pass
 
@@ -953,8 +972,9 @@ def _inspect_nextjs_supabase(root_res: Path, files: list[str], no_cache: bool) -
 
 
 def _inspect_nextjs_turso(root_res: Path, files: list[str]) -> dict:
+    prefixes = _next_route_prefixes(files)
     info: dict = {
-        "api_route_files": sum(1 for f in files if f.startswith(("src/app/api/", "app/api/")) and re.search(r"/route\.[cm]?[jt]sx?$", f)),
+        "api_route_files": sum(prefixes.values()),
         "db_files": sorted(f for f in files if f.startswith("src/db/") and f.endswith((".ts", ".sql", ".js", ".mjs")))[:12],
     }
     arm, err = _safe_read_text_rel(root_res, "src/lib/api-route-manifest.generated.ts")
@@ -962,11 +982,9 @@ def _inspect_nextjs_turso(root_res: Path, files: list[str]) -> dict:
         routes = re.findall(r"""['"](/api/[^'"]+)['"]""", arm)
         uniq = sorted(set(routes))
         info["manifest_routes"] = len(uniq)
-        pref: dict[str, int] = collections.Counter()
-        for rt in uniq:
-            parts = [x for x in rt.split("/") if x]
-            pref["/" + "/".join(parts[:2])] += 1
-        info["top_route_prefixes"] = sorted(pref.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+        if not prefixes:
+            prefixes.update("/".join(rt.split("/")[:3]) for rt in uniq)
+    info["top_route_prefixes"] = sorted(prefixes.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
     rmc, err = _safe_read_text_rel(root_res, "src/lib/runtime-migration-catalog.generated.ts")
     if not err and rmc:
         migs = set(re.findall(r"""['"]([0-9]{3,}_[^'"]+)['"]""", rmc))
@@ -1140,7 +1158,7 @@ def _inspect_python_swift_design(root_res: Path, files: list[str], stacks: list[
 # `slice` and `blast-radius` Subcommands.
 # ===========================================================================
 GRAPH_SCHEMA_VERSION = 1
-LIVE_CACHE_VERSION = 4
+LIVE_CACHE_VERSION = 5
 def _safe_int_env(key: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(key, "").strip()
     if not raw:
@@ -2090,13 +2108,13 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                     )
             if walk_failed:
                 return None
-        # Route-discovery clean-room & readability parity with `route-auth-map` over ("src", "app")
+        # Route-discovery clean-room & readability parity with `route-auth-map`
         # whenever the live cache entry involves route discovery (`graph` or `full` map mode).
         if kind == "graph" or mode == "full":
             route_prune = frozenset({"node_modules", ".next", ".git", "dist", "build", "__tests__", "__mocks__", "coverage", "e2e-fixtures"})
             route_code_exts = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
             route_test_re = re.compile(r"(?:^|/)(?:__tests__|__mocks__|e2e-fixtures)/|\.(?:test|spec|fixture)\.[cm]?[jt]sx?$")
-            fp_route_roots: list[str] = ["src", "app"]
+            fp_route_roots: list[str] = ["src", "app", "lib"]
             for mroot in ("web", "apps"):
                 mp = root_res / mroot
                 try:
@@ -2125,7 +2143,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                         continue
                     if not stat.S_ISDIR(sst.st_mode):
                         continue
-                    for leaf in ("src", "app"):
+                    for leaf in ("src", "app", "lib"):
                         if os.path.lexists(sp_sub / leaf):
                             fp_route_roots.append(f"{mroot}/{sname}/{leaf}")
             for rname in fp_route_roots:
@@ -2446,7 +2464,7 @@ def _classify_file_kind(rel: str) -> str:
         or rel.startswith(("src/db/migrations/", "drizzle/"))
     ) and rel.lower().endswith(".sql"):
         return "sql-migration"
-    if re.match(r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?app/api/", rel) and re.search(r"/route\.[cm]?[jt]sx?$", rel):
+    if NEXT_API_ROUTE_RE.match(rel):
         return "api-route"
     if rel.startswith(("src/app/", "app/", "src/components/", "components/", "apps/")) and rel.endswith((".tsx", ".jsx")):
         return "ui"
@@ -2729,7 +2747,7 @@ def _load_monorepo_ts_context(root_res: Path, mat_set: set[str], files_set: set[
         f for f in mat_set
         if f.endswith("/package.json")
         and f.count("/") == 2
-        and f.startswith(("packages/", "apps/", "libs/"))
+        and f.startswith(WORKSPACE_ROOTS)
         and not _match_cleanroom(f)
     )
     truncated_workspace_pkgs = max(0, len(pkg_jsons) - WORKSPACE_PKG_MAX_FILES)
@@ -8091,14 +8109,7 @@ def collect_snapshot(
     if "nextjs-supabase" in stacks:
         if mode == "structural":
             # Zero-churn structural surface: route prefix names, migrations/catalog presence (no volatile counts)
-            route_files = [f for f in files if f.startswith(("src/app/api/", "app/api/")) and re.search(r"/route\.[cm]?[jt]sx?$", f)]
-            sb_prefs: set[str] = set()
-            for rf in route_files:
-                rel_api = re.sub(r"^(?:src/)?app/", "", rf)
-                dir_only = re.sub(r"/route\.[cm]?[jt]sx?$", "", rel_api)
-                segs = [p for p in dir_only.split("/") if p]
-                sb_prefs.add("/" + "/".join(segs[:2]) if segs else "/api")
-            prefixes = sorted(sb_prefs)
+            prefixes = sorted(_next_route_prefixes(files))
             catalogs = [c for c in SUPABASE_KNOWN_CATALOGS if c in files]
             snap["supabase"] = {
                 "has_migrations": any(f.startswith("supabase/migrations/") and f.endswith(".sql") for f in files),
@@ -8109,15 +8120,8 @@ def collect_snapshot(
             snap["supabase"] = _inspect_nextjs_supabase(root_res, files, no_cache=no_cache)
     if "nextjs-turso" in stacks:
         if mode == "structural":
-            t_routes = [f for f in files if f.startswith(("src/app/api/", "app/api/")) and re.search(r"/route\.[cm]?[jt]sx?$", f)]
-            t_prefs: set[str] = set()
-            for rf in t_routes:
-                rel_api = re.sub(r"^(?:src/)?app/", "", rf)
-                dir_only = re.sub(r"/route\.[cm]?[jt]sx?$", "", rel_api)
-                segs = [p for p in dir_only.split("/") if p]
-                t_prefs.add("/" + "/".join(segs[:2]) if segs else "/api")
             snap["turso"] = {
-                "route_prefixes": sorted(t_prefs)[:24],
+                "route_prefixes": sorted(_next_route_prefixes(files))[:24],
                 "has_migrations": any("migrations/" in f and f.endswith(".sql") for f in files),
                 "has_manifest": any("api-route-manifest" in f for f in files),
                 "db_dir_present": any(f.startswith(("src/db/", "db/")) for f in files),
