@@ -4736,8 +4736,8 @@ _RUST_TOKEN = re.compile(r'r(?P<hash>#{0,32})"(?P<raw>.*?)"(?P=hash)|"(?P<string
 
 
 def _api_path_ref(value: str) -> str | None:
-    value = re.sub(r"^(?:\*|https?://[^/]+)", "", value).split("?", 1)[0].split("#", 1)[0]
-    value = re.sub(r"%(?:\[\d+\])?[+0-9.]*[sdvxq]|\{[^}/]*\}", "*", value).rstrip("/")
+    value = re.sub(r"%(?:\[\d+\])?[+0-9.]*[sdvxq]|\{[^}/]*\}", "*", value)
+    value = re.sub(r"^(?:\*|https?://[^/]+)", "", value).split("?", 1)[0].split("#", 1)[0].rstrip("/")
     if _API_LITERAL.fullmatch(value) and not _match_cleanroom(value):
         return value
     return None
@@ -4923,7 +4923,8 @@ def _surface_routes(rel, source, rows, tools=()):
             "method_auth": info, "auth_class": next(c for c in (
                 "local-ipc", "session-rbac", "cron-or-token", "public-explicit", "public-or-unclassified"
             ) if c in classes),
-            "has_unguarded_method": 0 < len(unguarded) < len(info), "unguarded_methods": unguarded,
+            "has_unguarded_method": 0 < len(unguarded) < len(info),
+            "unguarded_methods": unguarded if len(info) >= 2 else [],
             "auth_guards": [], "uses_service_role": False, "rpcs": [], "tables": [],
         }
 
@@ -5981,16 +5982,22 @@ def _extract_duckdb_tables_and_views(root: Path, files: set[str], cg: dict) -> t
         else:
             views[key] = node
             refs[key] = targets
-    for key, targets in refs.items():
+    # Visit each referencing view once in key order, regardless of SQL file
+    # order. A view can itself be the source of another view.
+    for key in sorted(refs):
+        targets = refs[key]
         views[key]["referenced_tables"] = sorted(targets & tables.keys())
         views[key]["referenced_views"] = sorted((targets - {key}) & views.keys())
         for target in views[key]["referenced_tables"]:
             tables[target].setdefault("referenced_by_views", []).append(key)
+        for target in views[key]["referenced_views"]:
+            views[target].setdefault("referenced_by_views", []).append(key)
     for rel, info in sorted(cg["ts_sym_info"].items()):
-        for ref in info.get("sql_refs", ()):
-            name = "duckdb." + ref.removeprefix("main.").removeprefix("duckdb.")
-            if name in views:
-                views[name].setdefault("service_files", []).append(rel)
+        # main.v, duckdb.v and v can occur in the same service.
+        names = {"duckdb." + ref.removeprefix("main.").removeprefix("duckdb.")
+                 for ref in info.get("sql_refs", ())}
+        for name in names & views.keys():
+            views[name].setdefault("service_files", []).append(rel)
     return tables, views
 
 
@@ -6531,6 +6538,11 @@ GO_SQL_TBL_RE = re.compile(
 GO_SQL_RPC_RE = re.compile(
     r"(?<![A-Za-z0-9_.])(?:(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?\.)?\"?([a-z_][a-z0-9_]{2,})\"?)\s*\(",
 )
+
+
+def _service_sql_skip_files(routes: list[dict]) -> set[str]:
+    """Keep handler SQL scoped to the route on both cold and incremental scans."""
+    return {r["file"] for r in routes if r.get("file") and r.get("source") not in ("openapi", "go-chi")}
 
 
 def _extract_service_and_go_sql_refs(
@@ -7843,18 +7855,13 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
     )
 
     # Extract service-layer & Go SQL refs + propagate 1..3 hops transitively to API routes/actions
-    next_route_files = {
-        it.get("file", "")
-        for it in routes_items
-        if it.get("source") not in ("openapi", "go-chi") and it.get("file")
-    }
     svc_file_tables, svc_file_rpcs = _extract_service_and_go_sql_refs(
         root_res,
         set(materialized_files),
         cg["lang"],
         active_sql_tables,
         active_sql_funcs,
-        next_route_files,
+        _service_sql_skip_files(routes_items),
         ts_sym_info=cg.get("ts_sym_info"),
     )
     # Stream definitions and queries can share a file. The ordinary service
@@ -8447,9 +8454,9 @@ def _patch_sql(
     if not candidates and not refreshed:
         return True
     _load_section("_40_services")
-    skip = {r["file"] for r in routes if r.get("source") not in ("go-chi", "openapi") and r.get("kind") not in ("http-route", "mcp-tool")}
     services = _extract_service_and_go_sql_refs(
-        root, candidates & files, cg["lang"], tables, rpcs, skip, ts_sym_info=cg["ts_sym_info"],
+        root, candidates & files, cg["lang"], tables, rpcs, _service_sql_skip_files(routes),
+        ts_sym_info=cg["ts_sym_info"],
     )
     changed = set(refreshed)
     for f in candidates:
@@ -9045,6 +9052,11 @@ def _sql_rpc_base_name(key: str) -> str:
 def _sql_rpc_schema_name(key: str) -> str:
     """Strip `(args)` signature keeping schema: `public.get_orders(uuid)` -> `public.get_orders`."""
     return key.split("(", 1)[0].strip().lower()
+
+
+def _rls_disabled(table: dict) -> bool:
+    """Apply the PostgreSQL RLS check only to dialects that support it."""
+    return table.get("dialect") not in ("sqlite", "duckdb") and not table.get("rls_enabled")
 
 
 def _build_sql_ref_index(sql_tables: dict, sql_rpcs: dict) -> dict:
@@ -9985,7 +9997,7 @@ def _query_diff_impact(
         tv = sql_tables.get(tk)
         if not tv:
             continue
-        if not tv.get("rls_enabled") and tv.get("dialect") != "sqlite":
+        if _rls_disabled(tv):
             risk_flags.add("rls_disabled_table")
         for rc in tv.get("route_callers", []) + tv.get("transitive_route_callers", []) + tv.get("rpc_route_callers", []):
             _add_route(rc)
@@ -10684,7 +10696,7 @@ def _classify_protected_labels(
                 labels.add(lbl)
     for tk, tv in tables.items():
         if isinstance(tv, dict) and "rls_enabled" in tv and not tv.get("ambiguous") and not tv.get("note"):
-            if not tv.get("rls_enabled") and tv.get("dialect") != "sqlite":
+            if _rls_disabled(tv):
                 labels.add("rls_disabled")
         for lbl, rx in PROTECTED_LABEL_RULES:
             if rx.search(tk):
@@ -11030,7 +11042,7 @@ def _risk_exposure(nd, f_routes, tables, rpcs, ref_index):
 
     rls_off = sum(
         1 for t in f_tables
-        if (tv := tables.get(t)) and not tv.get("rls_enabled") and tv.get("dialect") != "sqlite"
+        if (tv := tables.get(t)) and _rls_disabled(tv)
     )
     sec_def = sum(
         1 for r in f_rpcs

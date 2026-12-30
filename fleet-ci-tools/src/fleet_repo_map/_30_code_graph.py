@@ -1813,8 +1813,8 @@ _RUST_TOKEN = re.compile(r'r(?P<hash>#{0,32})"(?P<raw>.*?)"(?P=hash)|"(?P<string
 
 
 def _api_path_ref(value: str) -> str | None:
-    value = re.sub(r"^(?:\*|https?://[^/]+)", "", value).split("?", 1)[0].split("#", 1)[0]
-    value = re.sub(r"%(?:\[\d+\])?[+0-9.]*[sdvxq]|\{[^}/]*\}", "*", value).rstrip("/")
+    value = re.sub(r"%(?:\[\d+\])?[+0-9.]*[sdvxq]|\{[^}/]*\}", "*", value)
+    value = re.sub(r"^(?:\*|https?://[^/]+)", "", value).split("?", 1)[0].split("#", 1)[0].rstrip("/")
     if _API_LITERAL.fullmatch(value) and not _match_cleanroom(value):
         return value
     return None
@@ -2000,7 +2000,8 @@ def _surface_routes(rel, source, rows, tools=()):
             "method_auth": info, "auth_class": next(c for c in (
                 "local-ipc", "session-rbac", "cron-or-token", "public-explicit", "public-or-unclassified"
             ) if c in classes),
-            "has_unguarded_method": 0 < len(unguarded) < len(info), "unguarded_methods": unguarded,
+            "has_unguarded_method": 0 < len(unguarded) < len(info),
+            "unguarded_methods": unguarded if len(info) >= 2 else [],
             "auth_guards": [], "uses_service_role": False, "rpcs": [], "tables": [],
         }
 

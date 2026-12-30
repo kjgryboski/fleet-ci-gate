@@ -76,6 +76,7 @@ SERVICE_ROLE_CLIENTS = (
     "createFinancialServiceRoleClient",
     "createVaultServiceRoleClient",
     "createEmailServiceRoleClient",
+    "createServiceClient",
     "getServiceClient",
     "supabaseAdmin",
 )
@@ -104,6 +105,7 @@ REQUIRED_ENTRY_KEYS = (
 )
 
 DEFAULT_COMBINED_MAX_BYTES = 50 * 1024 * 1024
+MAX_AST_BYTES = 16 << 20
 STALE_TMP_AGE_S = 300
 
 
@@ -249,12 +251,19 @@ def _read_regular_nonblock(path: Path, *, dir_fd: int | None = None) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, f"not a regular file: {path}")
+        if st.st_size > MAX_AST_BYTES:
+            raise OSError(errno.EFBIG, f"source exceeds 16 MiB: {path}")
         chunks: list[bytes] = []
-        while True:
-            buf = os.read(fd, 65536)
+        remaining = MAX_AST_BYTES
+        while remaining:
+            buf = os.read(fd, min(65536, remaining))
             if not buf:
                 break
             chunks.append(buf)
+            remaining -= len(buf)
+        # Never analyze a truncated prefix of a file that grew during the read.
+        if not remaining and os.fstat(fd).st_size > MAX_AST_BYTES:
+            raise OSError(errno.EFBIG, f"source exceeds 16 MiB: {path}")
         return b"".join(chunks).decode("utf-8", errors="replace")
     finally:
         os.close(fd)
@@ -543,7 +552,13 @@ function analyze({rel, src, pages, route}) {
     const configs = [], callbacks = [], clients = new Set(), origin = new Set(), visited = new Set();
     const annotations = directives(binding.st);
     const guard = (n, g) => { if (!guards.has(g)) guards.set(g, n.pos); };
-    const mark = s => marks.add(s);
+    let clientDepth = 0;
+    function mark(s) {
+      // A local database factory can read the cookie jar to initialize a
+      // client. Keep explicit auth calls in its body, but not cookie hints.
+      if (clientDepth && (s === 'cookie' || s === 'sessionLookup')) return;
+      marks.add(s);
+    }
     function reference(b, use, n) {
       if (b.spec && b.sym && use) {
         const sym = [b.sym, ...b.path].join('.');
@@ -647,7 +662,7 @@ function analyze({rel, src, pages, route}) {
         if (settings.origin.includes(name)) origin.add(name);
         if (settings.clients.includes(name)) clients.add(name);
         if (/^(?:rateLimit|rateLimitedResponse|withRateLimit|withRateLimitUnavailable|checkRateBudget|rateBudgetRefusal)$/.test(name)) mark('rate');
-        if (name === 'requirePermission' && lit(n.arguments[1])) guard(n, 'requirePermission:' + lit(n.arguments[1]));
+        if (name === 'requirePermission' && lit(n.arguments[1])) mark('requirePermission:' + lit(n.arguments[1]));
         if (name === 'projectOptionsRoute' || name === 'projectMethodNotAllowedRoute') guard(n, name);
         if (name === 'cookies') mark('cookie');
         if (name === 'verifyAuthenticationResponse') guard(n, 'passkeyVerify');
@@ -658,7 +673,11 @@ function analyze({rel, src, pages, route}) {
       const op = key || name;
       if (key && ts.isIdentifier(base) && lookup(base)?.param) mark('calls:' + key);
       if (key === 'setHeader' && lit(n.arguments[0])?.toLowerCase() === 'set-cookie') mark('issueCookie');
-      if (key === 'get' && member(base) === 'headers' && lit(n.arguments[0])?.toLowerCase() === 'cookie') mark('cookie');
+      if (key === 'get' && member(base) === 'headers') {
+        const header = lit(n.arguments[0])?.toLowerCase();
+        if (header === 'cookie') mark('cookie');
+        if (header === 'authorization') mark('authorization');
+      }
       if (key === 'select') {
         const query = strip(base);
         if (ts.isCallExpression(query) && member(query.expression) === 'from' &&
@@ -666,10 +685,14 @@ function analyze({rel, src, pages, route}) {
       }
       if (op === 'fetch' || /^(?:axios|request)$/.test(name) || /^(?:axios|http|https)$/.test(prop(base))) mark('outbound');
       if (/^create(?:Client|.*Supabase|.*ServiceRoleClient)|^getServiceClient$/.test(op)) mark('db');
-      if (/^timingSafe(?:Hex)?Equal$/.test(op)) mark('timing');
+      if (/^timingSafe(?:Hex)?Equal$/.test(op) && n.arguments.length === 2) {
+        mark('timing');
+        if (op === 'timingSafeEqual' && (b.free === op || /^(?:node:)?crypto$/.test(b.spec)))
+          mark('tokenComparison');
+      }
       if (/^(?:createHmac|createHash|computePostbackSignature)$/.test(op)) mark('hash');
       if (op === 'createHmac') mark('hmac');
-      if (op === 'jwtVerify') mark('signed');
+      if (op === 'jwtVerify' || op === 'verifyToken' && b.spec?.startsWith('@clerk/')) mark('signed');
       if (key === 'verifyIdToken' && field(n.arguments[0], 'idToken') && field(n.arguments[0], 'audience'))
         mark('signed');
       if (op === 'verify' && (member(base) === 'subtle' || /^(?:crypto|dkim|jwt)$/i.test(prop(base))) ||
@@ -696,6 +719,8 @@ function analyze({rel, src, pages, route}) {
       }
       // Configurable middleware can contain mutually exclusive auth implementations.
       // Analyze its configuration and supplied callback, never all those implementations.
+      const factory = settings.clients.includes(name) || settings.clients.includes(prop(b.node?.name));
+      if (factory) clientDepth++;
       if (!settings.origin.includes(name) && !/^(?:defineApiRoute|withRateLimit|withErrorHandler|declareRoute)$/.test(name)) {
         reference(b, selection ? 'handler' : 'call', ex);
       }
@@ -718,6 +743,7 @@ function analyze({rel, src, pages, route}) {
         const callback = ts.isFunctionLike(strip(a)) || /^(with|define|wrap|compose|handle)/.test(name);
         walk(a, callback ? 'handler' : undefined);
       }
+      if (factory) clientDepth--;
     }
     function walk(node, use) {
       const n = strip(node);
@@ -734,8 +760,11 @@ function analyze({rel, src, pages, route}) {
           if (st.pos >= binding.st.pos && st.end <= binding.st.end) {
             for (const annotation of directives(st)) annotations.add(annotation);
           }
-          if (walk(st)) return true;
+          const completion = walk(st);
+          if (completion) return completion;
         }
+      } else if (ts.isBreakStatement(n) && !n.label) {
+        return 'break';
       } else if (ts.isReturnStatement(n) || ts.isThrowStatement(n)) {
         walk(n.expression, ts.isFunctionLike(n.expression || n) ? 'handler' : undefined);
         return true;
@@ -747,7 +776,9 @@ function analyze({rel, src, pages, route}) {
         const result = method && test ? test(method) : undefined;
         const yes = result !== false && walk(n.thenStatement || n.whenTrue);
         const no = result !== true && walk(n.elseStatement || n.whenFalse);
-        return result === true ? yes : result === false ? no : yes && no;
+        if (result === true) return yes;
+        if (result === false) return no;
+        if (yes && no) return yes === 'break' || no === 'break' ? 'break' : true;
       } else if (pages && ts.isSwitchStatement(n) && member(n.expression) === 'method') {
         const blocks = n.caseBlock.clauses;
         let active = !method;
@@ -757,8 +788,13 @@ function analyze({rel, src, pages, route}) {
           if (verb === method) active = true;
           if (!active) continue;
           for (const s of c.statements) {
-            if (ts.isBreakStatement(s)) { active = !method; break; }
-            if (walk(s) && method) return true;
+            const completion = walk(s);
+            if (!completion) continue;
+            // Discover all cases on the first pass. On the method pass a
+            // break exits this switch, whereas a return exits the handler.
+            if (!method) break;
+            if (completion === 'break') return;
+            return completion;
           }
         }
       } else if (ts.isStringLiteralLike(n)) {
@@ -785,6 +821,7 @@ function analyze({rel, src, pages, route}) {
         if (key === 'workerId') mark('workerIdentity');
         if (key === 'env' || key && member(n.expression) === 'env') mark('env');
         if (key && /SECRET|TOKEN|WEBHOOK/.test(key)) mark('secret');
+        if (key === 'authorization' || key === 'authorizationHeader') mark('authorization');
         if (key === 'cookie' || key === 'cookies' && derives(n.expression, 'request')) mark('cookie');
         if (prop(n) === 'supabaseAdmin') clients.add('supabaseAdmin');
         const b = resolve({node:n});
@@ -936,18 +973,35 @@ class _Inventory:
             return False
 
 
-def _context(root: Path, paths: set[str], configs: set[str], errors: list[dict]) -> dict:
+def _ancestor_tsconfigs(root: Path, paths: set[str], errors: list[dict]) -> set[str]:
+    """Include relative extends targets without walking any sibling subtrees."""
+    configs: set[str] = set()
+    for directory in sorted({parent for rel in paths for parent in Path(rel).parents}):
+        try:
+            with os.scandir(root / directory) as entries:
+                for entry in entries:
+                    if not entry.name.startswith("tsconfig") or not entry.name.endswith(".json"):
+                        continue
+                    rel = (directory / entry.name).as_posix()
+                    if _match_cleanroom(rel):
+                        continue
+                    _check_path_cleanroom(entry.path, "tsconfig")
+                    if len(configs) >= _shared().TSCONFIG_MAX_FILES:
+                        errors.append({"file": "tsconfig.json", "error": "tsconfig discovery exceeded file cap"})
+                        return set()
+                    configs.add(rel)
+        except OSError as exc:
+            errors.append({"file": directory.as_posix(), "error": str(exc)})
+    return configs
+
+
+def _context(root: Path, paths: set[str], configs: set[str] | None, errors: list[dict]) -> dict:
     shared = _shared()
-    # The bounded path uses exactly the ancestors of its requested files. There
-    # is no directory walk or evaluation of tsconfig plugins or package scripts.
-    if not configs:
-        for parent in {p.parent for p in map(Path, paths)}:
-            for directory in (parent, *parent.parents):
-                for name in ("tsconfig.json", "tsconfig.base.json"):
-                    rel = (directory / name).as_posix()
-                    if not _match_cleanroom(rel) and os.path.lexists(root / rel):
-                        configs.add(rel)
+    if configs is None:
+        configs = _ancestor_tsconfigs(root, paths, errors)
     ctx = shared._load_monorepo_ts_context(root, configs, paths)
+    if ctx["truncated_tsconfigs"]:
+        errors.append({"file": "tsconfig.json", "error": "tsconfig parsing exceeded file cap"})
     for err in ctx["tsconfig_errors"]:
         errors.append({"file": "tsconfig.json", "error": err})
     return ctx
@@ -957,10 +1011,10 @@ def _batches(files: list[dict], errors: list[dict]):
     batch, size = [], 2
     for item in files:
         packed = json.dumps(item, ensure_ascii=True, separators=(",", ":"))
-        if len(packed) + 2 > 16 << 20:
+        if len(packed) + 2 > MAX_AST_BYTES:
             errors.append({"file": item["rel"], "error": "AST input exceeds 16 MiB"})
             continue
-        if batch and (len(batch) >= 800 or size + len(packed) + 1 > 16 << 20):
+        if batch and (len(batch) >= 800 or size + len(packed) + 1 > MAX_AST_BYTES):
             yield batch
             batch, size = [], 2
         batch.append((item["rel"], packed))
@@ -1043,7 +1097,11 @@ def _parse_modules(root, sources, requested, inventory, ctx, runtime, errors):
             errors.append({"file": "typescript", "error": str(exc)})
             proc.kill()
         finally:
-            proc.stdin.close()
+            try:
+                proc.stdin.close()
+            except OSError as exc:
+                if not errors:
+                    errors.append({"file": "typescript", "error": str(exc)})
             if proc.wait() and not errors:
                 errors.append({"file": "typescript", "error": "AST runner failed"})
     return records, targets
@@ -1054,11 +1112,9 @@ def _method_facts(rel, method, initial, records, targets, route_url):
     guards, configs, marks, clients = [], [], set(), set()
     origin, rpcs, tables, delegates, route_targets = set(), set(), set(), set(), set()
     reachable = collections.defaultdict(set)
-    # Only pair cookie and verification evidence along a common call chain.
-    # For example, a DB client's cookie store and a rate limiter's HMAC in
-    # separate imports do not amount to a validated session.
-    session_checks = {"timing", "hmac", "signed", "sessionLookup"}
-    cookie_checked = False
+    # A caller can pass a cookie to its verifier. A caller's verification
+    # operations must never travel down to a callee that reads a cookie.
+    cookie_checked = token_checked = False
     queue = collections.deque([(rel, initial, True, set())])
     for depth in range(3):
         following = collections.deque()
@@ -1066,8 +1122,13 @@ def _method_facts(rel, method, initial, records, targets, route_url):
             file, facts, direct, inherited = queue.popleft()
             guards.extend(facts.get("guards", ()))
             local = set(facts.get("marks", ()))
-            chain = inherited | local.intersection(session_checks | {"cookie", "workerIdentity"})
-            cookie_checked |= "cookie" in chain and not chain.isdisjoint(session_checks)
+            chain = inherited | (local & {"cookie", "workerIdentity"})
+            digest_checked = "timing" in local and bool(local & {"hmac", "hash"})
+            if "cookie" in chain and "clientFactory" not in chain:
+                cookie_checked |= digest_checked or bool(local & {"signed", "sessionLookup"})
+            # A session handler may also compare non-credential digests (e.g.
+            # device IDs). Only a check with its own token evidence outranks it.
+            token_checked |= "timing" in local and bool(local & {"hmac", "secret", "authorization"})
             if depth == 2 and ("rejectsInvalidToken" in local or
                                "rejectsInvalidRequest" in local and "workerIdentity" in chain):
                 guards.append("enforcedTokenCheck")
@@ -1109,7 +1170,10 @@ def _method_facts(rel, method, initial, records, targets, route_url):
                     reach = reachable[stem]
                     reach.update(s for s, _, _ in data.get("refs", ()) if not _match_cleanroom(s))
                     reach.update(s[7:] for s in data.get("marks", ()) if s.startswith("import:") and not _match_cleanroom(s))
-                following.append((target, data, direct and delegate, chain))
+                # Database setup is still scanned for explicit auth primitives
+                # and SQL. Its ambient cookies cannot verify a session.
+                factory = sym.rsplit(".", 1)[-1] in SESSION_CLIENTS + SERVICE_ROLE_CLIENTS
+                following.append((target, data, direct and delegate, chain | {"clientFactory"} if factory else chain))
         queue = following
 
     rate = "rate" in marks
@@ -1121,12 +1185,19 @@ def _method_facts(rel, method, initial, records, targets, route_url):
             clients.add("createClientTyped(via defineApiRoute)")
         rate |= bool(config.get("rateLimit") or config.get("rateBudget"))
     guards.extend(_guards_from_define_specs(configs))
+    has_session = any(_classify_guards([g]) == "session-rbac" for g in guards)
+    comparison = "tokenComparison" in marks or ("timing" in marks and bool(marks & {"hash", "secret"}))
     # A password login verifies the passphrase before issuing its first signed
     # session cookie. Issuance alone, or computing a plain hash, is not a guard.
     if cookie_checked or {"issueCookie", "timing", "hmac"} <= marks:
         guards.append("cookieSessionVerify")
-    elif "signed" in marks or "bearer" in marks or ("timing" in marks and marks.intersection({"hash", "secret"})):
+        has_session = True
+    elif token_checked or marks & {"signed", "bearer"} or (comparison and not has_session):
         guards.append("hmacOrSecretVerify")
+    # Permission names annotate an independently established session. Calling
+    # a function with this name alone says nothing about its implementation.
+    if has_session:
+        guards.extend(sorted(m for m in marks if m.startswith("requirePermission:")))
     if not guards:
         for directive in ("route-auth:public", "audit-coverage:exempt"):
             if directive in initial.get("annotations", ()):
@@ -1268,7 +1339,7 @@ def _analyze(root, sources, requested, errors, runtime, allowed=None, configs=No
     if not requested:
         return []
     inventory = _Inventory(root, sources, allowed, errors)
-    ctx = _context(root, set(requested), configs or set(), errors) if root is not None else {
+    ctx = _context(root, set(requested), configs, errors) if root is not None else {
         "ordered_dirs": [], "by_dir": {"": [("@/*", ["src/*", "*"])]}
     }
     modules, targets = _parse_modules(root, sources, requested, inventory, ctx, runtime, errors)
@@ -1645,7 +1716,8 @@ def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list
 
 def _fingerprint(root: Path, git_head: str, candidates: list[tuple[str, Path, bool]]) -> tuple[str, list[dict]]:
     h = hashlib.sha256()
-    h.update(f"v{CACHE_VERSION}|{git_head}\n".encode("utf-8"))
+    # Invalidate pre-review V3 classifications without changing the cache format.
+    h.update(f"v{CACHE_VERSION}|scoped-verifiers|{git_head}\n".encode("utf-8"))
     errs: list[dict] = []
     for rel, fp, is_api in candidates:
         try:

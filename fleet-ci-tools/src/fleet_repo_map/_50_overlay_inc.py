@@ -417,9 +417,9 @@ def _patch_sql(
     if not candidates and not refreshed:
         return True
     _load_section("_40_services")
-    skip = {r["file"] for r in routes if r.get("source") not in ("go-chi", "openapi") and r.get("kind") not in ("http-route", "mcp-tool")}
     services = _extract_service_and_go_sql_refs(
-        root, candidates & files, cg["lang"], tables, rpcs, skip, ts_sym_info=cg["ts_sym_info"],
+        root, candidates & files, cg["lang"], tables, rpcs, _service_sql_skip_files(routes),
+        ts_sym_info=cg["ts_sym_info"],
     )
     changed = set(refreshed)
     for f in candidates:

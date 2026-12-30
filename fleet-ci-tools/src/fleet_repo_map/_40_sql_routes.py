@@ -358,16 +358,22 @@ def _extract_duckdb_tables_and_views(root: Path, files: set[str], cg: dict) -> t
         else:
             views[key] = node
             refs[key] = targets
-    for key, targets in refs.items():
+    # Visit each referencing view once in key order, regardless of SQL file
+    # order. A view can itself be the source of another view.
+    for key in sorted(refs):
+        targets = refs[key]
         views[key]["referenced_tables"] = sorted(targets & tables.keys())
         views[key]["referenced_views"] = sorted((targets - {key}) & views.keys())
         for target in views[key]["referenced_tables"]:
             tables[target].setdefault("referenced_by_views", []).append(key)
+        for target in views[key]["referenced_views"]:
+            views[target].setdefault("referenced_by_views", []).append(key)
     for rel, info in sorted(cg["ts_sym_info"].items()):
-        for ref in info.get("sql_refs", ()):
-            name = "duckdb." + ref.removeprefix("main.").removeprefix("duckdb.")
-            if name in views:
-                views[name].setdefault("service_files", []).append(rel)
+        # main.v, duckdb.v and v can occur in the same service.
+        names = {"duckdb." + ref.removeprefix("main.").removeprefix("duckdb.")
+                 for ref in info.get("sql_refs", ())}
+        for name in names & views.keys():
+            views[name].setdefault("service_files", []).append(rel)
     return tables, views
 
 
@@ -909,6 +915,11 @@ GO_SQL_TBL_RE = re.compile(
 GO_SQL_RPC_RE = re.compile(
     r"(?<![A-Za-z0-9_.])(?:(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?\.)?\"?([a-z_][a-z0-9_]{2,})\"?)\s*\(",
 )
+
+
+def _service_sql_skip_files(routes: list[dict]) -> set[str]:
+    """Keep handler SQL scoped to the route on both cold and incremental scans."""
+    return {r["file"] for r in routes if r.get("file") and r.get("source") not in ("openapi", "go-chi")}
 
 
 def _extract_service_and_go_sql_refs(
@@ -2224,18 +2235,13 @@ def _build_cold_graph(
     )
 
     # Extract service-layer & Go SQL refs + propagate 1..3 hops transitively to API routes/actions
-    next_route_files = {
-        it.get("file", "")
-        for it in routes_items
-        if it.get("source") not in ("openapi", "go-chi") and it.get("file")
-    }
     svc_file_tables, svc_file_rpcs = _extract_service_and_go_sql_refs(
         root_res,
         set(materialized_files),
         cg["lang"],
         active_sql_tables,
         active_sql_funcs,
-        next_route_files,
+        _service_sql_skip_files(routes_items),
         ts_sym_info=cg.get("ts_sym_info"),
     )
     # Stream definitions and queries can share a file. The ordinary service

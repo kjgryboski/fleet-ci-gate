@@ -1,13 +1,16 @@
 """End-to-end contracts for the V3 AST, checked resolution and conservative fallback."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 TOOL = Path(__file__).resolve().parents[1] / "bin" / "route-auth-map"
 UNKNOWN = "public-or-unclassified"
@@ -91,6 +94,55 @@ class RouteAstTests(unittest.TestCase):
         self.assertEqual(self.scan(rel)["/api/entry"]["auth_class"], SESSION)
         self.assertEqual(self.scan()["/api/entry"]["auth_class"], SESSION)
 
+    def test_bounded_scan_resolves_ancestor_tsconfig_extends(self):
+        self.write("apps/web/tsconfig.json", '{"extends":"./tsconfig.paths.json"}')
+        self.write("apps/web/tsconfig.paths.json",
+                   '{"compilerOptions":{"paths":{"@auth/*":["./src/shared/*"]}}}')
+        self.write("apps/web/src/shared/session.ts", "export const gate = () => db.auth.getUser();")
+        path = self.write("apps/web/src/app/api/private/route.ts", """
+            import {gate} from "@auth/session";
+            export const GET = () => gate();
+            export const DELETE = () => destroy();
+        """)
+        full = self.scan()
+        self.assertEqual(full["/api/private"]["unguarded_methods"], ["DELETE"])
+        self.assertEqual(self.scan(path), full)
+
+    def test_config_budget_counts_only_ancestors_and_reports_truncation(self):
+        path = self.route("records", "export const GET = () => db.auth.getUser();")
+        self.env["FLEET_REPO_MAP_TSCONFIG_MAX_FILES"] = "1"
+        self.write("tsconfig.json", "{}")
+        self.write("src/unrelated/tsconfig.extra.json", "{}")
+        self.assertEqual(self.scan(path)["/api/records"]["auth_class"], SESSION)
+        self.write("tsconfig.paths.json", "{}")
+        raw = subprocess.check_output(
+            [sys.executable, str(TOOL), "analyze-files", "--files-from", "-", "--root", self.root, "--json"],
+            input=os.fsencode(path) + b"\0", cwd=self.root, env=self.env, timeout=20)
+        result = json.loads(raw)
+        self.assertTrue(result["incomplete"])
+        self.assertIn("tsconfig discovery exceeded file cap", result["read_errors"][0]["error"])
+
+    def test_reject_oversize_source_before_reading_it(self):
+        source = self.root / self.route("big", "export const POST = () => save();")
+        with source.open("ab") as handle:
+            handle.truncate((16 << 20) + 1)
+        analyzer = runpy.run_path(str(TOOL))
+        with mock.patch("os.read", side_effect=AssertionError("oversized source read")):
+            with self.assertRaises(OSError) as err:
+                analyzer["_read_regular_nonblock"](source)
+        self.assertEqual(err.exception.errno, errno.EFBIG)
+
+    def test_runner_preserves_parse_error_when_stdin_close_fails(self):
+        analyzer = runpy.run_path(str(TOOL))
+        errors = []
+        with mock.patch("subprocess.Popen") as popen:
+            proc = popen.return_value.__enter__.return_value
+            proc.stdin.write.side_effect = BrokenPipeError("parser quit")
+            proc.stdin.close.side_effect = BrokenPipeError("broken pipe on close")
+            analyzer["_parse_modules"](self.root, {}, {}, None, {}, ("node", "ts"), errors)
+            proc.wait.assert_called_once()
+        self.assertEqual(errors, [{"file": "typescript", "error": "parser quit"}])
+
     def test_two_hop_wrapper_and_missing_or_private_exports(self):
         self.write("apps/site/tsconfig.json", '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}')
         self.write("apps/site/src/lib/access.ts", """
@@ -171,6 +223,193 @@ class RouteAstTests(unittest.TestCase):
         row = self.scan()["/api/sessions"]
         self.assertEqual(row["method_auth"]["GET"]["auth_class"], SESSION)
         self.assertEqual(row["unguarded_methods"], ["DELETE"])
+
+    def client_factory(self):
+        self.write("src/lib/db.ts", """
+            export async function createServerSupabase() {
+                const store = await cookies();
+                return createClient({store});
+            }
+        """)
+
+    def test_db_client_cookies_cannot_authenticate_a_session_table_read(self):
+        self.client_factory()
+        self.route("chats", """
+            import {createServerSupabase} from "@/lib/db";
+            export async function GET() {
+                const supabase = await createServerSupabase();
+                return supabase.from("chat_sessions").select("*");
+            }
+        """)
+        row = self.scan()["/api/chats"]
+        self.assertEqual((row["auth_class"], row["auth_guards"]), (UNKNOWN, []))
+        self.assertEqual(row["tables"], ["chat_sessions"])
+
+    def test_db_client_cookies_and_outbound_hmac_do_not_guard_a_write(self):
+        self.client_factory()
+        self.route("emails", """
+            import {createServerSupabase} from "@/lib/db";
+            export async function POST(req) {
+                const supabase = await createServerSupabase();
+                const tag = createHmac("sha256", key).update(req.body).digest("hex");
+                return supabase.from("emails").insert({tag});
+            }
+        """)
+        row = self.scan()["/api/emails"]
+        self.assertEqual((row["auth_class"], row["auth_guards"]), (UNKNOWN, []))
+
+    def test_locale_cookie_and_bare_hmac_are_not_a_verifier(self):
+        self.route("locale", """
+            export async function POST() {
+                const locale = (await cookies()).get("locale");
+                const tag = createHmac("sha256", key).update(locale).digest("hex");
+                return db.from("emails").insert({tag});
+            }
+        """)
+        row = self.scan()["/api/locale"]
+        self.assertEqual((row["auth_class"], row["auth_guards"]), (UNKNOWN, []))
+
+    def test_webhook_comparison_is_not_a_db_client_cookie_verifier(self):
+        self.client_factory()
+        self.route("hook", """
+            import {createServerSupabase} from "@/lib/db";
+            export async function POST(req) {
+                if (!timingSafeEqual(a, b)) return deny();
+                const supabase = await createServerSupabase();
+                return supabase.from("jobs").insert(req.body);
+            }
+        """)
+        row = self.scan()["/api/hook"]
+        self.assertEqual((row["auth_class"], row["auth_guards"]), (TOKEN, ["hmacOrSecretVerify"]))
+
+    def test_session_digest_comparison_and_independent_token_gate(self):
+        self.write("src/lib/auth.ts", """
+            import {createHash, timingSafeEqual} from "node:crypto";
+            export const user = () => db.auth.getUser();
+            export function partner(options) {
+                const digest = createHash('sha256').update(options.authorizationHeader).digest();
+                return timingSafeEqual(digest, configured);
+            }
+        """)
+        self.route("devices", """
+            import {createHash, timingSafeEqual} from "node:crypto";
+            import {user, partner} from "@/lib/auth";
+            export async function POST(req) {
+                if (!await user()) return deny();
+                const current = createHash('sha256').update(device.endpoint).digest();
+                return show(timingSafeEqual(current, req.body.device));
+            }
+            export async function GET(req) {
+                if (!partner({authorizationHeader: req.headers.authorization}) && !await user()) return deny();
+                return read();
+            }
+        """)
+        methods = self.scan()["/api/devices"]["method_auth"]
+        self.assertEqual(methods["POST"]["auth_class"], SESSION)
+        self.assertEqual(methods["POST"]["auth_guards"], ["auth.getUser"])
+        self.assertEqual(methods["GET"]["auth_class"], TOKEN)
+        self.assertEqual(set(methods["GET"]["auth_guards"]), {"auth.getUser", "hmacOrSecretVerify"})
+
+    def test_db_factory_does_not_turn_its_own_cookie_read_into_session_evidence(self):
+        for name in ("createClientTyped", "createAdminSupabase", "createServiceClient"):
+            self.write(f"src/lib/{name}.ts", f"""
+                export async function {name}() {{
+                    const store = await cookies();
+                    const data = await db.from('client_sessions').select('*');
+                    return createClient({{store, data}});
+                }}
+            """)
+            self.route(name, f"""
+                import {{{name} as connect}} from "@/lib/{name}";
+                export const DELETE = async () => (await connect()).from('emails').delete();
+            """)
+        self.write("src/lib/checked.ts", """
+            export async function createServerSupabase() {
+                const db = makeClient(await cookies());
+                if (!await db.auth.getSession()) throw denied();
+                return db;
+            }
+        """)
+        self.route("checked", """
+            import {createServerSupabase} from "@/lib/checked";
+            export const GET = () => createServerSupabase();
+        """)
+        rows = self.scan()
+        self.assertEqual(rows.pop("/api/checked")["auth_guards"], ["auth.getSession"])
+        for path, item in rows.items():
+            self.assertEqual(item["auth_class"], UNKNOWN, path)
+
+    def test_local_and_inline_client_initialization_do_not_verify_a_session(self):
+        self.route("clients", """
+            function createServerSupabase() { return makeClient(cookies()); }
+            export function GET() {
+                const db = createServerSupabase();
+                return db.from('chat_sessions').select('*');
+            }
+            export async function POST() {
+                const db = createClientTyped(await cookies());
+                await db.from('chat_sessions').select('*');
+                return db.from('emails').insert({});
+            }
+        """)
+        row = self.scan()["/api/clients"]
+        self.assertEqual(row["auth_class"], UNKNOWN)
+        self.assertEqual(row["auth_guards"], [])
+
+    def test_cookie_flows_to_imported_verifier_but_not_in_reverse(self):
+        self.write("src/lib/token.ts", """
+            export function verifyReviewSessionToken(token) {
+                const expected = createHmac("sha256", key).update(payload).digest();
+                return timingSafeEqual(token, expected);
+            }
+            export function preference() { return cookies().get('locale'); }
+        """)
+        self.write("src/lib/review-auth.ts", """
+            import {verifyReviewSessionToken} from "./token";
+            export function isReviewAuthenticated(req) {
+                return verifyReviewSessionToken(req.headers.cookie);
+            }
+        """)
+        self.route("review", """
+            import {isReviewAuthenticated} from "@/lib/review-auth";
+            import {preference} from "@/lib/token";
+            import {verifyToken as verifyClerk} from "@clerk/backend";
+            function verifyToken(value) { return value; }
+            export const GET = req => isReviewAuthenticated(req);
+            export const POST = req => jwtVerify(req.headers.cookie, key);
+            export const PUT = req => verifyClerk(req.headers.cookie, config);
+            export const PATCH = req => verifyToken(req.headers.cookie);
+            export function DELETE() {
+                preference();
+                return db.from("chat_sessions").select("*");
+            }
+        """)
+        row = self.scan()["/api/review"]
+        for method in ("GET", "POST", "PUT"):
+            self.assertEqual(row["method_auth"][method]["auth_guards"], ["cookieSessionVerify"])
+        self.assertEqual(row["unguarded_methods"], ["PATCH", "DELETE"])
+
+    def test_require_permission_needs_independent_auth_evidence(self):
+        self.write("src/lib/auth.ts", """
+            export async function requirePermission(req, permission) {
+                const user = await db.auth.getUser();
+                if (!user) throw denied();
+            }
+        """)
+        self.write("src/lib/noop.ts", "export function requirePermission() { return null; }")
+        self.route("access", """
+            import {requirePermission as checked} from "@/lib/auth";
+            import {requirePermission as ignored} from "@/lib/noop";
+            function requirePermission() { return null; }
+            export async function GET(req) { await checked(req, "read"); return data(); }
+            export async function POST(req) { await ignored(req, "edit"); return change(); }
+            export async function DELETE(req) { await requirePermission(req, "remove"); return destroy(); }
+        """)
+        item = self.scan()["/api/access"]
+        self.assertIn("requirePermission:read", item["method_auth"]["GET"]["auth_guards"])
+        for verb in ("POST", "DELETE"):
+            self.assertEqual(item["method_auth"][verb]["auth_guards"], [])
+        self.assertEqual(item["unguarded_methods"], ["POST", "DELETE"])
 
     def test_loopback_origin_is_evidence_but_never_grants_auth(self):
         self.write("src/lib/local.ts", """
@@ -444,6 +683,51 @@ class RouteAstTests(unittest.TestCase):
         self.assertEqual(rows["/api/tasks"]["methods"], ["GET", "POST"])
         self.assertEqual({v["auth_class"] for v in rows["/api/tasks"]["method_auth"].values()}, {TOKEN})
         self.assertEqual(rows["/api/mixed"]["unguarded_methods"], ["DELETE"])
+
+    def test_pages_block_break_does_not_reach_next_method_guard(self):
+        path = self.write("pages/api/records.ts", """
+            export default async function handler(req, res) {
+                switch (req.method) {
+                  case "DELETE": {
+                    const id = req.query.id;
+                    await db.from("records").delete().eq("id", id);
+                    res.status(200).end();
+                    break;
+                  }
+                  case "GET": {
+                    const user = await db.auth.getUser();
+                    res.json(user);
+                    break;
+                  }
+                }
+            }
+        """)
+        item = self.scan()["/api/records"]
+        self.assertEqual(self.scan(path)["/api/records"], item)
+        self.assertTrue(item["has_unguarded_method"])
+        self.assertEqual(item["unguarded_methods"], ["DELETE"])
+        self.assertEqual(item["method_auth"]["GET"]["auth_class"], SESSION)
+        self.assertEqual(item["method_auth"]["GET"]["tables"], [])
+        self.assertEqual(item["method_auth"]["DELETE"]["auth_class"], UNKNOWN)
+        self.assertEqual(item["method_auth"]["DELETE"]["tables"], ["records"])
+
+    def test_pages_break_resumes_after_switch_and_preserves_fallthrough(self):
+        self.write("pages/api/methods.ts", """
+            export default function handler(req, res) {
+                switch (req.method) {
+                  case "GET":
+                  case "HEAD": { db.auth.getUser(); break; }
+                  case "DELETE": { { break; } }
+                  case "POST": { return db.auth.getClaims(); }
+                }
+                return db.from("after_switch").select("*");
+            }
+        """)
+        item = self.scan()["/api/methods"]
+        self.assertEqual(item["unguarded_methods"], ["DELETE"])
+        for verb in ("GET", "HEAD", "DELETE"):
+            self.assertEqual(item["method_auth"][verb]["tables"], ["after_switch"])
+        self.assertEqual(item["method_auth"]["POST"]["tables"], [])
 
     def test_pages_includes_and_review_cookie(self):
         self.write("src/lib/review-auth.ts", """

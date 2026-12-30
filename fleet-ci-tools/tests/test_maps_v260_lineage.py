@@ -280,6 +280,19 @@ func TestClubs() {
         self.assertEqual(routes["/v1/facilities/{facilityID}/clubs"]["tested_by"], [test])
         self.assertEqual(maps._compute_repo_health(graph)["tests"]["api_routes_untested"], 3)
 
+    def test_format_placeholders_in_base_url_keep_the_full_route(self):
+        self.go_routes()
+        go = "api/cmd/cli/http_test.go"
+        rust = "client/tests/urls.rs"
+        self.write(go, 'package cli_test\nfunc TestURL() { get(fmt.Sprintf("%s/v1/facilities/%s/clubs", base, id)) }')
+        self.write(rust, 'fn check() { get(format!("{}/v1/facilities/{}/sales/?q={}", base, id, q)); }')
+        graph, routes = self.graph()
+        self.assertEqual(graph["analysis"]["test_api_refs"][go], ["/v1/facilities/*/clubs"])
+        self.assertEqual(graph["analysis"]["test_api_refs"][rust], ["/v1/facilities/*/sales"])
+        self.assertEqual(routes["/v1/facilities/{facilityID}/clubs"]["tested_by"], [go])
+        self.assertEqual(routes["/v1/facilities/{facilityID}/sales"]["tested_by"], [rust])
+        self.assertEqual(routes["/v1/facilities/{facilityID}"]["tested_by"], [])
+
     def test_python_fstrings_and_concat_and_rust_inline_modules(self):
         self.go_routes()
         self.write("gateway/tests/test_http.py", """

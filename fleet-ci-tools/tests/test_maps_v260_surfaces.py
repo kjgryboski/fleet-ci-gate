@@ -77,6 +77,21 @@ class SurfaceTests(RepoCase):
         self.assertEqual(items["method_auth"]["POST"]["auth_class"], "session-rbac")
         self.assertEqual(routes["/api/orders/{param}"]["methods"], ["PATCH"])
 
+    def test_single_http_method_uses_route_auth_without_a_partial_list(self):
+        self.write("src/server.ts", """
+            router.delete("/api/records", destroy);
+            router.delete("/api/mixed", destroy);
+            router.get("/api/mixed", requireAuth, read);
+        """)
+        self.write("sidecar.py", "@app.post('/write')\ndef post(): return save()")
+        graph, rows = self.graph()
+        for url in ("/api/records", "/write"):
+            self.assertEqual(rows[url]["auth_class"], "public-or-unclassified")
+            self.assertFalse(rows[url]["has_unguarded_method"])
+            self.assertEqual(rows[url]["unguarded_methods"], [])
+        self.assertEqual(rows["/api/mixed"]["unguarded_methods"], ["DELETE"])
+        self.assertEqual(maps._compute_repo_health(graph)["auth"]["unclassified_count"], 2)
+
     def test_same_drizzle_export_is_bound_to_its_schema_module(self):
         for app, table in (("west", "invoices"), ("east", "orders")):
             self.write(f"apps/{app}/db/schema.ts", f"""
@@ -154,6 +169,27 @@ class SurfaceTests(RepoCase):
         for name, expected in (("/api/articles", ["sqlite.articles"]), ("/api/receipts", ["sqlite.receipts"]),
                                ("/health", [])):
             self.assertEqual(list(maps._query_slice(graph, name)["tables"]), expected)
+
+    def test_incremental_sql_does_not_treat_http_or_mcp_dispatch_as_a_service(self):
+        self.write("db/schema.sql", "CREATE TABLE logs(id int)")
+        self.write("src/server.ts", 'app.post("/api/log", () => db.from("logs").insert({}));')
+        self.write("src/tools.ts", 'server.registerTool("read", {}, () => db.from("logs").select("*"));')
+        self.write("src/service.ts", 'export const load = () => db.from("logs").select("*");')
+        graph, rows = self.graph()
+        self.assertEqual(set(rows), {"/api/log", "mcp:read"})
+        nodes = graph["nodes"]["files"]
+        touched = {"src/server.ts", "src/tools.ts", "src/service.ts"}
+        expected = graph["nodes"]["sql_tables"]["sqlite.logs"]["service_files"]
+        self.assertEqual(expected, ["src/service.ts"])
+        # Recompute SQL edges in isolation. A direct edit of the dispatch file
+        # itself normally forces a cold graph before this stage.
+        symbols = graph["analysis"]["ts_symbols"]
+        cg = {"lang": {f: "ts" for f in touched}, "ts_sym_info": symbols, "ts_ctx": {}}
+        old = {f: dict(nodes[f]) for f in touched}
+        self.assertTrue(maps._patch_sql(graph, self.root, set(nodes), cg, touched, set(), old, symbols))
+        self.assertEqual(graph["nodes"]["sql_tables"]["sqlite.logs"]["service_files"], expected)
+        for rel in ("src/server.ts", "src/tools.ts"):
+            self.assertNotIn("sql_tables", nodes[rel])
 
     def test_optional_verifiers_do_not_guard_mutations(self):
         self.write("server.ts", """
@@ -324,6 +360,38 @@ class SurfaceTests(RepoCase):
         self.assertTrue(all(n["kind"] == "duckdb-table" for n in tables.values()))
         self.assertIn("src/reports.ts", tables["duckdb.ticks"]["service_files"])
         self.assertEqual(views["duckdb.v_orders"]["service_files"], ["src/reports.ts"])
+
+    def test_duckdb_has_no_postgres_rls_exposure(self):
+        self.duckdb()
+        graph, _ = self.graph()
+        report = "src/reports.ts"
+        diff = maps._query_diff_impact(graph, [report])
+        self.assertIn("duckdb.ticks", diff["impacted_tables"])
+        self.assertNotIn("rls_disabled_table", diff["risk_flags"])
+        risk = next(x for x in maps._compute_risk_rank(graph)["top"] if x["file"] == report)
+        self.assertEqual(risk["table_count"], 1)
+        self.assertFalse(any(reason.startswith("rls_off") for reason in risk["reasons"]))
+        for dialect in ("duckdb", "sqlite", "postgres"):
+            table = {"dialect": dialect, "rls_enabled": False}
+            labels = maps._classify_protected_labels([], [], {"demo.logs": table}, {})
+            self.assertEqual("rls_disabled" in labels, dialect == "postgres")
+
+    def test_duckdb_view_callers_and_reverse_links_are_sorted_and_unique(self):
+        self.duckdb()
+        self.write("src/zzz.ts", """
+            export const read = () => db.all("SELECT * FROM main.v_orders JOIN v_orders USING(id)");
+        """)
+        self.write("src/aaa.ts", 'export const read = () => db.all("SELECT * FROM v_orders");')
+        self.write("src/storage/more.sql", """
+            CREATE VIEW v_z AS SELECT * FROM v_orders JOIN ticks USING(id);
+            CREATE VIEW v_a AS SELECT * FROM v_orders JOIN v_orders USING(id) JOIN ticks USING(id);
+        """)
+        graph, _ = self.graph()
+        view = graph["nodes"]["sql_views"]["duckdb.v_orders"]
+        self.assertEqual(view["service_files"], ["src/aaa.ts", "src/reports.ts", "src/zzz.ts"])
+        self.assertEqual(view["referenced_by_views"], ["duckdb.v_a", "duckdb.v_summary", "duckdb.v_z"])
+        self.assertEqual(graph["nodes"]["sql_tables"]["duckdb.ticks"]["referenced_by_views"],
+                         ["duckdb.v_a", "duckdb.v_orders", "duckdb.v_z"])
 
     def test_ddl_without_duckdb_signal_is_not_inferred(self):
         self.write("src/migrations.sql", "-- read_parquet('example')\nCREATE TABLE other(id int); CREATE VIEW v AS SELECT * FROM other;")

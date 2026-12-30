@@ -9,6 +9,11 @@ def _sql_rpc_schema_name(key: str) -> str:
     return key.split("(", 1)[0].strip().lower()
 
 
+def _rls_disabled(table: dict) -> bool:
+    """Apply the PostgreSQL RLS check only to dialects that support it."""
+    return table.get("dialect") not in ("sqlite", "duckdb") and not table.get("rls_enabled")
+
+
 def _build_sql_ref_index(sql_tables: dict, sql_rpcs: dict) -> dict:
     """Group active objects once. Keep all schemas and overloads in each bucket."""
     by_name: dict[tuple[str, str], dict] = collections.defaultdict(dict)
@@ -950,7 +955,7 @@ def _query_diff_impact(
         tv = sql_tables.get(tk)
         if not tv:
             continue
-        if not tv.get("rls_enabled") and tv.get("dialect") != "sqlite":
+        if _rls_disabled(tv):
             risk_flags.add("rls_disabled_table")
         for rc in tv.get("route_callers", []) + tv.get("transitive_route_callers", []) + tv.get("rpc_route_callers", []):
             _add_route(rc)
@@ -1651,7 +1656,7 @@ def _classify_protected_labels(
                 labels.add(lbl)
     for tk, tv in tables.items():
         if isinstance(tv, dict) and "rls_enabled" in tv and not tv.get("ambiguous") and not tv.get("note"):
-            if not tv.get("rls_enabled") and tv.get("dialect") != "sqlite":
+            if _rls_disabled(tv):
                 labels.add("rls_disabled")
         for lbl, rx in PROTECTED_LABEL_RULES:
             if rx.search(tk):
@@ -1998,7 +2003,7 @@ def _risk_exposure(nd, f_routes, tables, rpcs, ref_index):
 
     rls_off = sum(
         1 for t in f_tables
-        if (tv := tables.get(t)) and not tv.get("rls_enabled") and tv.get("dialect") != "sqlite"
+        if (tv := tables.get(t)) and _rls_disabled(tv)
     )
     sec_def = sum(
         1 for r in f_rpcs
