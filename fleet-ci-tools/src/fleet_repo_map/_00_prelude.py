@@ -54,7 +54,7 @@ def _check_cleanroom_strings(value: object, label: str) -> None:
         elif isinstance(item, dict):
             pending.extend(item)
             pending.extend(item.values())
-        elif isinstance(item, (list, tuple)):
+        elif isinstance(item, (list, tuple, set, frozenset)):
             pending.extend(item)
 
 
@@ -77,7 +77,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-TOOL_VERSION = "2.7.0"
+TOOL_VERSION = "2.8.0"
 VERSION = TOOL_VERSION
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"

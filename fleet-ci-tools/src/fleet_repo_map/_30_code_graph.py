@@ -216,6 +216,33 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
     else collect(node);
     deps[route] = {sql:[...refs].sort(), imports:[...pairs].sort()};
   }
+  // A Node dispatcher can select the path and leave the method check to
+  // a local handler. Follow one direct return with the same request argument.
+  const handlerScopes = [];
+  function delegatedMethods(node, path, shared) {
+    const branch = node.thenStatement;
+    if (!ts.isReturnStatement(branch)) return;
+    const call = unwrap(branch.expression);
+    if (!call || !ts.isCallExpression(call) || !ts.isIdentifier(call.expression)) return;
+    const arg = call.arguments[0];
+    if (!arg || !ts.isIdentifier(arg) || !/^(req|request)$/.test(arg.text)) return;
+    let fn;
+    for (let i = handlerScopes.length - 1; !fn && i >= 0; --i)
+      fn = handlerScopes[i].find(s => ts.isFunctionDeclaration(s) && s.name?.text === call.expression.text);
+    if (!fn?.body || key(fn.parameters[0]?.name) !== arg.text) return;
+    for (const st of fn.body.statements) {
+      if (!ts.isIfStatement(st)) continue;
+      const test = unwrap(st.expression);
+      if (!ts.isBinaryExpression(test) || !ts.isPropertyAccessExpression(test.left) ||
+          key(test.left.expression) !== arg.text || name(test.left) !== "method") continue;
+      const method = literal(test.right), op = test.operatorToken.kind;
+      const rejects = exits(st.thenStatement) && /\b405\b/.test(st.thenStatement.getText(sf));
+      if (op === K.EqualsEqualsEqualsToken && !rejects)
+        emit(method, path, branchGate(st.thenStatement, new Map()) || shared, node);
+      if (op === K.ExclamationEqualsEqualsToken && rejects && !st.elseStatement)
+        emit(method, path, shared, node);
+    }
+  }
   function toolArray(node) {
     const a = unwrap(node);
     if (!a || !ts.isArrayLiteralExpression(a)) return;
@@ -250,10 +277,12 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
     }
     if (ts.isSourceFile(n) || ts.isBlock(n)) {
       const env = new Map(vars);
+      handlerScopes.push(n.statements);
       for (const st of n.statements) {
         visit(st, env, shared, constraint);
         if (http) shared = gate(st, env) || shared;
       }
+      handlerScopes.pop();
       return;
     }
     if (ts.isVariableDeclaration(n) && n.initializer) {
@@ -299,7 +328,10 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
         const pair = {...constraint,...c};
         if (pair.method && pair.path)
           emit(pair.method, pair.path, branchGate(n.thenStatement, vars) || evidence(n.expression, vars) || shared, n);
-        else if (conditions.length === 1) nested = pair;
+        else if (conditions.length === 1) {
+          nested = pair;
+          if (c.path) delegatedMethods(n, c.path, shared);
+        }
       }
       visit(n.thenStatement, new Map(vars), shared, nested);
       visit(n.elseStatement, new Map(vars), shared, constraint);
@@ -349,12 +381,14 @@ function collectRemoteTables(sf, bare, imports, rec) {
     if (env?.endsWith("_SUPABASE_URL")) return {env};
     if (ts.isCallExpression(n)) {
       const id = name(n.expression);
-      const binding = scope.get(id);
+      const binding = ts.isPropertyAccessExpression(n.expression)
+        ? source(n.expression, scope, depth+1) : scope.get(id);
       if (id === "createClient" || binding?.orig === "createClient") {
         const url = source(n.arguments[0], scope, depth+1);
         if (url?.env) return {client:url.env};
-      } else if (binding?.factory) return {client:binding.factory};
-      else if (binding?.mod) return binding;
+      }
+      if (binding?.factory) return {client:binding.factory};
+      if (binding?.mod) return binding;
     }
     if (ts.isPropertyAccessExpression(n)) {
       const obj = scope.get(name(n.expression));
@@ -381,7 +415,12 @@ function collectRemoteTables(sf, bare, imports, rec) {
       scope = new Map(scope);
       for (const p of n.parameters || []) scope.delete(name(p.name));
     }
-    if (ts.isVariableDeclaration(n)) scope.set(name(n.name), source(n.initializer, scope));
+    if (ts.isVariableDeclaration(n)) {
+      const init = bare(n.initializer);
+      scope.set(name(n.name), init && ts.isFunctionLike(init) ? {factory:factory(init, scope)} : source(init, scope));
+    }
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(n.left))
+      scope.set(n.left.text, source(n.right, scope));
     if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) &&
         n.expression.name.text === "from" && n.arguments[0] && ts.isStringLiteralLike(n.arguments[0])) {
       const ref = source(n.expression.expression, scope);
@@ -409,7 +448,7 @@ function collectRemoteTables(sf, bare, imports, rec) {
       for (const el of st.exportClause?.elements || [])
         if (!el.isTypeOnly) record("", scope.get(name(el.propertyName || el.name)), name(el.name));
   }
-  for (const st of sf.statements) walk(st, new Map(scope));
+  for (const st of sf.statements) walk(st, scope);
   if (clients.length) rec.fleet_clients = clients;
   if (reads.length) rec.fleet_reads = reads;
 }
@@ -489,11 +528,9 @@ function collectClientCalls(sf, bare, rows, e2e, fleet = false) {
         if (!path || !node.arguments?.[1] || /^https?:\/\//i.test(path)) return path;
         const base = value(node.arguments[1], scope, depth+1);
         if (!base || path.startsWith("//")) return null;
-        if (path.startsWith("/")) {
-          if (base.startsWith("\0env:")) return base.split("/")[0] + path;
-          try {return new URL(path, base).href;} catch {return null;}
-        }
-        return base.replace(/\/+$/, "") + "/" + path;
+        if (base.startsWith("\0env:"))
+          return path.startsWith("/") ? base.split("/")[0] + path : base.replace(/\/+$/, "") + "/" + path;
+        try {return new URL(path, base).href;} catch {return null;}
       }
     }
     if (ts.isTemplateExpression(node)) {
@@ -2570,6 +2607,26 @@ def _astro_script_source(text: str) -> str:
     return "\n;\n".join(parts)
 
 
+def _visible_ts_symbols(value):
+    """Apply the discovery exclusion to passive symbol lists and dependency maps.
+
+    A permitted file can import a symbol from a pruned directory. Don't persist
+    the excluded name in pending imports, exported symbols or overlay facts.
+    Request URLs, client bindings and hydrated inputs are checked separately.
+    """
+    if isinstance(value, dict):
+        return {key: _visible_ts_symbols(v) for key, v in value.items() if not _match_cleanroom(key)}
+    if isinstance(value, list):
+        visible = []
+        for item in value:
+            # Drop a whole source/alias pair if either name was excluded.
+            names = item if isinstance(item, list) else [item]
+            if not any(_match_cleanroom(name) for name in names):
+                visible.append(item)
+        return visible
+    return value
+
+
 def _extract_code_graph(
     root_res: Path, files: list[str] | set[str], materialized_files: list[str] | set[str], *,
     only: set[str] | None = None, previous: dict | None = None, prior_nodes: dict | None = None,
@@ -2643,7 +2700,7 @@ def _extract_code_graph(
             text, _ = _safe_read_text_rel(root_res, rel, max_bytes=_EXTERNAL_MAX_BYTES)
             if text and _external_source(rel, text):
                 clean = re.sub(r"(?ms)<#.*?#>|^[ \t]*#[^\n]*", "", text)
-                if rel.endswith("scripts/ai-capacity-web-connector.ps1"):
+                if ("/" + rel).endswith("/scripts/ai-capacity-web-connector.ps1"):
                     client_api_refs[rel].update(re.findall(r"""['"](/api/connector/[\w/-]+)['"]""", clean))
                 calls = requests_for(rel, _simple_requests(clean, powershell=True))
                 if calls or client_api_refs.get(rel):
@@ -2818,6 +2875,11 @@ def _extract_code_graph(
                     requests_for(rel, rec["fleet_urls"])
                 if rec.get("fleet_clients") or rec.get("fleet_reads"):
                     remote_tables[rel] = rec
+                if _match_cleanroom(txt) or r"\u" in txt or r"\x" in txt:
+                    for field in ("imp_syms", "named_reexports", "mod_dep_map", "sql_from_exp",
+                                  "sql_rpc_exp", "api_refs_exp", "factory_api_refs", "factory_calls"):
+                        if rec.get(field):
+                            rec[field] = _visible_ts_symbols(rec[field])
                 if rec.get("projection_spans"):
                     sig = _ts_projection_signature(txt, rec["projection_spans"])
                     if sig:
@@ -2877,11 +2939,14 @@ def _extract_code_graph(
                 if symbols:
                     ext_pkg_imports[rel] = sorted(symbols)
                 continue
+            exps = [name for name in exps if not _match_cleanroom(name)]
             if exps:
                 exports_map[rel] = exps
             if epkgs:
                 ext_pkg_imports[rel] = sorted(set(epkgs))
             for sp in specs:
+                if _match_cleanroom(sp):
+                    continue
                 tgt = _resolve_ts_spec(rel, sp, files_set, ts_ctx)
                 if tgt:
                     edges[rel].add(tgt)
@@ -2889,6 +2954,8 @@ def _extract_code_graph(
                 if not tgt or not sp.startswith("."):
                     pending[rel].add(sp)
             for sp in type_specs:
+                if _match_cleanroom(sp):
+                    continue
                 tgt = _resolve_ts_spec(rel, sp, files_set, ts_ctx)
                 if tgt:
                     edges[rel].add(tgt)

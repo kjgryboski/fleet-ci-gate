@@ -68,6 +68,7 @@ def _fleet_destination(value: str) -> tuple[str, str] | None:
 
 
 def _http_call(rel: str, url: str, method: str | None = None) -> dict | None:
+    _check_cleanroom_strings((rel, method), "external request")
     dest = _fleet_destination(url)
     if not dest:
         return None
@@ -161,6 +162,26 @@ _REQUEST_CALL = re.compile(
     r"\b(?:fetch(?:Json|WithTimeout)?|axios|(?:axios|http|https|client|got|ky)\.(get|post|put|patch|delete|head|options|request)"
     r"|http\.(NewRequest(?:WithContext)?))\s*\(", re.I
 )
+_SIMPLE_FUNCTION = re.compile(
+    r"\b(?:export\s+)?(?:async\s+)?(?:func(?:\s*\([^(){}]*\))?\s+\w+|function\s+[\w-]+)\s*\([^{};]*\{"
+    r"|\bfunction\s+[\w-]+\s*\{"
+    r"|(?:\([^(){};]*\)|\b\w+)\s*=>\s*\{"
+)
+
+
+def _function_regions(text: str, signature: re.Pattern) -> tuple[str, list]:
+    """Keep local URL names in their declaring function, even with sibling clients."""
+    outer, functions = [], []
+    code = _FLEET_QUOTE.sub(lambda m: " " * len(m[0]), text)
+    start = 0
+    for match in signature.finditer(code):
+        if match.start() < start:
+            continue
+        outer.append(text[start:match.start()])
+        start = _find_go_brace_end(code, match.end() - 1) + 1
+        functions.append((text[match.start():match.end()], text[match.end():start-1]))
+    outer.append(text[start:])
+    return "\n".join(outer), functions
 
 
 def _simple_url(expr: str, bindings: dict, depth: int = 0) -> str | None:
@@ -168,6 +189,7 @@ def _simple_url(expr: str, bindings: dict, depth: int = 0) -> str | None:
         return None
     expr = expr.strip()
     is_url = expr.startswith("new URL(")
+    formatted = expr.startswith("fmt.Sprintf(")
     if expr.startswith(("new URL(", "fmt.Sprintf(")):
         expr = expr.split("(", 1)[1].lstrip()
     env = _ENV_ACCESS.match(expr)
@@ -187,9 +209,17 @@ def _simple_url(expr: str, bindings: dict, depth: int = 0) -> str | None:
             if name.startswith("process.env."):
                 return _ENV_MARK + name[12:]
             return bindings.get(name) or "*"
-        val = re.sub(r"\$\{([^}]+)\}|\$((?:env:)?\w+)", subst, literal[0][1:-1])
-        val = re.sub(r"%[sdv]", "*", val)
+        val = literal[0][1:-1]
+        if literal[0][0] != "'":
+            val = re.sub(r"\$\{([^}]+)\}|\$((?:env:)?\w+)", subst, val)
         expr = expr[literal.end():].lstrip()
+        if formatted:
+            if val.startswith("%s/") and expr.startswith(","):
+                base = _simple_url(expr[1:], bindings, depth+1)
+                if not base:
+                    return None
+                val = base.rstrip("/") + val[2:]
+            val = re.sub(r"%[sdv]", "*", val)
     elif var := re.match(r"\$?(\w+)(?:\.toString\(\))?", expr):
         val = bindings.get(var[1])
         expr = expr[var.end():].lstrip()
@@ -215,9 +245,10 @@ def _simple_url(expr: str, bindings: dict, depth: int = 0) -> str | None:
     return val
 
 
-def _simple_requests(text: str, powershell: bool = False) -> list:
+def _request_scope(text: str, powershell: bool, bindings: dict) -> list:
     code = _FLEET_QUOTE.sub(lambda m: " " * len(m[0]), text)
-    bindings = {}
+    if powershell:
+        code = re.sub(r"#[^\n]*", lambda m: " " * len(m[0]), code)
     rows = []
     # Consume bindings in source order. Keep arguments bounded even on long generated lines.
     events = [(m.start(), m, True) for m in _BIND_URL.finditer(code)]
@@ -248,10 +279,22 @@ def _simple_requests(text: str, powershell: bool = False) -> list:
     return rows
 
 
+def _simple_requests(text: str, powershell: bool = False) -> list:
+    outer, functions = _function_regions(text, _SIMPLE_FUNCTION)
+    bindings = {}
+    rows = _request_scope(outer, powershell, bindings)
+    for signature, body in functions:
+        params = set(re.findall(r"\b\w+\b", signature))
+        local = {key: value for key, value in bindings.items() if key not in params}
+        rows.extend(_request_scope(body, powershell, local))
+    return rows
+
+
 _SWIFT_ORIGIN = re.compile(
     r'\b(?:let|var)\s+(\w+)(?:\s*:\s*URL\??)?\s*=\s*(?:URL\s*\(\s*string\s*:\s*)?"(https?://[^"\n]+)"'
 )
 _SWIFT_TYPE = re.compile(r"\b(?:class|struct|enum|actor|extension)\s+(\w+)[^{\n]*\{")
+_SWIFT_FUNCTION = re.compile(r"\b(?:func\s+\w+|init[?!]?)\s*(?:<[^;{}]+>)?\s*\([^;{}]*\{")
 _SWIFT_APPEND = re.compile(
     r"\b((?:\w+\.)?\w+)((?:\s*\.\s*appending(?:PathComponent)?\s*\(\s*(?:path:\s*)?"
     r'(?:"(?:\\.|[^"\\])*"|[\w.]+)\s*\))+)'
@@ -276,6 +319,7 @@ def _swift_scopes(text: str):
 def _swift_constants(text: str) -> dict:
     constants = {}
     for owner, body in _swift_scopes(text):
+        body, _ = _function_regions(body, _SWIFT_FUNCTION)
         for match in _SWIFT_ORIGIN.finditer(body):
             prefix = owner + "." if owner else ""
             constants[prefix + match[1]] = match[2]
@@ -286,11 +330,8 @@ def _swift_constants(text: str) -> dict:
 
 def _swift_requests(text: str, constants: dict) -> list:
     rows = []
-    for owner, body in _swift_scopes(text):
-        origins = dict(constants)
-        for key, value in constants.items():
-            if owner and key.startswith(owner + "."):
-                origins[key.split(".", 1)[1]] = value
+
+    def scan(body, origins):
         for m in _SWIFT_ORIGIN.finditer(body):
             origins[m[1]] = m[2]
         for m in re.finditer(r'\b(\w+)\s*(?::\s*URL\??)?\s*=\s*(?:ProcessInfo\.processInfo\.environment\["(\w+)"\]|(\w+\.\w+))', body):
@@ -317,6 +358,19 @@ def _swift_requests(text: str, constants: dict) -> list:
                 append_url(source[1], source[2])
             elif literal.startswith(("https://", "http://")):
                 rows.append((literal, None))
+
+    for owner, body in _swift_scopes(text):
+        origins = dict(constants)
+        for key, value in constants.items():
+            if owner and key.startswith(owner + "."):
+                origins[key.split(".", 1)[1]] = value
+        outer, functions = _function_regions(body, _SWIFT_FUNCTION)
+        scan(outer, origins)
+        for signature, block in functions:
+            local = origins.copy()
+            for param in re.findall(r"\b(\w+)\s*:\s*(?:URL|String)\b", signature):
+                local.pop(param, None)
+            scan(signature + block, local)
     return rows
 
 
@@ -324,35 +378,61 @@ def _fallback_remote_tables(text: str) -> dict:
     """Conservatively follow simple JS imports and factories without TypeScript."""
     clients, reads = [], []
     bindings = {}
-    for imp in re.finditer(r"""\bimport\s+\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]""", text):
+    outer, functions = _function_regions(text, _SIMPLE_FUNCTION)
+    code = _FLEET_QUOTE.sub(lambda m: " " * len(m[0]), outer)
+    for imp in re.finditer(r"""\bimport\s+\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]""", outer):
+        if code[imp.start()] != "i":
+            continue
         for item in imp[1].split(","):
             parts = re.split(r"\s+as\s+", item.strip())
             if re.fullmatch(r"[\w$]+", parts[0]):
                 bindings[parts[-1]] = {"mod": imp[2], "orig": parts[0]}
-    urls = {}
-    for assign in re.finditer(r"\b(?:const|let|var)\s+(\w+)\s*=\s*", text):
-        if env := _ENV_ACCESS.match(text, assign.end()):
-            urls[assign[1]] = env[1]
-    for create in re.finditer(r"\bcreateClient\s*\(\s*", text):
-        env = _ENV_ACCESS.match(text, create.end())
-        var = re.match(r"\w+", text[create.end():])
-        name = env[1] if env else urls.get(var[0]) if var else None
-        if name not in _SUPABASE_ENV:
-            continue
-        prefix = text[max(0, create.start()-1024):create.start()]
-        decl = re.search(r"(?:(export)\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:\([^)]*\)\s*=>\s*)?$", prefix)
-        if not decl:
-            decl = re.search(r"(?:(export)\s+)?(?:async\s+)?function\s+(\w+)\s*\([^)]*\)[^{]*\{[^{}]*\breturn\s*$", prefix)
-        if decl:
-            bindings[decl[2]] = {"client": name}
-            if decl[1]:
-                clients.append([decl[2], name])
-    for assign in re.finditer(r"\b(?:let|const|var)\s+(\w+)\s*=\s*(?:await\s+)?(\w+)\s*\(", text):
-        if assign[2] in bindings and assign[2] != "createClient":
-            bindings[assign[1]] = bindings[assign[2]]
-    for m in re.finditer(r"""\b(\w+)(?:\s*\(\s*\))?\s*\.from\s*\(\s*['"]([\w.]+)['"]""", text):
-        if m[1] in bindings:
-            reads.append([bindings[m[1]], m[2]])
+
+    def source(expr, scope):
+        expr = re.sub(r"^(?:await\s+|\([^)]*\)\s*=>\s*)", "", expr.lstrip())
+        if env := _ENV_ACCESS.match(expr):
+            return {"env": env[1]}
+        if create := re.match(r"createClient\s*\(\s*", expr):
+            arg = expr[create.end():]
+            env = _ENV_ACCESS.match(arg)
+            var = re.match(r"\w+", arg)
+            name = env[1] if env else scope.get(var[0], {}).get("env") if var else None
+            return {"client": name} if name in _SUPABASE_ENV else {}
+        match = re.match(r"(\w+)\s*(?=[(;,\n)]|$)", expr)
+        return scope.get(match[1], {}) if match else {}
+
+    events = re.compile(
+        r"\b(?:(export)\s+)?(?:(?:const|let|var)\s+)?(\w+)\s*=(?![=>])"
+        r"|\b(\w+)(?:\s*\(\s*\))?\s*\.from\s*\(|\b(return)\b"
+    )
+
+    def scan(body, scope):
+        masked = _FLEET_QUOTE.sub(lambda m: " " * len(m[0]), body)
+        returned = set()
+        for event in events.finditer(masked):
+            expr = body[event.end():event.end()+1024]
+            if event[2]:
+                ref = scope[event[2]] = source(expr, scope)
+                if event[1] and ref.get("client"):
+                    clients.append([event[2], ref["client"]])
+            elif event[3]:
+                ref = scope.get(event[3], {})
+                literal = _FLEET_QUOTE.match(expr.lstrip())
+                if literal and (ref.get("mod") or ref.get("client")):
+                    reads.append([ref, literal[0][1:-1]])
+            elif event[4]:
+                returned.add(source(expr, scope).get("client"))
+        return next(iter(returned)) if len(returned) == 1 else None
+
+    scan(outer, bindings)
+    for signature, body in functions:
+        args = set(re.findall(r"\b\w+\b", signature.partition("(")[2]))
+        env = scan(body, {k: v for k, v in bindings.items() if k not in args})
+        fn = re.match(r"(?:(export)\s+)?(?:async\s+)?function\s+(\w+)", signature)
+        if fn and env:
+            bindings[fn[2]] = {"client": env}
+            if fn[1]:
+                clients.append([fn[2], env])
     return {"fleet_clients": clients, "fleet_reads": reads}
 
 
@@ -360,6 +440,7 @@ def _supabase_calls(records: dict, files: set[str], ts_ctx: dict, prior: dict, t
     """Match only a constructed client or its exact, directly imported export."""
     exported = {}
     for rel, rec in records.items():
+        _check_cleanroom_strings((rel, rec.get("fleet_clients"), rec.get("fleet_reads")), "Supabase binding")
         for name, env in rec.get("fleet_clients", ()):
             if env in _SUPABASE_ENV:
                 exported.setdefault(rel, {})[name] = _SUPABASE_ENV[env]

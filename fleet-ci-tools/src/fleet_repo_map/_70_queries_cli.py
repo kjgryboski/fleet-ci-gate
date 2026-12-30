@@ -346,10 +346,11 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     is_file_q = _looks_like_file_path(q)
     q_short = q_low if is_file_q else _sql_rpc_base_name(q_low)
     q_rel = re.sub(r"^\./+", "", q.replace("\\", "/"))
-    files_map = graph["nodes"]["files"]
-    routes = graph["nodes"]["routes"]
-    sql_rpcs = graph["nodes"]["sql_rpcs"]
-    sql_tables = graph["nodes"]["sql_tables"]
+    # Older schema-1 graphs can omit unused surfaces.
+    files_map = graph["nodes"].get("files", {})
+    routes = graph["nodes"].get("routes", [])
+    sql_rpcs = graph["nodes"].get("sql_rpcs", {})
+    sql_tables = graph["nodes"].get("sql_tables", {})
 
     matched_tables: dict[str, dict] = {}
     matched_views: dict[str, dict] = {}
@@ -2211,6 +2212,7 @@ def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 
 
 def _load_all_hydrated_graphs(*, only_repo: str | None = None) -> dict[str, tuple[str, dict]]:
     """Load newest hydrated graph per non-cleanroom repo from CI cache (aligned with tool_version & TTL)."""
+    _check_cleanroom_strings(only_repo, "hydrated repository")
     cdir = _ci_cache_dir()
     dfd = _open_verified_private_dir_safe(cdir, create=False)
     if dfd is None:
@@ -2223,8 +2225,7 @@ def _load_all_hydrated_graphs(*, only_repo: str | None = None) -> dict[str, tupl
                 continue
             if only_repo and name.rsplit("-", 1)[0] != only_repo:
                 continue
-            if _match_cleanroom(name):
-                continue
+            _check_cleanroom_strings(name, "hydrated filename")
             try:
                 fd = os.open(
                     name,
@@ -2254,15 +2255,13 @@ def _load_all_hydrated_graphs(*, only_repo: str | None = None) -> dict[str, tupl
                 if len(raw) > CI_GRAPH_MAX_UNCOMPRESSED_BYTES:
                     continue
                 obj = json.loads(raw.decode("utf-8"))
-            except (OSError, EOFError, zlib.error, ValueError, json.JSONDecodeError):
+            except (OSError, EOFError, zlib.error, ValueError, RecursionError):
                 continue
             m_fn = re.fullmatch(r"([A-Za-z0-9._-]+)-([0-9a-f]{12})\.json\.gz", name)
             if not m_fn:
                 continue
             fn_repo, fn_sha12 = m_fn.group(1), m_fn.group(2)
-            if _match_cleanroom(fn_repo):
-                continue
-            valid_sha = _validate_ci_graph_obj(obj, fn_repo, fn_sha12, allow_prev_minor=True)
+            valid_sha = _validate_ci_graph_obj(obj, fn_repo, fn_sha12, allow_same_schema_older_minor=True)
             if valid_sha is None:
                 continue
             sha = valid_sha[:12]
@@ -2280,6 +2279,8 @@ def _build_fleet_graph(
 ) -> tuple[dict, str]:
     """Stitch all hydrated non-cleanroom repo-graph.json artifacts into a cross-repo contract graph."""
     loaded = hydrated_graphs if hydrated_graphs is not None else _load_all_hydrated_graphs()
+    _load_section("_68_contracts")
+    _check_cleanroom_strings(loaded, "fleet graph input")
     repos_summary: dict[str, dict] = {}
     pkg_consumers: dict[str, dict[str, list[dict]]] = collections.defaultdict(lambda: collections.defaultdict(list))
     ci_pin_consumers: dict[str, list[dict]] = collections.defaultdict(list)
@@ -2398,6 +2399,7 @@ def _build_fleet_graph(
         "repo_count": len(repos_summary),
         "repos": repos_summary,
         "contracts": {
+            **_stitch_service_calls(loaded),
             "shared_packages": {
                 pkg: {
                     "provider_repo": pkg_providers.get(pkg, "unknown"),
@@ -2455,6 +2457,7 @@ def _build_fleet_graph(
                 f"- **`{dc_repo}`** (`{dc_info.get('source', 'designs.json')}`): `{dc_info.get('total_designs', 0)}` entries, `{dc_info.get('pieces_dirs', 0)}` piece dirs"
                 + (f" — apps: {apps}" if apps else "")
             )
+    md_lines.extend(_service_markdown(fg["contracts"]))
     md_lines.append("")
     return fg, _markdown_text("\n".join(md_lines))
 
@@ -2556,8 +2559,11 @@ def _query_fleet_impact(query: str, topology_path: Path | None = None) -> dict:
     if target_repo == "fleet-ci-gate":
         ci_downstream = sorted(r for r in loaded if r != "fleet-ci-gate")
 
+    contracts, providers = _service_impact(
+        fg["contracts"], target_repo, target_sub, matched_provider_files, downstream,
+    )
     return {
-        "ok": bool(local_br or downstream or ci_downstream or target_repo in loaded),
+        "ok": bool(local_br or downstream or providers or ci_downstream or target_repo in loaded),
         "query": q,
         "repo": target_repo,
         "target": target_sub,
@@ -2565,6 +2571,9 @@ def _query_fleet_impact(query: str, topology_path: Path | None = None) -> dict:
         "local_blast_radius": local_br,
         "cross_repo_consumers": downstream,
         "cross_repo_consumer_files": sum(len(v) for v in downstream.values()),
+        "cross_repo_providers": providers,
+        "cross_repo_provider_files": sum(len(v) for v in providers.values()),
+        "contracts": contracts,
         "ci_downstream_repos": ci_downstream,
     }
 
@@ -3477,6 +3486,8 @@ def _run_admin_command(cmd: str, rest: list[str]) -> int:
             print(f"Fleet impact `{args.target}` (ok={res['ok']}, cross_repo_files={res.get('cross_repo_consumer_files', 0)})")
             for rn, flist in sorted((res.get("cross_repo_consumers") or {}).items()):
                 print(f"  {rn}: {len(flist)} file(s) — " + ", ".join(x["file"] for x in flist[:6]))
+            for rn, flist in sorted((res.get("cross_repo_providers") or {}).items()):
+                print(f"  Calls {rn}: {len(flist)} file(s) — " + ", ".join(x["file"] for x in flist[:6]))
             if res.get("error"):
                 print(f"fleet-repo-map fleet-impact: ERROR {res['error']}", file=sys.stderr)
             if res.get("ci_downstream_repos"):
@@ -3981,8 +3992,9 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if argv is not None:
+    if __name__ != "__main__" or argv is not None:
         _check_cleanroom_strings(raw_argv, "argument")
+        _check_cleanroom_strings(FLEET_SERVICE_REGISTRY, "fleet service registry")
     sub_cmd, sub_rest = _split_subcommand_argv(raw_argv)
     if sub_cmd is not None:
         return _run_subcommand(sub_cmd, sub_rest)

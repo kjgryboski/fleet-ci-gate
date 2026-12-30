@@ -58,7 +58,7 @@ def _check_cleanroom_strings(value: object, label: str) -> None:
         elif isinstance(item, dict):
             pending.extend(item)
             pending.extend(item.values())
-        elif isinstance(item, (list, tuple)):
+        elif isinstance(item, (list, tuple, set, frozenset)):
             pending.extend(item)
 
 
@@ -81,7 +81,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-TOOL_VERSION = "2.7.0"
+TOOL_VERSION = "2.8.0"
 VERSION = TOOL_VERSION
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -2148,8 +2148,9 @@ def _tool_version_compatible(
     cur_ver: str = VERSION,
     *,
     allow_prev_minor: bool = False,
+    allow_same_schema_older_minor: bool = False,
 ) -> bool:
-    """Allow patch-compatible CI graphs within the same major.minor series (or previous minor for cross-repo fleet-graph)."""
+    """Keep local hydration patch-compatible. Fleet inventory can span a rollout."""
     if not isinstance(graph_ver, str) or graph_ver != graph_ver.strip():
         return False
     g_parts = graph_ver.split(".")
@@ -2158,9 +2159,11 @@ def _tool_version_compatible(
         return graph_ver == cur_ver
     if not all(p.isascii() and p.isdigit() for p in g_parts) or not all(p.isascii() and p.isdigit() for p in c_parts):
         return False
-    if g_parts[0] != c_parts[0]:
+    if g_parts[0] != c_parts[0] or len(g_parts[1]) > 9 or len(c_parts[1]) > 9:
         return False
     gm, cm = int(g_parts[1]), int(c_parts[1])
+    if allow_same_schema_older_minor and g_parts[0] == "2":
+        return 3 <= gm <= cm
     if allow_prev_minor:
         return gm == cm or (cm > 0 and gm == cm - 1)
     return gm == cm
@@ -2486,6 +2489,7 @@ def _validate_ci_graph_obj(
     expected_sha_prefix: str | None = None,
     *,
     allow_prev_minor: bool = False,
+    allow_same_schema_older_minor: bool = False,
 ) -> str | None:
     """Unified strict validator for hydrated CI repo-graph objects across download, load, and fleet-graph.
 
@@ -2495,8 +2499,11 @@ def _validate_ci_graph_obj(
         return None
     _check_external_nodes(obj)
     if (
-        obj.get("schema_version") != GRAPH_SCHEMA_VERSION
-        or not _tool_version_compatible(obj.get("tool_version"), VERSION, allow_prev_minor=allow_prev_minor)
+        type(obj.get("schema_version")) is not int or obj["schema_version"] != GRAPH_SCHEMA_VERSION
+        or not _tool_version_compatible(
+            obj.get("tool_version"), VERSION, allow_prev_minor=allow_prev_minor,
+            allow_same_schema_older_minor=allow_same_schema_older_minor and obj["schema_version"] == 1,
+        )
         or obj.get("incomplete") is not False
         or obj.get("sparse") is not None
         or obj.get("repo") != expected_repo
@@ -3177,6 +3184,33 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
     else collect(node);
     deps[route] = {sql:[...refs].sort(), imports:[...pairs].sort()};
   }
+  // A Node dispatcher can select the path and leave the method check to
+  // a local handler. Follow one direct return with the same request argument.
+  const handlerScopes = [];
+  function delegatedMethods(node, path, shared) {
+    const branch = node.thenStatement;
+    if (!ts.isReturnStatement(branch)) return;
+    const call = unwrap(branch.expression);
+    if (!call || !ts.isCallExpression(call) || !ts.isIdentifier(call.expression)) return;
+    const arg = call.arguments[0];
+    if (!arg || !ts.isIdentifier(arg) || !/^(req|request)$/.test(arg.text)) return;
+    let fn;
+    for (let i = handlerScopes.length - 1; !fn && i >= 0; --i)
+      fn = handlerScopes[i].find(s => ts.isFunctionDeclaration(s) && s.name?.text === call.expression.text);
+    if (!fn?.body || key(fn.parameters[0]?.name) !== arg.text) return;
+    for (const st of fn.body.statements) {
+      if (!ts.isIfStatement(st)) continue;
+      const test = unwrap(st.expression);
+      if (!ts.isBinaryExpression(test) || !ts.isPropertyAccessExpression(test.left) ||
+          key(test.left.expression) !== arg.text || name(test.left) !== "method") continue;
+      const method = literal(test.right), op = test.operatorToken.kind;
+      const rejects = exits(st.thenStatement) && /\b405\b/.test(st.thenStatement.getText(sf));
+      if (op === K.EqualsEqualsEqualsToken && !rejects)
+        emit(method, path, branchGate(st.thenStatement, new Map()) || shared, node);
+      if (op === K.ExclamationEqualsEqualsToken && rejects && !st.elseStatement)
+        emit(method, path, shared, node);
+    }
+  }
   function toolArray(node) {
     const a = unwrap(node);
     if (!a || !ts.isArrayLiteralExpression(a)) return;
@@ -3211,10 +3245,12 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
     }
     if (ts.isSourceFile(n) || ts.isBlock(n)) {
       const env = new Map(vars);
+      handlerScopes.push(n.statements);
       for (const st of n.statements) {
         visit(st, env, shared, constraint);
         if (http) shared = gate(st, env) || shared;
       }
+      handlerScopes.pop();
       return;
     }
     if (ts.isVariableDeclaration(n) && n.initializer) {
@@ -3260,7 +3296,10 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
         const pair = {...constraint,...c};
         if (pair.method && pair.path)
           emit(pair.method, pair.path, branchGate(n.thenStatement, vars) || evidence(n.expression, vars) || shared, n);
-        else if (conditions.length === 1) nested = pair;
+        else if (conditions.length === 1) {
+          nested = pair;
+          if (c.path) delegatedMethods(n, c.path, shared);
+        }
       }
       visit(n.thenStatement, new Map(vars), shared, nested);
       visit(n.elseStatement, new Map(vars), shared, constraint);
@@ -3310,12 +3349,14 @@ function collectRemoteTables(sf, bare, imports, rec) {
     if (env?.endsWith("_SUPABASE_URL")) return {env};
     if (ts.isCallExpression(n)) {
       const id = name(n.expression);
-      const binding = scope.get(id);
+      const binding = ts.isPropertyAccessExpression(n.expression)
+        ? source(n.expression, scope, depth+1) : scope.get(id);
       if (id === "createClient" || binding?.orig === "createClient") {
         const url = source(n.arguments[0], scope, depth+1);
         if (url?.env) return {client:url.env};
-      } else if (binding?.factory) return {client:binding.factory};
-      else if (binding?.mod) return binding;
+      }
+      if (binding?.factory) return {client:binding.factory};
+      if (binding?.mod) return binding;
     }
     if (ts.isPropertyAccessExpression(n)) {
       const obj = scope.get(name(n.expression));
@@ -3342,7 +3383,12 @@ function collectRemoteTables(sf, bare, imports, rec) {
       scope = new Map(scope);
       for (const p of n.parameters || []) scope.delete(name(p.name));
     }
-    if (ts.isVariableDeclaration(n)) scope.set(name(n.name), source(n.initializer, scope));
+    if (ts.isVariableDeclaration(n)) {
+      const init = bare(n.initializer);
+      scope.set(name(n.name), init && ts.isFunctionLike(init) ? {factory:factory(init, scope)} : source(init, scope));
+    }
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(n.left))
+      scope.set(n.left.text, source(n.right, scope));
     if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) &&
         n.expression.name.text === "from" && n.arguments[0] && ts.isStringLiteralLike(n.arguments[0])) {
       const ref = source(n.expression.expression, scope);
@@ -3370,7 +3416,7 @@ function collectRemoteTables(sf, bare, imports, rec) {
       for (const el of st.exportClause?.elements || [])
         if (!el.isTypeOnly) record("", scope.get(name(el.propertyName || el.name)), name(el.name));
   }
-  for (const st of sf.statements) walk(st, new Map(scope));
+  for (const st of sf.statements) walk(st, scope);
   if (clients.length) rec.fleet_clients = clients;
   if (reads.length) rec.fleet_reads = reads;
 }
@@ -3450,11 +3496,9 @@ function collectClientCalls(sf, bare, rows, e2e, fleet = false) {
         if (!path || !node.arguments?.[1] || /^https?:\/\//i.test(path)) return path;
         const base = value(node.arguments[1], scope, depth+1);
         if (!base || path.startsWith("//")) return null;
-        if (path.startsWith("/")) {
-          if (base.startsWith("\0env:")) return base.split("/")[0] + path;
-          try {return new URL(path, base).href;} catch {return null;}
-        }
-        return base.replace(/\/+$/, "") + "/" + path;
+        if (base.startsWith("\0env:"))
+          return path.startsWith("/") ? base.split("/")[0] + path : base.replace(/\/+$/, "") + "/" + path;
+        try {return new URL(path, base).href;} catch {return null;}
       }
     }
     if (ts.isTemplateExpression(node)) {
@@ -5531,6 +5575,26 @@ def _astro_script_source(text: str) -> str:
     return "\n;\n".join(parts)
 
 
+def _visible_ts_symbols(value):
+    """Apply the discovery exclusion to passive symbol lists and dependency maps.
+
+    A permitted file can import a symbol from a pruned directory. Don't persist
+    the excluded name in pending imports, exported symbols or overlay facts.
+    Request URLs, client bindings and hydrated inputs are checked separately.
+    """
+    if isinstance(value, dict):
+        return {key: _visible_ts_symbols(v) for key, v in value.items() if not _match_cleanroom(key)}
+    if isinstance(value, list):
+        visible = []
+        for item in value:
+            # Drop a whole source/alias pair if either name was excluded.
+            names = item if isinstance(item, list) else [item]
+            if not any(_match_cleanroom(name) for name in names):
+                visible.append(item)
+        return visible
+    return value
+
+
 def _extract_code_graph(
     root_res: Path, files: list[str] | set[str], materialized_files: list[str] | set[str], *,
     only: set[str] | None = None, previous: dict | None = None, prior_nodes: dict | None = None,
@@ -5604,7 +5668,7 @@ def _extract_code_graph(
             text, _ = _safe_read_text_rel(root_res, rel, max_bytes=_EXTERNAL_MAX_BYTES)
             if text and _external_source(rel, text):
                 clean = re.sub(r"(?ms)<#.*?#>|^[ \t]*#[^\n]*", "", text)
-                if rel.endswith("scripts/ai-capacity-web-connector.ps1"):
+                if ("/" + rel).endswith("/scripts/ai-capacity-web-connector.ps1"):
                     client_api_refs[rel].update(re.findall(r"""['"](/api/connector/[\w/-]+)['"]""", clean))
                 calls = requests_for(rel, _simple_requests(clean, powershell=True))
                 if calls or client_api_refs.get(rel):
@@ -5779,6 +5843,11 @@ def _extract_code_graph(
                     requests_for(rel, rec["fleet_urls"])
                 if rec.get("fleet_clients") or rec.get("fleet_reads"):
                     remote_tables[rel] = rec
+                if _match_cleanroom(txt) or r"\u" in txt or r"\x" in txt:
+                    for field in ("imp_syms", "named_reexports", "mod_dep_map", "sql_from_exp",
+                                  "sql_rpc_exp", "api_refs_exp", "factory_api_refs", "factory_calls"):
+                        if rec.get(field):
+                            rec[field] = _visible_ts_symbols(rec[field])
                 if rec.get("projection_spans"):
                     sig = _ts_projection_signature(txt, rec["projection_spans"])
                     if sig:
@@ -5838,11 +5907,14 @@ def _extract_code_graph(
                 if symbols:
                     ext_pkg_imports[rel] = sorted(symbols)
                 continue
+            exps = [name for name in exps if not _match_cleanroom(name)]
             if exps:
                 exports_map[rel] = exps
             if epkgs:
                 ext_pkg_imports[rel] = sorted(set(epkgs))
             for sp in specs:
+                if _match_cleanroom(sp):
+                    continue
                 tgt = _resolve_ts_spec(rel, sp, files_set, ts_ctx)
                 if tgt:
                     edges[rel].add(tgt)
@@ -5850,6 +5922,8 @@ def _extract_code_graph(
                 if not tgt or not sp.startswith("."):
                     pending[rel].add(sp)
             for sp in type_specs:
+                if _match_cleanroom(sp):
+                    continue
                 tgt = _resolve_ts_spec(rel, sp, files_set, ts_ctx)
                 if tgt:
                     edges[rel].add(tgt)
@@ -6364,6 +6438,7 @@ def _fleet_destination(value: str) -> tuple[str, str] | None:
 
 
 def _http_call(rel: str, url: str, method: str | None = None) -> dict | None:
+    _check_cleanroom_strings((rel, method), "external request")
     dest = _fleet_destination(url)
     if not dest:
         return None
@@ -6457,6 +6532,26 @@ _REQUEST_CALL = re.compile(
     r"\b(?:fetch(?:Json|WithTimeout)?|axios|(?:axios|http|https|client|got|ky)\.(get|post|put|patch|delete|head|options|request)"
     r"|http\.(NewRequest(?:WithContext)?))\s*\(", re.I
 )
+_SIMPLE_FUNCTION = re.compile(
+    r"\b(?:export\s+)?(?:async\s+)?(?:func(?:\s*\([^(){}]*\))?\s+\w+|function\s+[\w-]+)\s*\([^{};]*\{"
+    r"|\bfunction\s+[\w-]+\s*\{"
+    r"|(?:\([^(){};]*\)|\b\w+)\s*=>\s*\{"
+)
+
+
+def _function_regions(text: str, signature: re.Pattern) -> tuple[str, list]:
+    """Keep local URL names in their declaring function, even with sibling clients."""
+    outer, functions = [], []
+    code = _FLEET_QUOTE.sub(lambda m: " " * len(m[0]), text)
+    start = 0
+    for match in signature.finditer(code):
+        if match.start() < start:
+            continue
+        outer.append(text[start:match.start()])
+        start = _find_go_brace_end(code, match.end() - 1) + 1
+        functions.append((text[match.start():match.end()], text[match.end():start-1]))
+    outer.append(text[start:])
+    return "\n".join(outer), functions
 
 
 def _simple_url(expr: str, bindings: dict, depth: int = 0) -> str | None:
@@ -6464,6 +6559,7 @@ def _simple_url(expr: str, bindings: dict, depth: int = 0) -> str | None:
         return None
     expr = expr.strip()
     is_url = expr.startswith("new URL(")
+    formatted = expr.startswith("fmt.Sprintf(")
     if expr.startswith(("new URL(", "fmt.Sprintf(")):
         expr = expr.split("(", 1)[1].lstrip()
     env = _ENV_ACCESS.match(expr)
@@ -6483,9 +6579,17 @@ def _simple_url(expr: str, bindings: dict, depth: int = 0) -> str | None:
             if name.startswith("process.env."):
                 return _ENV_MARK + name[12:]
             return bindings.get(name) or "*"
-        val = re.sub(r"\$\{([^}]+)\}|\$((?:env:)?\w+)", subst, literal[0][1:-1])
-        val = re.sub(r"%[sdv]", "*", val)
+        val = literal[0][1:-1]
+        if literal[0][0] != "'":
+            val = re.sub(r"\$\{([^}]+)\}|\$((?:env:)?\w+)", subst, val)
         expr = expr[literal.end():].lstrip()
+        if formatted:
+            if val.startswith("%s/") and expr.startswith(","):
+                base = _simple_url(expr[1:], bindings, depth+1)
+                if not base:
+                    return None
+                val = base.rstrip("/") + val[2:]
+            val = re.sub(r"%[sdv]", "*", val)
     elif var := re.match(r"\$?(\w+)(?:\.toString\(\))?", expr):
         val = bindings.get(var[1])
         expr = expr[var.end():].lstrip()
@@ -6511,9 +6615,10 @@ def _simple_url(expr: str, bindings: dict, depth: int = 0) -> str | None:
     return val
 
 
-def _simple_requests(text: str, powershell: bool = False) -> list:
+def _request_scope(text: str, powershell: bool, bindings: dict) -> list:
     code = _FLEET_QUOTE.sub(lambda m: " " * len(m[0]), text)
-    bindings = {}
+    if powershell:
+        code = re.sub(r"#[^\n]*", lambda m: " " * len(m[0]), code)
     rows = []
     # Consume bindings in source order. Keep arguments bounded even on long generated lines.
     events = [(m.start(), m, True) for m in _BIND_URL.finditer(code)]
@@ -6544,10 +6649,22 @@ def _simple_requests(text: str, powershell: bool = False) -> list:
     return rows
 
 
+def _simple_requests(text: str, powershell: bool = False) -> list:
+    outer, functions = _function_regions(text, _SIMPLE_FUNCTION)
+    bindings = {}
+    rows = _request_scope(outer, powershell, bindings)
+    for signature, body in functions:
+        params = set(re.findall(r"\b\w+\b", signature))
+        local = {key: value for key, value in bindings.items() if key not in params}
+        rows.extend(_request_scope(body, powershell, local))
+    return rows
+
+
 _SWIFT_ORIGIN = re.compile(
     r'\b(?:let|var)\s+(\w+)(?:\s*:\s*URL\??)?\s*=\s*(?:URL\s*\(\s*string\s*:\s*)?"(https?://[^"\n]+)"'
 )
 _SWIFT_TYPE = re.compile(r"\b(?:class|struct|enum|actor|extension)\s+(\w+)[^{\n]*\{")
+_SWIFT_FUNCTION = re.compile(r"\b(?:func\s+\w+|init[?!]?)\s*(?:<[^;{}]+>)?\s*\([^;{}]*\{")
 _SWIFT_APPEND = re.compile(
     r"\b((?:\w+\.)?\w+)((?:\s*\.\s*appending(?:PathComponent)?\s*\(\s*(?:path:\s*)?"
     r'(?:"(?:\\.|[^"\\])*"|[\w.]+)\s*\))+)'
@@ -6572,6 +6689,7 @@ def _swift_scopes(text: str):
 def _swift_constants(text: str) -> dict:
     constants = {}
     for owner, body in _swift_scopes(text):
+        body, _ = _function_regions(body, _SWIFT_FUNCTION)
         for match in _SWIFT_ORIGIN.finditer(body):
             prefix = owner + "." if owner else ""
             constants[prefix + match[1]] = match[2]
@@ -6582,11 +6700,8 @@ def _swift_constants(text: str) -> dict:
 
 def _swift_requests(text: str, constants: dict) -> list:
     rows = []
-    for owner, body in _swift_scopes(text):
-        origins = dict(constants)
-        for key, value in constants.items():
-            if owner and key.startswith(owner + "."):
-                origins[key.split(".", 1)[1]] = value
+
+    def scan(body, origins):
         for m in _SWIFT_ORIGIN.finditer(body):
             origins[m[1]] = m[2]
         for m in re.finditer(r'\b(\w+)\s*(?::\s*URL\??)?\s*=\s*(?:ProcessInfo\.processInfo\.environment\["(\w+)"\]|(\w+\.\w+))', body):
@@ -6613,6 +6728,19 @@ def _swift_requests(text: str, constants: dict) -> list:
                 append_url(source[1], source[2])
             elif literal.startswith(("https://", "http://")):
                 rows.append((literal, None))
+
+    for owner, body in _swift_scopes(text):
+        origins = dict(constants)
+        for key, value in constants.items():
+            if owner and key.startswith(owner + "."):
+                origins[key.split(".", 1)[1]] = value
+        outer, functions = _function_regions(body, _SWIFT_FUNCTION)
+        scan(outer, origins)
+        for signature, block in functions:
+            local = origins.copy()
+            for param in re.findall(r"\b(\w+)\s*:\s*(?:URL|String)\b", signature):
+                local.pop(param, None)
+            scan(signature + block, local)
     return rows
 
 
@@ -6620,35 +6748,61 @@ def _fallback_remote_tables(text: str) -> dict:
     """Conservatively follow simple JS imports and factories without TypeScript."""
     clients, reads = [], []
     bindings = {}
-    for imp in re.finditer(r"""\bimport\s+\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]""", text):
+    outer, functions = _function_regions(text, _SIMPLE_FUNCTION)
+    code = _FLEET_QUOTE.sub(lambda m: " " * len(m[0]), outer)
+    for imp in re.finditer(r"""\bimport\s+\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]""", outer):
+        if code[imp.start()] != "i":
+            continue
         for item in imp[1].split(","):
             parts = re.split(r"\s+as\s+", item.strip())
             if re.fullmatch(r"[\w$]+", parts[0]):
                 bindings[parts[-1]] = {"mod": imp[2], "orig": parts[0]}
-    urls = {}
-    for assign in re.finditer(r"\b(?:const|let|var)\s+(\w+)\s*=\s*", text):
-        if env := _ENV_ACCESS.match(text, assign.end()):
-            urls[assign[1]] = env[1]
-    for create in re.finditer(r"\bcreateClient\s*\(\s*", text):
-        env = _ENV_ACCESS.match(text, create.end())
-        var = re.match(r"\w+", text[create.end():])
-        name = env[1] if env else urls.get(var[0]) if var else None
-        if name not in _SUPABASE_ENV:
-            continue
-        prefix = text[max(0, create.start()-1024):create.start()]
-        decl = re.search(r"(?:(export)\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:\([^)]*\)\s*=>\s*)?$", prefix)
-        if not decl:
-            decl = re.search(r"(?:(export)\s+)?(?:async\s+)?function\s+(\w+)\s*\([^)]*\)[^{]*\{[^{}]*\breturn\s*$", prefix)
-        if decl:
-            bindings[decl[2]] = {"client": name}
-            if decl[1]:
-                clients.append([decl[2], name])
-    for assign in re.finditer(r"\b(?:let|const|var)\s+(\w+)\s*=\s*(?:await\s+)?(\w+)\s*\(", text):
-        if assign[2] in bindings and assign[2] != "createClient":
-            bindings[assign[1]] = bindings[assign[2]]
-    for m in re.finditer(r"""\b(\w+)(?:\s*\(\s*\))?\s*\.from\s*\(\s*['"]([\w.]+)['"]""", text):
-        if m[1] in bindings:
-            reads.append([bindings[m[1]], m[2]])
+
+    def source(expr, scope):
+        expr = re.sub(r"^(?:await\s+|\([^)]*\)\s*=>\s*)", "", expr.lstrip())
+        if env := _ENV_ACCESS.match(expr):
+            return {"env": env[1]}
+        if create := re.match(r"createClient\s*\(\s*", expr):
+            arg = expr[create.end():]
+            env = _ENV_ACCESS.match(arg)
+            var = re.match(r"\w+", arg)
+            name = env[1] if env else scope.get(var[0], {}).get("env") if var else None
+            return {"client": name} if name in _SUPABASE_ENV else {}
+        match = re.match(r"(\w+)\s*(?=[(;,\n)]|$)", expr)
+        return scope.get(match[1], {}) if match else {}
+
+    events = re.compile(
+        r"\b(?:(export)\s+)?(?:(?:const|let|var)\s+)?(\w+)\s*=(?![=>])"
+        r"|\b(\w+)(?:\s*\(\s*\))?\s*\.from\s*\(|\b(return)\b"
+    )
+
+    def scan(body, scope):
+        masked = _FLEET_QUOTE.sub(lambda m: " " * len(m[0]), body)
+        returned = set()
+        for event in events.finditer(masked):
+            expr = body[event.end():event.end()+1024]
+            if event[2]:
+                ref = scope[event[2]] = source(expr, scope)
+                if event[1] and ref.get("client"):
+                    clients.append([event[2], ref["client"]])
+            elif event[3]:
+                ref = scope.get(event[3], {})
+                literal = _FLEET_QUOTE.match(expr.lstrip())
+                if literal and (ref.get("mod") or ref.get("client")):
+                    reads.append([ref, literal[0][1:-1]])
+            elif event[4]:
+                returned.add(source(expr, scope).get("client"))
+        return next(iter(returned)) if len(returned) == 1 else None
+
+    scan(outer, bindings)
+    for signature, body in functions:
+        args = set(re.findall(r"\b\w+\b", signature.partition("(")[2]))
+        env = scan(body, {k: v for k, v in bindings.items() if k not in args})
+        fn = re.match(r"(?:(export)\s+)?(?:async\s+)?function\s+(\w+)", signature)
+        if fn and env:
+            bindings[fn[2]] = {"client": env}
+            if fn[1]:
+                clients.append([fn[2], env])
     return {"fleet_clients": clients, "fleet_reads": reads}
 
 
@@ -6656,6 +6810,7 @@ def _supabase_calls(records: dict, files: set[str], ts_ctx: dict, prior: dict, t
     """Match only a constructed client or its exact, directly imported export."""
     exported = {}
     for rel, rec in records.items():
+        _check_cleanroom_strings((rel, rec.get("fleet_clients"), rec.get("fleet_reads")), "Supabase binding")
         for name, env in rec.get("fleet_clients", ()):
             if env in _SUPABASE_ENV:
                 exported.setdefault(rel, {})[name] = _SUPABASE_ENV[env]
@@ -10556,6 +10711,212 @@ def _invariant_report(graph: dict, root: Path | None, args, impact: dict | None 
     return result
 '''
 
+# --- BEGIN MODULE: _68_fleet_contracts.py ---
+_EMBEDDED['_68_contracts'] = r'''_load_section("_30_external")
+
+_VERIFIED_SECTIONS = ("http_contracts", "mobile_contracts", "xrepo_supabase")
+_WEBHOOK_PROVIDER = re.compile(r"(?:^|[/-])(stripe|clerk|resend|twilio|github|sentry|plaid|usdc|stream)(?=[/-]|$)", re.I)
+
+
+def _contract_file(value: object) -> bool:
+    return isinstance(value, str) and _validate_rel_spec(value) == value and not re.search(r"[\x00-\x1f]", value)
+
+
+def _route_receivers(loaded: dict) -> tuple:
+    """Index actual HTTP routes. Keep independent handlers for the same URL."""
+    routes = collections.defaultdict(lambda: collections.defaultdict(list))
+    webhooks = []
+    for repo, (_, graph) in sorted(loaded.items()):
+        for row in graph["nodes"].get("routes", ()):
+            if not isinstance(row, dict) or row.get("kind", "api-route") not in HTTP_ROUTE_KINDS:
+                continue
+            route = row.get("route")
+            if not isinstance(route, str) or not _contract_file(row.get("file")):
+                continue
+            path = _normalized_fleet_path(route, repo)
+            if not path:
+                continue
+            routes[repo][path].append(row)
+            if re.search(r"/webhooks?(?:/|$)", path, re.I) and (provider := _WEBHOOK_PROVIDER.search(path)):
+                webhooks.append({"provider": provider[1].lower(), "receiver_repo": repo,
+                                 "receiver_file": row["file"], "route": route})
+    return routes, webhooks
+
+
+def _route_receiver(index: dict, path: str, method: str | None) -> tuple[dict | None, str]:
+    # Prefer the literal endpoint over a sibling dynamic route. An unknown
+    # caller parameter must never fan out to unrelated literal endpoints.
+    candidates = index.get(path, [])
+    if not candidates:
+        segments = path.split("/")
+        for pattern, handlers in index.items():
+            if "[param]" not in pattern:
+                continue
+            parts = pattern.split("/")
+            if len(parts) == len(segments) and all(
+                server == client or server == "[param]" for server, client in zip(parts, segments)
+            ):
+                candidates.extend(handlers)
+    if not candidates:
+        return None, "route_unmatched"
+    if method:
+        candidates = [r for r in candidates if not r.get("methods") or any(
+            isinstance(verb, str) and verb.upper() in (method, "ANY", "*") for verb in r["methods"]
+        )]
+        if not candidates:
+            return None, "method_mismatch"
+    if len(candidates) > 1:
+        return None, "ambiguous_route"
+    return candidates[0], ""
+
+
+def _stitch_service_calls(loaded: dict) -> dict:
+    """Join caller facts only to the registered receiver's own route or table."""
+    _check_cleanroom_strings(FLEET_SERVICE_REGISTRY, "fleet service registry")
+    routes, webhooks = _route_receivers(loaded)
+    table_indexes = {}
+    contracts = {key: [] for key in _VERIFIED_SECTIONS}
+    contracts["external_webhooks"] = webhooks
+    diagnostics = contracts["unverified_or_external_http"] = []
+    for repo, (_, graph) in sorted(loaded.items()):
+        calls = graph["nodes"].get("external_http_calls", [])
+        if not isinstance(calls, list):
+            continue
+        for call in calls[:EXTERNAL_CALL_LIMIT]:
+            if not isinstance(call, dict) or not _contract_file(call.get("file")):
+                continue
+            kind, target = call.get("kind"), call.get("target_service")
+            if (not isinstance(target, str) or not _safe_repo_token(target)
+                    or target == repo or kind not in ("http", "mobile", "xrepo-supabase")):
+                continue
+            edge = {"caller_repo": repo, "caller_file": call["file"], "kind": kind, "receiver_repo": target}
+            service = FLEET_SERVICE_REGISTRY.get(target)
+            reason = ""
+            if service is None:
+                reason = "unknown_service"
+            elif service.get("external_target"):
+                reason = "external_target"
+            elif target not in loaded:
+                reason = "receiver_missing"
+            if kind == "xrepo-supabase":
+                names = call.get("tables")
+                if not isinstance(names, list):
+                    continue
+                tables = {} if reason else loaded[target][1]["nodes"].get("sql_tables", {})
+                if target not in table_indexes:
+                    table_indexes[target] = _build_sql_ref_index(tables, {})
+                for name in sorted({n for n in names if isinstance(n, str) and _TABLE_LITERAL.fullmatch(n)}):
+                    matches, ambiguous = _resolve_sql_table_ref(name, tables, table_indexes[target])
+                    row = tables[matches[0]] if len(matches) == 1 else {}
+                    if (len(matches) != 1 or row.get("defined") is False
+                            or row.get("dialect") in ("sqlite", "duckdb")
+                            or row.get("kind", "sql-table") != "sql-table"):
+                        why = reason or ("ambiguous_table" if ambiguous else "table_unmatched")
+                        diagnostics.append({**edge, "table": name, "verified": False, "reason": why})
+                        continue
+                    table_edge = {**edge, "table": matches[0], "verified": True}
+                    sources = [f for f in (row.get("file"), *(row.get("sql_files") or ())) if _contract_file(f)]
+                    if sources:
+                        table_edge["receiver_file"] = sources[0]
+                        if others := sorted(set(sources) - {sources[0]}):
+                            table_edge["receiver_files"] = others
+                    contracts["xrepo_supabase"].append(table_edge)
+                continue
+            raw_path = call.get("path", call.get("route"))
+            if not isinstance(raw_path, str) or not (path := _normalized_fleet_path(raw_path, target)):
+                continue
+            method = call.get("method")
+            if method is not None:
+                if not isinstance(method, str) or method.lower() not in HTTP_METHODS_LOWER:
+                    continue
+                edge["method"] = method = method.upper()
+            receiver = None
+            if not reason:
+                receiver, reason = _route_receiver(routes.get(target, {}), path, method)
+            if not receiver:
+                diagnostics.append({**edge, "path": path, "verified": False, "reason": reason})
+                continue
+            edge.update(verified=True, route=receiver["route"], receiver_file=receiver["file"])
+            if path != receiver["route"]:
+                edge["caller_path"] = path
+            files = sorted({f for f in receiver.get("handler_files", ()) if _contract_file(f)} - {receiver["file"]})
+            if files:
+                edge["receiver_files"] = files
+            contracts["mobile_contracts" if kind == "mobile" else "http_contracts"].append(edge)
+    return contracts
+
+
+def _service_markdown(contracts: dict) -> list[str]:
+    lines = []
+    for key, title in (
+        ("http_contracts", "HTTP Contracts"),
+        ("mobile_contracts", "Mobile Contracts"),
+        ("xrepo_supabase", "Cross-Repo Supabase"),
+        ("external_webhooks", "External Webhooks"),
+        ("unverified_or_external_http", "Unverified or External Calls (diagnostic only)"),
+    ):
+        rows = contracts[key]
+        if not rows:
+            continue
+        lines.extend(["", f"## {title} ({len(rows)})", ""])
+        for row in rows[:12]:
+            caller = row.get("caller_repo") or row["provider"]
+            label = row.get("route") or row.get("table") or row["path"]
+            verb = row.get("method", "")
+            detail = f" ({row['reason']})" if "reason" in row else ""
+            lines.append(f"- `{caller}` → `{row['receiver_repo']}` · `{(verb + ' ' + label).strip()}`{detail}")
+        if len(rows) > 12:
+            lines.append(f"- {len(rows) - 12} more in the JSON graph")
+    return lines
+
+
+def _service_impact(contracts: dict, repo: str, target: str, matched_files: list[str], downstream: dict) -> tuple:
+    """Use only verified contracts for inbound consumers and outbound providers."""
+    hits = {key: [] for key in (*_VERIFIED_SECTIONS, "external_webhooks")}
+    providers = {}
+    files = set(matched_files)
+    files.add(target.removeprefix("./").replace("\\", "/"))
+
+    def matches(row: dict, side: str) -> bool:
+        if row.get(side + "_repo") != repo:
+            return False
+        if not target or row.get(side + "_file") in files or files.intersection(row.get(side + "_files", ())):
+            return True
+        if "table" in row:
+            table = row["table"].lower()
+            return target.lower() in (table, table.rsplit(".", 1)[-1])
+        if target.startswith("/"):
+            service = row["receiver_repo"]
+            query = _normalized_fleet_path(target, service)
+            return bool(query and query in (
+                _normalized_fleet_path(row["route"], service), row.get("caller_path")
+            ))
+        return False
+
+    def add_file(index, peer, file, edge):
+        if not file:
+            return
+        rows = index.setdefault(peer, [])
+        if not any(item["file"] == file for item in rows):
+            rows.append({"file": file, "kind": edge["kind"], "verified": True})
+
+    for section in _VERIFIED_SECTIONS:
+        for edge in contracts[section]:
+            if edge.get("verified") is not True:
+                continue
+            if matches(edge, "receiver"):
+                add_file(downstream, edge["caller_repo"], edge["caller_file"], edge)
+            elif matches(edge, "caller"):
+                add_file(providers, edge["receiver_repo"], edge.get("receiver_file"), edge)
+                for file in edge.get("receiver_files", ()):
+                    add_file(providers, edge["receiver_repo"], file, edge)
+            else:
+                continue
+            hits[section].append(edge)
+    hits["external_webhooks"] = [row for row in contracts["external_webhooks"] if matches(row, "receiver")]
+    return hits, providers
+'''
+
 # --- BEGIN MODULE: _70_queries_cli.py ---
 def _sql_rpc_base_name(key: str) -> str:
     """Strip `(args)` signature and optional schema prefix: `public.get_orders(uuid)` -> `get_orders`."""
@@ -10904,10 +11265,11 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     is_file_q = _looks_like_file_path(q)
     q_short = q_low if is_file_q else _sql_rpc_base_name(q_low)
     q_rel = re.sub(r"^\./+", "", q.replace("\\", "/"))
-    files_map = graph["nodes"]["files"]
-    routes = graph["nodes"]["routes"]
-    sql_rpcs = graph["nodes"]["sql_rpcs"]
-    sql_tables = graph["nodes"]["sql_tables"]
+    # Older schema-1 graphs can omit unused surfaces.
+    files_map = graph["nodes"].get("files", {})
+    routes = graph["nodes"].get("routes", [])
+    sql_rpcs = graph["nodes"].get("sql_rpcs", {})
+    sql_tables = graph["nodes"].get("sql_tables", {})
 
     matched_tables: dict[str, dict] = {}
     matched_views: dict[str, dict] = {}
@@ -12763,6 +13125,7 @@ def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 
 
 def _load_all_hydrated_graphs(*, only_repo: str | None = None) -> dict[str, tuple[str, dict]]:
     """Load newest hydrated graph per non-cleanroom repo from CI cache (aligned with tool_version & TTL)."""
+    _check_cleanroom_strings(only_repo, "hydrated repository")
     cdir = _ci_cache_dir()
     dfd = _open_verified_private_dir_safe(cdir, create=False)
     if dfd is None:
@@ -12775,8 +13138,7 @@ def _load_all_hydrated_graphs(*, only_repo: str | None = None) -> dict[str, tupl
                 continue
             if only_repo and name.rsplit("-", 1)[0] != only_repo:
                 continue
-            if _match_cleanroom(name):
-                continue
+            _check_cleanroom_strings(name, "hydrated filename")
             try:
                 fd = os.open(
                     name,
@@ -12806,15 +13168,13 @@ def _load_all_hydrated_graphs(*, only_repo: str | None = None) -> dict[str, tupl
                 if len(raw) > CI_GRAPH_MAX_UNCOMPRESSED_BYTES:
                     continue
                 obj = json.loads(raw.decode("utf-8"))
-            except (OSError, EOFError, zlib.error, ValueError, json.JSONDecodeError):
+            except (OSError, EOFError, zlib.error, ValueError, RecursionError):
                 continue
             m_fn = re.fullmatch(r"([A-Za-z0-9._-]+)-([0-9a-f]{12})\.json\.gz", name)
             if not m_fn:
                 continue
             fn_repo, fn_sha12 = m_fn.group(1), m_fn.group(2)
-            if _match_cleanroom(fn_repo):
-                continue
-            valid_sha = _validate_ci_graph_obj(obj, fn_repo, fn_sha12, allow_prev_minor=True)
+            valid_sha = _validate_ci_graph_obj(obj, fn_repo, fn_sha12, allow_same_schema_older_minor=True)
             if valid_sha is None:
                 continue
             sha = valid_sha[:12]
@@ -12832,6 +13192,8 @@ def _build_fleet_graph(
 ) -> tuple[dict, str]:
     """Stitch all hydrated non-cleanroom repo-graph.json artifacts into a cross-repo contract graph."""
     loaded = hydrated_graphs if hydrated_graphs is not None else _load_all_hydrated_graphs()
+    _load_section("_68_contracts")
+    _check_cleanroom_strings(loaded, "fleet graph input")
     repos_summary: dict[str, dict] = {}
     pkg_consumers: dict[str, dict[str, list[dict]]] = collections.defaultdict(lambda: collections.defaultdict(list))
     ci_pin_consumers: dict[str, list[dict]] = collections.defaultdict(list)
@@ -12950,6 +13312,7 @@ def _build_fleet_graph(
         "repo_count": len(repos_summary),
         "repos": repos_summary,
         "contracts": {
+            **_stitch_service_calls(loaded),
             "shared_packages": {
                 pkg: {
                     "provider_repo": pkg_providers.get(pkg, "unknown"),
@@ -13007,6 +13370,7 @@ def _build_fleet_graph(
                 f"- **`{dc_repo}`** (`{dc_info.get('source', 'designs.json')}`): `{dc_info.get('total_designs', 0)}` entries, `{dc_info.get('pieces_dirs', 0)}` piece dirs"
                 + (f" — apps: {apps}" if apps else "")
             )
+    md_lines.extend(_service_markdown(fg["contracts"]))
     md_lines.append("")
     return fg, _markdown_text("\n".join(md_lines))
 
@@ -13108,8 +13472,11 @@ def _query_fleet_impact(query: str, topology_path: Path | None = None) -> dict:
     if target_repo == "fleet-ci-gate":
         ci_downstream = sorted(r for r in loaded if r != "fleet-ci-gate")
 
+    contracts, providers = _service_impact(
+        fg["contracts"], target_repo, target_sub, matched_provider_files, downstream,
+    )
     return {
-        "ok": bool(local_br or downstream or ci_downstream or target_repo in loaded),
+        "ok": bool(local_br or downstream or providers or ci_downstream or target_repo in loaded),
         "query": q,
         "repo": target_repo,
         "target": target_sub,
@@ -13117,6 +13484,9 @@ def _query_fleet_impact(query: str, topology_path: Path | None = None) -> dict:
         "local_blast_radius": local_br,
         "cross_repo_consumers": downstream,
         "cross_repo_consumer_files": sum(len(v) for v in downstream.values()),
+        "cross_repo_providers": providers,
+        "cross_repo_provider_files": sum(len(v) for v in providers.values()),
+        "contracts": contracts,
         "ci_downstream_repos": ci_downstream,
     }
 
@@ -14028,6 +14398,8 @@ _EMBEDDED['_70_admin'] = r'''def _run_admin_command(cmd: str, rest: list[str]) -
             print(f"Fleet impact `{args.target}` (ok={res['ok']}, cross_repo_files={res.get('cross_repo_consumer_files', 0)})")
             for rn, flist in sorted((res.get("cross_repo_consumers") or {}).items()):
                 print(f"  {rn}: {len(flist)} file(s) — " + ", ".join(x["file"] for x in flist[:6]))
+            for rn, flist in sorted((res.get("cross_repo_providers") or {}).items()):
+                print(f"  Calls {rn}: {len(flist)} file(s) — " + ", ".join(x["file"] for x in flist[:6]))
             if res.get("error"):
                 print(f"fleet-repo-map fleet-impact: ERROR {res['error']}", file=sys.stderr)
             if res.get("ci_downstream_repos"):
@@ -14532,8 +14904,9 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if argv is not None:
+    if __name__ != "__main__" or argv is not None:
         _check_cleanroom_strings(raw_argv, "argument")
+        _check_cleanroom_strings(FLEET_SERVICE_REGISTRY, "fleet service registry")
     sub_cmd, sub_rest = _split_subcommand_argv(raw_argv)
     if sub_cmd is not None:
         return _run_subcommand(sub_cmd, sub_rest)
