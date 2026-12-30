@@ -11,12 +11,61 @@ SQLITE_IDX_SCHEMA_VERSION = 1
 SQLITE_CACHE_MAX_FILES = 16
 SQLITE_CACHE_MAX_BYTES = 128 * 1024 * 1024
 SQLITE_CACHE_TTL_S = 14 * 86400
-SQLITE_CACHE_FILE_RE = re.compile(r"^graph-idx-(?:ci-[A-Za-z0-9._-]+-[0-9a-f]{12}|live-[0-9a-f]{24})\.sqlite$")
+# Evict both the original SHA-only names and worktree-specific CI names.
+SQLITE_CACHE_FILE_RE = re.compile(r"^graph-idx-(?:ci-[A-Za-z0-9._-]+-[0-9a-f]{12}(?:-[0-9a-f]{12})?|live-[0-9a-f]{24})\.sqlite$")
 INDEXED_COMMANDS = frozenset({
     "health", "risk-rank", "slice", "blast-radius", "diff-impact", "tests-for", "pack", "brief",
 })
 _INDEX_ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, AttributeError, OverflowError,
                  RecursionError) + ((sqlite3.Error,) if sqlite3 is not None else ())
+
+
+def _ci_index_key(repo: str, sha: str, fp: str) -> str | None:
+    name = _ci_cache_filename(repo, sha)
+    return f"ci-{name.removesuffix('.json.gz')}-{fp[:12]}" if name else None
+
+
+def _index_key(graph: dict, fp: str) -> str:
+    if graph.get("hydrated_from_ci") and not graph.get("incremental_overlay"):
+        key = _ci_index_key(graph["repo"], graph["git_head"], fp)
+        if key:
+            return key
+    return "live-" + fp[:24]
+
+
+def _index_candidates(root: Path, state: _GitState, fp: str):
+    if not state.changes and _ci_eligible(root, state):
+        repo = _repo_name(root, state.info)
+        if not _match_cleanroom(repo):
+            key = _ci_index_key(repo, state.head_sha, fp)
+            if key:
+                yield key
+    yield "live-" + fp[:24]
+
+
+def _live_graph_stamp(dfd: int, root: Path) -> str:
+    token = hashlib.sha256(os.fsencode(f"{root}|graph|full|")).hexdigest()[:24]
+    try:
+        st = os.stat(f"graph-{token}.json.gz", dir_fd=dfd, follow_symlinks=False)
+        return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+    except FileNotFoundError:
+        return ""
+
+
+def _index_uri(directory: Path, dfd: int, name: str, options: str) -> str:
+    # On Linux anchor SQLite's path resolution to the same verified directory.
+    pinned = Path(f"/proc/self/fd/{dfd}")
+    parent = pinned if pinned.is_dir() else directory.absolute()
+    return (parent / name).as_uri() + "?" + options
+
+
+def _private_index_file(st: os.stat_result) -> bool:
+    return (stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600
+            and st.st_nlink == 1 and st.st_uid == os.getuid())
+
+
+# --- DEFER: _60_writer ---
+_load_section("_20_json")
 
 _INDEX_SCHEMA = """
 PRAGMA journal_mode=OFF;
@@ -47,34 +96,9 @@ def _index_json(value) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=True)
 
 
-def _index_key(graph: dict, fp: str) -> str:
-    if graph.get("hydrated_from_ci") and not graph.get("incremental_overlay"):
-        name = _ci_cache_filename(graph["repo"], graph["git_head"])
-        if name:
-            return "ci-" + name.removesuffix(".json.gz")
-    return "live-" + fp[:24]
-
-
-def _index_candidates(root: Path, state: _GitState, fp: str):
-    if not state.changes and _ci_eligible(root, state):
-        repo = _repo_name(root, state.info)
-        if not _match_cleanroom(repo):
-            name = _ci_cache_filename(repo, state.head_sha)
-            if name:
-                yield "ci-" + name.removesuffix(".json.gz")
-    yield "live-" + fp[:24]
-
-
-def _live_graph_stamp(dfd: int, root: Path) -> str:
-    token = hashlib.sha256(os.fsencode(f"{root}|graph|full|")).hexdigest()[:24]
-    try:
-        st = os.stat(f"graph-{token}.json.gz", dir_fd=dfd, follow_symlinks=False)
-        return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
-    except FileNotFoundError:
-        return ""
-
-
-def _populate_index(db, key: str, fp: str, graph: dict, built_ns: int, live_stamp: str) -> None:
+def _populate_index(db, key: str, fp: str, graph: dict, live_stamp: str) -> None:
+    _load_section("_70_health")
+    _load_section("_70_risk")
     nodes = graph["nodes"]
     db.executescript(_INDEX_SCHEMA)
     db.execute(f"PRAGMA user_version={SQLITE_IDX_SCHEMA_VERSION}")
@@ -85,7 +109,7 @@ def _populate_index(db, key: str, fp: str, graph: dict, built_ns: int, live_stam
     meta = {
         "schema_version": str(SQLITE_IDX_SCHEMA_VERSION), "tool_version": VERSION,
         "cache_version": str(LIVE_CACHE_VERSION), "key": key, "fingerprint": fp,
-        "built_ns": str(built_ns), "live_stamp": live_stamp,
+        "ci_sha": graph.get("hydrated_sha", ""), "live_stamp": live_stamp,
         "graph_json": _index_json(header),
         "health_json": _index_json(_compute_repo_health(graph)),
         "risk_rank_top200_json": _index_json(_compute_risk_rank(graph, top_n=200)),
@@ -128,18 +152,6 @@ def _populate_index(db, key: str, fp: str, graph: dict, built_ns: int, live_stam
     db.commit()
 
 
-def _index_uri(directory: Path, dfd: int, name: str, options: str) -> str:
-    # On Linux anchor SQLite's path resolution to the same verified directory.
-    pinned = Path(f"/proc/self/fd/{dfd}")
-    parent = pinned if pinned.is_dir() else directory.absolute()
-    return (parent / name).as_uri() + "?" + options
-
-
-def _private_index_file(st: os.stat_result) -> bool:
-    return (stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600
-            and st.st_nlink == 1 and st.st_uid == os.getuid())
-
-
 def _save_sqlite_index(graph: dict, fp: str, root: Path) -> Path | None:
     if (sqlite3 is None or graph.get("incomplete") or graph.get("sparse")
             or graph.get("stats", {}).get("ts_parser") == "partial-regex-fallback"):
@@ -169,15 +181,13 @@ def _save_sqlite_index(graph: dict, fp: str, root: Path) -> Path | None:
             os.fchmod(fd, 0o600)
             db = sqlite3.connect(_index_uri(directory, dfd, tmp, "mode=rw"), uri=True, timeout=0)
             try:
-                built_ns = time.time_ns()
-                _populate_index(db, key, fp, graph, built_ns, _live_graph_stamp(dfd, root))
+                _populate_index(db, key, fp, graph, _live_graph_stamp(dfd, root))
             finally:
                 db.close()
             st = os.fstat(fd)
             if (not _private_index_file(st) or not 0 < st.st_size <= SQLITE_CACHE_MAX_BYTES
                     or not os.path.samestat(st, os.stat(tmp, dir_fd=dfd, follow_symlinks=False))):
                 return None
-            os.utime(fd, ns=(built_ns, built_ns))
             os.fsync(fd)
             os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
             _evict_cache_family(dfd, directories, name, SQLITE_CACHE_MAX_FILES, SQLITE_CACHE_MAX_BYTES,
@@ -196,6 +206,7 @@ def _save_sqlite_index(graph: dict, fp: str, root: Path) -> Path | None:
     return None
 
 
+# --- END DEFER ---
 class _IndexedRecords(Mapping):
     """A lazy file or SQL-object map with query-local row reuse."""
 
@@ -284,7 +295,7 @@ class _IndexedRoutes:
         )
 
 
-def _indexed_graph(db, key: str, fp: str, cmd: str, mtime_ns: int, live_stamp: str) -> dict:
+def _indexed_graph(db, key: str, fp: str, cmd: str, head_sha: str | None, live_stamp: str) -> dict:
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("PRAGMA query_only=ON")
     if db.execute("PRAGMA user_version").fetchone()[0] != SQLITE_IDX_SCHEMA_VERSION:
@@ -293,9 +304,16 @@ def _indexed_graph(db, key: str, fp: str, cmd: str, mtime_ns: int, live_stamp: s
     if (meta["schema_version"] != str(SQLITE_IDX_SCHEMA_VERSION) or meta["tool_version"] != VERSION
             or meta["cache_version"] != str(LIVE_CACHE_VERSION) or meta["key"] != key or meta["fingerprint"] != fp):
         raise ValueError("stale index")
-    if meta["built_ns"] != str(mtime_ns) or (key.startswith("live-") and meta["live_stamp"] != live_stamp):
-        raise ValueError("modified index or source graph")
+    if key.startswith("live-") and meta["live_stamp"] != live_stamp:
+        raise ValueError("modified source graph")
     graph = json.loads(meta["graph_json"])
+    # Compare complete SHAs, never just the abbreviated filename. Sidecar
+    # mtimes are for eviction only and may have whole-second resolution.
+    ci_sha = head_sha if key.startswith("ci-") else graph.get("hydrated_base_sha", "")
+    if meta["ci_sha"] != ci_sha or graph.get("hydrated_sha", "") != ci_sha:
+        raise ValueError("mismatched CI artifact")
+    if graph.get("hydrated_from_ci") and graph["git_head"] != head_sha:
+        raise ValueError("mismatched checkout")
     if (graph["schema_version"] != GRAPH_SCHEMA_VERSION or graph["incomplete"]
             or _index_key(graph, fp) != key or not _tool_version_compatible(graph["tool_version"])):
         raise ValueError("mismatched graph")
@@ -336,9 +354,11 @@ def _run_indexed_query(cmd, args, root: Path, state: _GitState, fp: str, diff_fi
                         continue
                     uri = _index_uri(directory, dfd, name, "mode=ro&immutable=1")
                     db = sqlite3.connect(uri, uri=True, timeout=0)
-                    if not os.path.samestat(st, os.stat(name, dir_fd=dfd, follow_symlinks=False)):
+                    st = os.fstat(fd)
+                    if (not _private_index_file(st)
+                            or not os.path.samestat(st, os.stat(name, dir_fd=dfd, follow_symlinks=False))):
                         continue
-                    graph = _indexed_graph(db, key, fp, cmd, st.st_mtime_ns, _live_graph_stamp(dfd, root))
+                    graph = _indexed_graph(db, key, fp, cmd, state.head_sha, _live_graph_stamp(dfd, root))
                     return _run_graph_query(cmd, args, root, graph, True, diff_files)
                 except _INDEX_ERRORS:
                     continue

@@ -141,7 +141,8 @@ class GoldenRepo(RepoCase):
             self.assertEqual(left, right, path)
 
     def oracle(self, changed, target, sql):
-        incremental = self.graph("--live")
+        # A fresh process cannot borrow builders compiled while seeding the CI graph.
+        incremental = self.cli("graph", "--live")
         self.assertTrue(incremental.get("incremental_overlay"), incremental.get("errors"))
         self.assertTrue(incremental["hydrated_from_ci"])
         self.assertEqual(incremental["hydrated_base_sha"], self.sha)

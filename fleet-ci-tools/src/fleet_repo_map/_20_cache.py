@@ -132,83 +132,6 @@ LIVE_CACHE_FILE_RE = re.compile(r"^(?:(?:graph|snapshot|snap|map)-[0-9a-f]{24}|l
 CI_CACHE_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+-[0-9a-f]{12}\.json\.gz$")
 
 
-def _evict_cache_dir_fd(
-    dfd: int,
-    keep_name: str | None = None,
-    max_files: int | None = None,
-    max_bytes: int | None = None,
-    ttl_s: int | None = None,
-    owned_re: re.Pattern[str] | None = None,
-) -> tuple[int, int]:
-    """Enforce TTL, file count, and byte cap on a verified dir_fd; return (kept_files, kept_bytes).
-
-    Only considers filenames matching `owned_re` (default: LIVE_CACHE_FILE_RE) so custom
-    cache dirs (`FLEET_REPO_MAP_CACHE_DIR`) never touch or delete unrelated JSON files.
-    """
-    limit_files = LIVE_CACHE_MAX_FILES if max_files is None else max(0, max_files)
-    limit_bytes = LIVE_CACHE_MAX_BYTES if max_bytes is None else max(0, max_bytes)
-    eff_ttl_s = LIVE_CACHE_TTL_S if ttl_s is None else ttl_s
-    eff_re = LIVE_CACHE_FILE_RE if owned_re is None else owned_re
-    now = time.time()
-    entries: list[tuple[float, str, int]] = []
-    keep_count = 0
-    keep_bytes = 0
-    try:
-        with os.scandir(dfd) as it:
-            for ent in it:
-                name = ent.name
-                # Writers use .<name>.<nonce>.tmp or .<name>.<pid>.<nonce>.tmp.
-                is_tmp = name.startswith(".") and name.endswith(".tmp") and any(
-                    eff_re.fullmatch(name[1:].rsplit(".", parts)[0]) for parts in (2, 3)
-                )
-                if eff_re is LIVE_CACHE_FILE_RE and re.fullmatch(r"\.[A-Za-z0-9_-]+\.\d+\.tmp", name):
-                    is_tmp = True  # legacy live writer
-                is_cache = bool(eff_re.fullmatch(name))
-                if not is_cache and not is_tmp:
-                    continue
-                try:
-                    st = ent.stat(follow_symlinks=False)
-                    if not stat.S_ISREG(st.st_mode):
-                        continue
-                    if hasattr(os, "getuid") and st.st_uid != os.getuid():
-                        continue
-                except OSError:
-                    continue
-                if is_tmp:
-                    if (now - st.st_mtime) > 300:
-                        try:
-                            os.unlink(name, dir_fd=dfd)
-                        except OSError:
-                            pass
-                    continue
-                if keep_name and name == keep_name:
-                    keep_count += 1
-                    keep_bytes += st.st_size
-                    continue
-                if eff_ttl_s > 0 and (now - st.st_mtime) > eff_ttl_s:
-                    try:
-                        os.unlink(name, dir_fd=dfd)
-                    except OSError:
-                        pass
-                    continue
-                entries.append((st.st_mtime, name, st.st_size))
-        allowed_files = max(0, limit_files - keep_count)
-        total_bytes = keep_bytes + sum(sz for _, _, sz in entries)
-        entries.sort(key=lambda x: x[0])
-        while entries and (len(entries) > allowed_files or total_bytes > limit_bytes):
-            _, old_name, old_sz = entries.pop(0)
-            try:
-                os.unlink(old_name, dir_fd=dfd)
-                total_bytes -= old_sz
-            except FileNotFoundError:
-                total_bytes -= old_sz
-            except OSError:
-                continue
-        return keep_count + len(entries), total_bytes
-    except OSError:
-        return keep_count + len(entries), keep_bytes + sum(sz for _, _, sz in entries)
-
-
 DIRECT_DISCOVERY_EXACT = frozenset({
     "package.json", "tsconfig.json", ".codex/context-manifest.json", "docs/INDEX.md",
     "src/lib/api-route-manifest.generated.ts", "src/lib/runtime-migration-catalog.generated.ts",
@@ -245,7 +168,7 @@ def _discovery_path(rel: str) -> bool:
         return True
     if (parts[-1].startswith(".env") or clean.endswith((".log", ".tsbuildinfo"))
             or fnmatch.fnmatchcase(parts[-1], "..gitignore.*.replaced")
-            or any(seg in {".vercel", ".supabase", ".playwright-mcp", ".claude", "tmp", "logs"} for seg in dirs)):
+            or any(seg in {".vercel", ".supabase", ".playwright-mcp", ".claude"} for seg in dirs)):
         return False
     if parts[0] not in ("src", "app", "lib", "web", "apps"):
         return False
@@ -280,6 +203,7 @@ class _GitState:
         self.head_sha = info.head_sha
         self.ls_files = ls_files
         self.status_z = status_z
+        self.route_digest: bytes | None = b""  # Empty until scanned, None on unsafe input.
         self.changes = []
         self.ignored = []
         for xy, rel, old in _status_records(status_z):
@@ -309,7 +233,9 @@ class _GitState:
         return self._merge_base
 
 
-def _collect_git_state(root_res: Path, info: _GitInfo | None = None) -> _GitState | None:
+def _collect_git_state(
+    root_res: Path, info: _GitInfo | None = None, *, scan_routes: bool = False,
+) -> _GitState | None:
     """Share HEAD, index, porcelain and ignored entries between all cache decisions."""
     env = _sanitized_git_env()
 
@@ -324,9 +250,38 @@ def _collect_git_state(root_res: Path, info: _GitInfo | None = None) -> _GitStat
             info.sparse = bool(info.sparse_path and os.path.lexists(info.sparse_path))
         # --ignored=matching collapses ignored trees while preserving individual paths
         # matched within tracked directories. Never feed !! records to diff-impact.
-        status_z = read(["-c", "core.trustctime=true", "status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"])
-        ls_files = read(["ls-files", "-v", "-s", "-z"])
-        return _GitState(root_res, info, ls_files, status_z)
+        status_args = ["-c", "core.trustctime=true", "status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"]
+        snapshot = None
+
+        def read_checkout():
+            nonlocal snapshot
+            try:
+                # Keep Git operations ordered. Status can refresh the index.
+                status = read(status_args)
+                snapshot = _GitState(root_res, info, read(["ls-files", "-v", "-s", "-z"]), status)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return  # A failed Git operation disables both caches.
+
+        # The route tree does not depend on Git. Perform all path checks on
+        # the calling thread and drain Git's pipes while the tree is scanned.
+        if not scan_routes:
+            read_checkout()
+            return snapshot
+        import threading
+        worker = threading.Thread(target=read_checkout)
+        try:
+            worker.start()
+        except RuntimeError:  # Resource-constrained hosts can still scan serially.
+            read_checkout()
+            route_digest = _route_discovery_digest(root_res)
+        else:
+            try:
+                route_digest = _route_discovery_digest(root_res)
+            finally:
+                worker.join()
+        if snapshot is not None:
+            snapshot.route_digest = route_digest
+        return snapshot
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
 
@@ -424,6 +379,114 @@ def _fingerprint_route_tree(root: Path, prefix: str, digest) -> bool:
     return True
 
 
+def _route_discovery_digest(root_res: Path) -> bytes | None:
+    """Fingerprint every route source root, failing closed on links and read errors."""
+    h = hashlib.sha256()
+    try:
+        fp_route_roots: list[str] = ["src", "app", "lib"]
+        for mroot in ("web", "apps"):
+            mp = root_res / mroot
+            try:
+                mst = os.lstat(str(mp))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+            if stat.S_ISLNK(mst.st_mode):
+                return None
+            if not stat.S_ISDIR(mst.st_mode):
+                continue
+            try:
+                sub_names = sorted(os.listdir(mp))
+            except OSError:
+                return None
+            for sname in sub_names:
+                sp_sub = mp / sname
+                try:
+                    sst = os.lstat(str(sp_sub))
+                except OSError:
+                    return None
+                if stat.S_ISLNK(sst.st_mode):
+                    return None
+                if sname in ROUTE_PRUNE or sname.startswith(".") or _match_cleanroom(sname):
+                    continue
+                if not stat.S_ISDIR(sst.st_mode):
+                    continue
+                for leaf in ("src", "app", "lib"):
+                    if os.path.lexists(sp_sub / leaf):
+                        fp_route_roots.append(f"{mroot}/{sname}/{leaf}")
+        for rname in fp_route_roots:
+            rb = root_res / rname
+            try:
+                rst = os.lstat(str(rb))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+            if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+                return None
+            if not _fingerprint_route_tree(rb, rname, h):
+                return None
+        return h.digest()
+    except (OSError, NotImplementedError):
+        return None
+
+
+def _resolve_ts_runtime_trusted(root_res: Path | None = None) -> tuple[str, str] | None:
+    """Resolve (canonical_node_bin, canonical_typescript_js) ONLY from trusted tool dirs."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return None
+    try:
+        real_node = Path(node_bin).resolve(strict=True)
+        if _match_cleanroom(str(real_node)):
+            _refuse(f"node runtime resolves to clean-room path: {real_node}")
+        if root_res is not None:
+            try:
+                real_node.relative_to(root_res)
+                return None
+            except ValueError:
+                pass
+        if not stat.S_ISREG(os.stat(real_node).st_mode):
+            return None
+        node_bin = str(real_node)
+    except (OSError, RuntimeError):
+        return None
+
+    candidates: list[Path] = []
+    env_nm = os.environ.get("FLEET_CI_TOOLS_NODE_MODULES", "").strip()
+    if env_nm:
+        _check_path_cleanroom(env_nm, "env:FLEET_CI_TOOLS_NODE_MODULES")
+        candidates.append(Path(env_nm))
+    candidates.append(Path("/opt/fleet-ci-tools/node_modules"))
+    try:
+        candidates.append(Path.home() / ".local" / "lib" / "fleet-ci-tools" / "node_modules")
+    except (RuntimeError, KeyError, OSError):
+        pass
+    candidates.append(Path(__file__).resolve().parent.parent / "node_modules")
+    for base in candidates:
+        ts_js = base / "typescript" / "lib" / "typescript.js"
+        try:
+            st_b = os.lstat(base)
+            if not stat.S_ISDIR(st_b.st_mode):
+                continue
+            real_ts = ts_js.resolve(strict=True)
+            if _match_cleanroom(str(real_ts)):
+                _refuse(f"typescript runtime resolves to clean-room path: {real_ts}")
+            if root_res is not None:
+                try:
+                    real_ts.relative_to(root_res)
+                    continue
+                except ValueError:
+                    pass
+            if not stat.S_ISREG(os.stat(real_ts).st_mode):
+                continue
+            return node_bin, str(real_ts)
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
 def _compute_live_fingerprint(
     root_res: Path, kind: str, mode: str, target_rel: str, state: _GitState | None = None,
 ) -> str | None:
@@ -493,50 +556,12 @@ def _compute_live_fingerprint(
         # Route-discovery clean-room & readability parity with `route-auth-map`
         # whenever the live cache entry involves route discovery (`graph` or `full` map mode).
         if kind == "graph" or mode == "full":
-            fp_route_roots: list[str] = ["src", "app", "lib"]
-            for mroot in ("web", "apps"):
-                mp = root_res / mroot
-                try:
-                    mst = os.lstat(str(mp))
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    return None
-                if stat.S_ISLNK(mst.st_mode):
-                    return None
-                if not stat.S_ISDIR(mst.st_mode):
-                    continue
-                try:
-                    sub_names = sorted(os.listdir(mp))
-                except OSError:
-                    return None
-                for sname in sub_names:
-                    sp_sub = mp / sname
-                    try:
-                        sst = os.lstat(str(sp_sub))
-                    except OSError:
-                        return None
-                    if stat.S_ISLNK(sst.st_mode):
-                        return None
-                    if sname in ROUTE_PRUNE or sname.startswith(".") or _match_cleanroom(sname):
-                        continue
-                    if not stat.S_ISDIR(sst.st_mode):
-                        continue
-                    for leaf in ("src", "app", "lib"):
-                        if os.path.lexists(sp_sub / leaf):
-                            fp_route_roots.append(f"{mroot}/{sname}/{leaf}")
-            for rname in fp_route_roots:
-                rb = root_res / rname
-                try:
-                    rst = os.lstat(str(rb))
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    return None
-                if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
-                    return None
-                if not _fingerprint_route_tree(rb, rname, h):
-                    return None
+            routes = state.route_digest
+            if routes == b"":
+                routes = _route_discovery_digest(root_res)
+            if routes is None:
+                return None
+            h.update(b"routes:" + routes)
         # Direct fixed config/manifest/schema paths read outside git ls-files (ancestor-checked!).
         # Any symlinked/unreadable ancestor or target (e.g. ignored `tsconfig.json -> cleanroom`)
         # returns None so fresh execution runs `_check_contained_path` and exits 2!
@@ -661,6 +686,127 @@ def _compute_live_fingerprint(
         return None
 
 
+def _safe_repo_token(name: str) -> str | None:
+    if not name or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        return None
+    if _match_cleanroom(name):
+        _refuse(f"clean-room refusal for repository {name!r}")
+    return name
+
+
+def _ci_cache_filename(repo_name: str, head_sha: str) -> str | None:
+    rn = _safe_repo_token(repo_name)
+    if not rn or not re.fullmatch(r"[0-9a-fA-F]{7,40}", head_sha):
+        return None
+    return f"{rn}-{head_sha[:12].lower()}.json.gz"
+
+
+def _tool_version_compatible(
+    graph_ver: object,
+    cur_ver: str = VERSION,
+    *,
+    allow_prev_minor: bool = False,
+) -> bool:
+    """Allow patch-compatible CI graphs within the same major.minor series (or previous minor for cross-repo fleet-graph)."""
+    if not isinstance(graph_ver, str) or graph_ver != graph_ver.strip():
+        return False
+    g_parts = graph_ver.split(".")
+    c_parts = cur_ver.strip().split(".")
+    if len(g_parts) != 3 or len(c_parts) != 3:
+        return graph_ver == cur_ver
+    if not all(p.isascii() and p.isdigit() for p in g_parts) or not all(p.isascii() and p.isdigit() for p in c_parts):
+        return False
+    if g_parts[0] != c_parts[0]:
+        return False
+    gm, cm = int(g_parts[1]), int(c_parts[1])
+    if allow_prev_minor:
+        return gm == cm or (cm > 0 and gm == cm - 1)
+    return gm == cm
+
+
+# --- DEFER: _20_json ---
+import gzip
+import uuid
+import zlib
+
+
+def _evict_cache_dir_fd(
+    dfd: int,
+    keep_name: str | None = None,
+    max_files: int | None = None,
+    max_bytes: int | None = None,
+    ttl_s: int | None = None,
+    owned_re: re.Pattern[str] | None = None,
+) -> tuple[int, int]:
+    """Enforce TTL, file count, and byte cap on a verified dir_fd; return (kept_files, kept_bytes).
+
+    Only considers filenames matching `owned_re` (default: LIVE_CACHE_FILE_RE) so custom
+    cache dirs (`FLEET_REPO_MAP_CACHE_DIR`) never touch or delete unrelated JSON files.
+    """
+    limit_files = LIVE_CACHE_MAX_FILES if max_files is None else max(0, max_files)
+    limit_bytes = LIVE_CACHE_MAX_BYTES if max_bytes is None else max(0, max_bytes)
+    eff_ttl_s = LIVE_CACHE_TTL_S if ttl_s is None else ttl_s
+    eff_re = LIVE_CACHE_FILE_RE if owned_re is None else owned_re
+    now = time.time()
+    entries: list[tuple[float, str, int]] = []
+    keep_count = 0
+    keep_bytes = 0
+    try:
+        with os.scandir(dfd) as it:
+            for ent in it:
+                name = ent.name
+                # Writers use .<name>.<nonce>.tmp or .<name>.<pid>.<nonce>.tmp.
+                is_tmp = name.startswith(".") and name.endswith(".tmp") and any(
+                    eff_re.fullmatch(name[1:].rsplit(".", parts)[0]) for parts in (2, 3)
+                )
+                if eff_re is LIVE_CACHE_FILE_RE and re.fullmatch(r"\.[A-Za-z0-9_-]+\.\d+\.tmp", name):
+                    is_tmp = True  # legacy live writer
+                is_cache = bool(eff_re.fullmatch(name))
+                if not is_cache and not is_tmp:
+                    continue
+                try:
+                    st = ent.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                        continue
+                except OSError:
+                    continue
+                if is_tmp:
+                    if (now - st.st_mtime) > 300:
+                        try:
+                            os.unlink(name, dir_fd=dfd)
+                        except OSError:
+                            pass
+                    continue
+                if keep_name and name == keep_name:
+                    keep_count += 1
+                    keep_bytes += st.st_size
+                    continue
+                if eff_ttl_s > 0 and (now - st.st_mtime) > eff_ttl_s:
+                    try:
+                        os.unlink(name, dir_fd=dfd)
+                    except OSError:
+                        pass
+                    continue
+                entries.append((st.st_mtime, name, st.st_size))
+        allowed_files = max(0, limit_files - keep_count)
+        total_bytes = keep_bytes + sum(sz for _, _, sz in entries)
+        entries.sort(key=lambda x: x[0])
+        while entries and (len(entries) > allowed_files or total_bytes > limit_bytes):
+            _, old_name, old_sz = entries.pop(0)
+            try:
+                os.unlink(old_name, dir_fd=dfd)
+                total_bytes -= old_sz
+            except FileNotFoundError:
+                total_bytes -= old_sz
+            except OSError:
+                continue
+        return keep_count + len(entries), total_bytes
+    except OSError:
+        return keep_count + len(entries), keep_bytes + sum(sz for _, _, sz in entries)
+
+
 def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: str) -> dict | None:
     key = hashlib.sha256(os.fsencode(f"{root_res}|{kind}|{mode}|{target_rel}")).hexdigest()[:24]
     fname = f"{kind}-{key}.json.gz"
@@ -732,6 +878,7 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
                 pass
             payload = data.get("payload")
             if kind == "graph" and isinstance(payload, dict) and "_ci_delta" in payload:
+                _load_section("_50_overlay_inc")
                 return _replay_cached_overlay(payload)
             return payload
         finally:
@@ -862,21 +1009,6 @@ def _fleet_state_dir() -> Path:
     return Path.home() / ".local" / "state" / "fleet-repo-map"
 
 
-def _safe_repo_token(name: str) -> str | None:
-    if not name or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
-        return None
-    if _match_cleanroom(name):
-        _refuse(f"clean-room refusal for repository {name!r}")
-    return name
-
-
-def _ci_cache_filename(repo_name: str, head_sha: str) -> str | None:
-    rn = _safe_repo_token(repo_name)
-    if not rn or not re.fullmatch(r"[0-9a-fA-F]{7,40}", head_sha):
-        return None
-    return f"{rn}-{head_sha[:12].lower()}.json.gz"
-
-
 def _ensure_private_dir_no_symlink(p: Path) -> bool:
     """Safely create directory hierarchy without traversing any existing symlink ancestor (anchors relative paths)."""
     _check_path_cleanroom(str(p), "private_dir")
@@ -901,29 +1033,6 @@ def _ensure_private_dir_no_symlink(p: Path) -> bool:
             except OSError:
                 return False
     return True
-
-
-def _tool_version_compatible(
-    graph_ver: object,
-    cur_ver: str = VERSION,
-    *,
-    allow_prev_minor: bool = False,
-) -> bool:
-    """Allow patch-compatible CI graphs within the same major.minor series (or previous minor for cross-repo fleet-graph)."""
-    if not isinstance(graph_ver, str) or graph_ver != graph_ver.strip():
-        return False
-    g_parts = graph_ver.split(".")
-    c_parts = cur_ver.strip().split(".")
-    if len(g_parts) != 3 or len(c_parts) != 3:
-        return graph_ver == cur_ver
-    if not all(p.isascii() and p.isdigit() for p in g_parts) or not all(p.isascii() and p.isdigit() for p in c_parts):
-        return False
-    if g_parts[0] != c_parts[0]:
-        return False
-    gm, cm = int(g_parts[1]), int(c_parts[1])
-    if allow_prev_minor:
-        return gm == cm or (cm > 0 and gm == cm - 1)
-    return gm == cm
 
 
 def _validate_ci_graph_obj(
@@ -1090,6 +1199,7 @@ def _git_head(root_res: Path) -> str | None:
     return None
 
 
+# --- END DEFER ---
 HYDRATION_CAP_ENV_KEYS = (
     "FLEET_REPO_MAP_TS_MAX_FILES",
     "FLEET_REPO_MAP_GO_MAX_FILES",
@@ -1118,6 +1228,10 @@ def _ci_parser_matches(root: Path, parser: str) -> bool:
     if parser == "none":
         return True
     return parser == ("typescript-ast" if _resolve_ts_runtime_trusted(root) else "regex-fallback")
+
+
+# --- DEFER: _20_overlay ---
+_load_section("_20_json")
 
 
 def _try_hydrated_graph(root_res: Path, fp: str | None, state: _GitState | None = None) -> dict | None:
@@ -1153,6 +1267,7 @@ def _try_hydrated_graph(root_res: Path, fp: str | None, state: _GitState | None 
         return None
     dirty_rows: set[str] = set()
     if sha != state.head_sha or state.changes:
+        _ensure_cold_modules(incremental=True)
         try:
             if not _apply_incremental_overlay(root_res, state, sha, graph, dirty_rows=dirty_rows):
                 return None
@@ -1166,6 +1281,41 @@ def _try_hydrated_graph(root_res: Path, fp: str | None, state: _GitState | None 
         payload = _compact_overlay(graph, digest.hexdigest(), dirty_rows)
     _live_cache_save(root_res, "graph", "full", "", fp, payload)
     return graph
+
+
+# --- END DEFER ---
+def build_repo_graph(
+    root_res: Path, *, no_cache: bool = False, use_live_cache: bool = False,
+    repo_name_override: str | None = None, state: _GitState | None = None,
+    info: _GitInfo | None = None, fingerprint: str | None = None,
+) -> tuple[dict, bool]:
+    """Build unified schema-v1 repo-graph.json stitching code, routes and SQL."""
+    _load_section("_20_json")
+    fp: str | None = None
+    if use_live_cache and not no_cache:
+        if state is None and info is None:
+            info = _check_git_cleanroom(root_res)
+        state = state or _collect_git_state(root_res, info)
+        if state is not None:
+            fp = fingerprint or _compute_live_fingerprint(root_res, "graph", "full", "", state)
+        if fp:
+            cached = _live_cache_load(root_res, "graph", "full", "", fp)
+            if isinstance(cached, dict) and cached.get("schema_version") == GRAPH_SCHEMA_VERSION and not cached.get("incomplete"):
+                return cached, True
+            _load_section("_20_overlay")
+            hydrated = _try_hydrated_graph(root_res, fp, state)
+            if hydrated is not None:
+                return hydrated, not hydrated.get("incremental_overlay", False)
+
+    _ensure_cold_modules()
+    graph = _build_cold_graph(root_res, no_cache=no_cache, repo_name_override=repo_name_override, state=state, info=info)
+    if fp and not graph["incomplete"]:
+        _live_cache_save(root_res, "graph", "full", "", fp, graph)
+    return graph, False
+
+
+# --- DEFER: _20_hydrate ---
+_load_section("_20_json")
 
 
 def _resolve_repo_slug(root_res: Path) -> str | None:
@@ -1362,3 +1512,4 @@ def _hydrate_ci_graph(
         "path": str(saved),
         "bytes_gz": saved.stat().st_size,
     }
+# --- END DEFER ---

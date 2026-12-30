@@ -621,115 +621,6 @@ process.stdout.write(JSON.stringify(out));
 """
 
 
-def _resolve_ts_runtime_trusted(root_res: Path | None = None) -> tuple[str, str] | None:
-    """Resolve (canonical_node_bin, canonical_typescript_js) ONLY from trusted tool dirs."""
-    node_bin = shutil.which("node")
-    if not node_bin:
-        return None
-    try:
-        real_node = Path(node_bin).resolve(strict=True)
-        if _match_cleanroom(str(real_node)):
-            _refuse(f"node runtime resolves to clean-room path: {real_node}")
-        if root_res is not None:
-            try:
-                real_node.relative_to(root_res)
-                return None
-            except ValueError:
-                pass
-        if not stat.S_ISREG(os.stat(real_node).st_mode):
-            return None
-        node_bin = str(real_node)
-    except (OSError, RuntimeError):
-        return None
-
-    candidates: list[Path] = []
-    env_nm = os.environ.get("FLEET_CI_TOOLS_NODE_MODULES", "").strip()
-    if env_nm:
-        _check_path_cleanroom(env_nm, "env:FLEET_CI_TOOLS_NODE_MODULES")
-        candidates.append(Path(env_nm))
-    candidates.append(Path("/opt/fleet-ci-tools/node_modules"))
-    try:
-        candidates.append(Path.home() / ".local" / "lib" / "fleet-ci-tools" / "node_modules")
-    except (RuntimeError, KeyError, OSError):
-        pass
-    candidates.append(Path(__file__).resolve().parent.parent / "node_modules")
-    for base in candidates:
-        ts_js = base / "typescript" / "lib" / "typescript.js"
-        try:
-            st_b = os.lstat(base)
-            if not stat.S_ISDIR(st_b.st_mode):
-                continue
-            real_ts = ts_js.resolve(strict=True)
-            if _match_cleanroom(str(real_ts)):
-                _refuse(f"typescript runtime resolves to clean-room path: {real_ts}")
-            if root_res is not None:
-                try:
-                    real_ts.relative_to(root_res)
-                    continue
-                except ValueError:
-                    pass
-            if not stat.S_ISREG(os.stat(real_ts).st_mode):
-                continue
-            return node_bin, str(real_ts)
-        except (OSError, RuntimeError):
-            continue
-    return None
-
-
-def _is_test_file(rel: str) -> bool:
-    low = rel.lower()
-    if low.startswith(("e2e/", "test/", "tests/", "__tests__/", "benchmarks/", "evals/")):
-        return True
-    if "/__tests__/" in low or "/__mocks__/" in low or "/fixtures/" in low:
-        return True
-    if "test" not in low and ".spec." not in low:
-        return False
-    if re.search(r"(?:^|/)[A-Za-z0-9_]+Tests\.[A-Za-z0-9]+$", rel):
-        return True
-    return bool(re.search(r"(?:^|/)(?:test_[^/]+|[^/]+\.(?:test|spec)|[^/]+[-_.]tests|[^/]+_test)\.[a-z0-9]+$", low))
-
-
-def _is_nonprod_fixture_file(rel: str) -> bool:
-    """Detect non-production test fixtures / synthetic local harnesses (never counted as prod SQL callers)."""
-    low = rel.lower()
-    if "fixture" not in low and "real-local" not in low and "src/test" not in low:
-        return False
-    if "/static-rule-fixtures/" in low or low.startswith("config/static-rule-fixtures/"):
-        return True
-    if "/__fixtures__/" in low or low.startswith("__fixtures__/"):
-        return True
-    if any(seg in low for seg in ("/e2e-fixtures/", "/test-fixtures/")) or low.startswith(("e2e-fixtures/", "test-fixtures/")):
-        return True
-    if "/real-local/" in low or ".real-local." in low:
-        return True
-    if low.startswith(("src/test/", "src/tests/")) or "/src/test/" in low:
-        return True
-    return bool(re.search(r"(?:^|/)[^/]+[-_.]fixture\.[a-z0-9]+$", low))
-
-
-def _classify_file_kind(rel: str) -> str:
-    if _is_test_file(rel):
-        return "test"
-    if rel.startswith(".github/workflows/") and rel.endswith((".yml", ".yaml")):
-        return "workflow"
-    if (
-        rel.startswith(SQL_MIGRATION_ROOT_PREFIXES)
-        or rel.startswith(("src/db/migrations/", "drizzle/"))
-    ) and rel.lower().endswith(".sql"):
-        return "sql-migration"
-    if NEXT_API_ROUTE_RE.match(rel):
-        return "api-route"
-    if rel.startswith(("src/app/", "app/", "src/components/", "components/", "apps/")) and rel.endswith((".tsx", ".jsx")):
-        return "ui"
-    if rel.endswith(".md"):
-        return "doc"
-    if rel.startswith(("src/lib/", "lib/", "packages/", "api/internal/", "crates/")):
-        return "lib"
-    if rel.endswith((".json", ".toml", ".yml", ".yaml")):
-        return "config"
-    return "source"
-
-
 def _strip_jsonc_comments_and_trailing_commas(raw: str) -> str:
     """Strip //, /* ... */, and trailing commas ONLY outside JSON string literals."""
     out: list[str] = []
@@ -1251,45 +1142,6 @@ def _compute_hubs_and_cycles(
     }
 
 
-def _strip_ts_comments_preserve_strings(src: str) -> str:
-    """Strip JS/TS `//` and `/* */` comments while preserving string/template literals and line counts."""
-    out: list[str] = []
-    i = 0
-    n = len(src)
-    while i < n:
-        ch = src[i]
-        if ch in ("'", '"', "`"):
-            q = ch
-            out.append(ch)
-            i += 1
-            while i < n:
-                c2 = src[i]
-                out.append(c2)
-                if c2 == "\\" and i + 1 < n:
-                    out.append(src[i + 1])
-                    i += 2
-                    continue
-                i += 1
-                if c2 == q:
-                    break
-            continue
-        if ch == "/" and i + 1 < n and src[i + 1] == "/":
-            i += 2
-            while i < n and src[i] != "\n":
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and src[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
-                out.append("\n" if src[i] == "\n" else " ")
-                i += 1
-            i = min(n, i + 2)
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
 def _find_go_brace_end(text: str, open_idx: int) -> int:
     """Find the matching `}` for the `{` at `open_idx` in Go source, skipping strings, runes, and comments."""
     depth = 0
@@ -1623,7 +1475,10 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
-            if "use server" in txt and re.search(r"""['"]use server['"]""", _strip_ts_comments_preserve_strings(txt)):
+            # Match route-auth-map's leading directive, never a label or a string in a body.
+            if "use server" in txt and re.match(
+                r"""^\s*(?:['"]use server['"])\s*;?""", _strip_ts_comments_preserve_strings(txt)
+            ):
                 use_server.add(rel)
             # A token-value-only change can reuse the verified AST projection.
             # Changes to module membership always rerun resolution.

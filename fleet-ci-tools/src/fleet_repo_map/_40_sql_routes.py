@@ -1,3 +1,4 @@
+# --- DEFER: _40_sql_routes ---
 def _match_manifest_docs_for_path(rel: str, manifest_routes: list[dict]) -> list[str]:
     docs: list[str] = []
     for route in manifest_routes:
@@ -66,138 +67,6 @@ def _resolve_ancestor_docs(rel: str, all_files_set: set[str], has_manifest_alway
             if root_doc in all_files_set and root_doc not in docs:
                 docs.append(root_doc)
     return docs
-
-
-def _sql_rpc_base_name(key: str) -> str:
-    """Strip `(args)` signature and optional schema prefix: `public.get_orders(uuid)` -> `get_orders`."""
-    no_sig = key.split("(", 1)[0].strip()
-    return no_sig.split(".")[-1].lower()
-
-
-def _sql_rpc_schema_name(key: str) -> str:
-    """Strip `(args)` signature keeping schema: `public.get_orders(uuid)` -> `public.get_orders`."""
-    return key.split("(", 1)[0].strip().lower()
-
-
-def _build_sql_ref_index(sql_tables: dict, sql_rpcs: dict) -> dict:
-    """Group active objects once. Keep all schemas and overloads in each bucket."""
-    by_name: dict[tuple[str, str], dict] = collections.defaultdict(dict)
-    for key, obj in sorted(sql_tables.items()):
-        if not obj.get("dropped"):
-            by_name["table", key.lower().rsplit(".", 1)[-1]][key] = obj
-    for key, obj in sorted(sql_rpcs.items()):
-        if not obj.get("dropped"):
-            by_name["rpc", _sql_rpc_base_name(key)][key] = obj
-    return dict(by_name)
-
-
-def _sql_bucket(records, index: dict | None, kind: str, name: str):
-    if index is not None:
-        return index.get((kind, name), {}).items()
-    if isinstance(records, _IndexedRecords):
-        return records.by_name(name)
-    return sorted(records.items())
-
-
-def _match_sql_rpcs(sql_rpcs: dict[str, dict], query: str, index: dict | None = None) -> list[tuple[str, dict]]:
-    """Match signature-keyed sql_rpcs for explicit user CLI queries (`slice`/`blast-radius`)."""
-    q = query.strip().lower()
-    if not q:
-        return []
-    has_sig = "(" in q
-    q_no_sig = q.split("(", 1)[0]
-    has_schema = "." in q_no_sig
-    exact: list[tuple[str, dict]] = []
-    by_name: list[tuple[str, dict]] = []
-    for k, rec in _sql_bucket(sql_rpcs, index, "rpc", _sql_rpc_base_name(q)):
-        if rec.get("dropped"):
-            continue
-        kl = k.lower()
-        if kl == q or (has_sig and not has_schema and kl.split(".", 1)[-1] == q):
-            exact.append((k, rec))
-        elif not has_sig:
-            if has_schema and _sql_rpc_schema_name(k) == q_no_sig:
-                by_name.append((k, rec))
-            elif not has_schema and _sql_rpc_base_name(k) == q_no_sig:
-                by_name.append((k, rec))
-    return exact if has_sig else (exact or by_name)
-
-
-def _resolve_sql_rpc_ref(
-    raw_ref: str,
-    sql_rpcs: dict[str, dict],
-    index: dict | None = None,
-) -> tuple[list[str], list[str]]:
-    """Resolve a route `.rpc(raw_ref)` reference into `(definitive_keys, ambiguous_candidates)`.
-
-    - Qualified `schema.fn`: all active overloads in that exact schema are definitive.
-    - Unqualified `fn`:
-      - If active overloads exist in `public`, those are definitive (PostgREST default schema).
-      - Else if all active matches live in a SINGLE non-public schema, those are definitive.
-      - Else if active matches span >1 non-public schemas, returns `([], all_keys)` (AMBIGUOUS).
-    """
-    q = raw_ref.strip().lower()
-    if not q:
-        return [], []
-    matches = _match_sql_rpcs(sql_rpcs, q, index)
-    if not matches:
-        return [], []
-    q_no_sig = q.split("(", 1)[0]
-    if "." in q_no_sig:
-        return [k for k, _ in matches], []
-    pub = [k for k, _ in matches if _sql_rpc_schema_name(k).startswith("public.")]
-    if pub:
-        return pub, []
-    schemas = {_sql_rpc_schema_name(k).split(".", 1)[0] for k, _ in matches if "." in _sql_rpc_schema_name(k)}
-    keys = [k for k, _ in matches]
-    if len(schemas) <= 1:
-        return keys, []
-    return [], keys
-
-
-def _match_sql_tables_query(sql_tables: dict[str, dict], query: str, index: dict | None = None) -> list[str]:
-    """Match active tables for explicit user CLI queries (`slice`/`blast-radius`)."""
-    ref = query.strip().lower()
-    if not ref:
-        return []
-    bucket = _sql_bucket(sql_tables, index, "table", ref.rsplit(".", 1)[-1])
-    active = [tk for tk, tv in bucket if not tv.get("dropped")]
-    if "." in ref:
-        return [tk for tk in active if tk.lower() == ref]
-    return [tk for tk in active if tk.lower() == ref or tk.lower().split(".")[-1] == ref]
-
-
-def _resolve_sql_table_ref(
-    raw_ref: str,
-    sql_tables: dict[str, dict],
-    index: dict | None = None,
-) -> tuple[list[str], list[str]]:
-    """Resolve a route `.from(raw_ref)` reference into `(definitive_keys, ambiguous_candidates)`.
-
-    - Qualified `schema.table`: exact match on active tables -> `([tk], [])` or `([], [])`.
-    - Unqualified `table`:
-      - If `public.<table>` is active, returns `(["public.<table>"], [])` (PostgREST default schema).
-      - Else if exactly 1 non-public active table matches, returns `([tk], [])`.
-      - Else if >1 non-public active tables match, returns `([], sorted_candidates)` (AMBIGUOUS).
-    """
-    ref = raw_ref.strip().lower()
-    if not ref:
-        return [], []
-    matches = _match_sql_tables_query(sql_tables, ref, index)
-    if "." in ref:
-        return matches, []
-    if not matches:
-        return [], []
-    pub = [tk for tk in matches if tk.lower() == f"public.{ref}"]
-    if pub:
-        return pub, []
-    if len(matches) == 1:
-        return matches, []
-    return [], matches
-
-
-def _looks_like_file_path(q: str) -> bool:
-    return "/" in q or q.lower().endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs", ".sql", ".md", ".yml", ".yaml", ".json"))
 
 
 def _route_matches_test_ref(rurl: str, cand_ref: str) -> bool:
@@ -300,6 +169,8 @@ def _route_matches_client_ref(rurl: str, cand_ref: str) -> bool:
     return i == len(r_segs) and j == len(c_segs)
 
 
+# --- END DEFER ---
+# --- DEFER: _40_discovery ---
 def _extract_cron_callers(
     root_res: Path,
     files: list[str],
@@ -555,19 +426,6 @@ def _turso_route_callers(
     return callers_by_key
 
 
-SERVICE_FROM_RE = re.compile(
-    r"(?<!\bBuffer)(?<!\bArray)(?<!\bObject)\.from\s*(?:<[\s\S]{0,120}?>)?\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)['\"]"
-)
-SERVICE_RPC_RE = re.compile(
-    r"\.rpc\s*(?:<[\s\S]{0,120}?>)?\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)['\"]"
-)
-GO_SQL_TBL_RE = re.compile(
-    r"\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:ONLY\s+)?(?:(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?\.)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?)",
-    re.IGNORECASE,
-)
-GO_SQL_RPC_RE = re.compile(
-    r"(?<![A-Za-z0-9_.])(?:(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?\.)?\"?([a-z_][a-z0-9_]{2,})\"?)\s*\(",
-)
 GO_CHI_METHOD_RE = re.compile(
     r"\b([A-Za-z_][A-Za-z0-9_]*)(?:\.With\([^)]*\))?\.(Get|Post|Put|Patch|Delete|Head|Options)\s*\(\s*\"([^\"]+)\"\s*,\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)?"
 )
@@ -879,6 +737,23 @@ def _extract_go_openapi_routes(
     return merged, handler_file_routes
 
 
+# --- END DEFER ---
+# --- DEFER: _40_services ---
+SERVICE_FROM_RE = re.compile(
+    r"(?<!\bBuffer)(?<!\bArray)(?<!\bObject)\.from\s*(?:<[\s\S]{0,120}?>)?\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)['\"]"
+)
+SERVICE_RPC_RE = re.compile(
+    r"\.rpc\s*(?:<[\s\S]{0,120}?>)?\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)['\"]"
+)
+GO_SQL_TBL_RE = re.compile(
+    r"\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:ONLY\s+)?(?:(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?\.)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?)",
+    re.IGNORECASE,
+)
+GO_SQL_RPC_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?\.)?\"?([a-z_][a-z0-9_]{2,})\"?)\s*\(",
+)
+
+
 def _extract_service_and_go_sql_refs(
     root_res: Path,
     mat_set: set[str],
@@ -1149,6 +1024,8 @@ def _extract_service_and_go_sql_refs(
     return file_tables, file_rpcs
 
 
+# --- END DEFER ---
+# --- DEFER: _40_lineage ---
 def _propagate_transitive_sql_callers(
     root_res: Path,
     file_tables: dict[str, set[str]],
@@ -1879,6 +1756,8 @@ def _attach_client_lineage(routes_items: list[dict], client_api_refs: dict, cron
     return file_calls_routes, ui_linked_routes_cnt, cron_linked_routes_cnt, top_half_edge_cnt
 
 
+# --- END DEFER ---
+# --- DEFER: _40_nodes ---
 def _analysis_facts(cg: dict, has_sql: bool, cron_callers: list[dict]) -> dict:
     """Keep sparse, uncapped extractor facts needed to patch the public projections.
 
@@ -1914,27 +1793,12 @@ def _code_file_node(
     return node
 
 
-def build_repo_graph(
-    root_res: Path, *, no_cache: bool = False, use_live_cache: bool = False,
-    repo_name_override: str | None = None, state: _GitState | None = None,
-    info: _GitInfo | None = None, fingerprint: str | None = None,
-) -> tuple[dict, bool]:
-    """Build unified schema-v1 repo-graph.json stitching code, routes and SQL."""
-    fp: str | None = None
-    if use_live_cache and not no_cache:
-        if state is None and info is None:
-            info = _check_git_cleanroom(root_res)
-        state = state or _collect_git_state(root_res, info)
-        if state is not None:
-            fp = fingerprint or _compute_live_fingerprint(root_res, "graph", "full", "", state)
-        if fp:
-            cached = _live_cache_load(root_res, "graph", "full", "", fp)
-            if isinstance(cached, dict) and cached.get("schema_version") == GRAPH_SCHEMA_VERSION and not cached.get("incomplete"):
-                return cached, True
-            hydrated = _try_hydrated_graph(root_res, fp, state)
-            if hydrated is not None:
-                return hydrated, not hydrated.get("incremental_overlay", False)
-
+# --- END DEFER ---
+# --- DEFER: _40_build ---
+def _build_cold_graph(
+    root_res: Path, *, no_cache: bool, repo_name_override: str | None, state: _GitState | None,
+    info: _GitInfo | None,
+) -> dict:
     files, materialized_files, _top_counts, used_git, sparse_info, _skip_wt = _walk_repo_files(root_res, state=state)
     stacks = _detect_stacks(root_res, files)
     workflows = _parse_workflows(root_res, materialized_files)
@@ -2257,7 +2121,5 @@ def build_repo_graph(
     if sparse_info is not None:
         graph["sparse"] = sparse_info
 
-    # Never cache incomplete graphs!
-    if use_live_cache and not no_cache and not incomplete and fp:
-        _live_cache_save(root_res, "graph", "full", "", fp, graph)
-    return graph, False
+    return graph
+# --- END DEFER ---

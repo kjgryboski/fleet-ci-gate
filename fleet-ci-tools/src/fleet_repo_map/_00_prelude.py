@@ -25,12 +25,49 @@ Features:
 """
 from __future__ import annotations
 
+import sys
+
+CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
+
+
+def _match_cleanroom(val: str) -> str | None:
+    low = (val or "").lower()
+    for tok in CLEANROOM_TOKENS:
+        if tok in low:
+            return tok
+    return None
+
+
+def _refuse(reason: str) -> None:
+    sys.stderr.write(f"fleet-repo-map: refused on clean-room boundary ({reason})\n")
+    raise SystemExit(2)
+
+
+def _guard_raw_roots(argv: list[str]) -> None:
+    """Reject explicit blocked roots before importing the rest of the CLI."""
+    for i, arg in enumerate(argv):
+        if arg == "--":
+            break
+        if arg == "--root" and i + 1 < len(argv):
+            raw = argv[i + 1]
+        elif arg.startswith("--root="):
+            raw = arg.partition("=")[2]
+        else:
+            continue
+        hit = _match_cleanroom(raw)
+        if hit:
+            _refuse(f"raw_root matched {hit!r}")
+
+
+if __name__ == "__main__":
+    # Resolved paths, environment and Git metadata are checked by check_cleanroom.
+    _guard_raw_roots(sys.argv[1:])
+
+
 import argparse
 import collections
 import fnmatch
-import gzip
 import hashlib
-import zlib
 import time
 import errno
 import json
@@ -39,15 +76,10 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
-import datetime
-import urllib.parse
-import uuid
 from pathlib import Path
 
 TOOL_VERSION = "2.5.0"
 VERSION = TOOL_VERSION
-CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
 SUPABASE_KNOWN_CATALOGS = (
@@ -92,6 +124,44 @@ PRUNE_DIRS = frozenset({
 })
 ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12})(?:[-_].*)?$", re.I)
 HTTP_METHODS_LOWER = ("get", "post", "put", "patch", "delete", "head", "options")
+WORKSPACE_ROOTS = ("apps/", "web/", "packages/", "libs/")
+NEXT_API_ROUTE_RE = re.compile(
+    r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?app/(api(?:/[^/]+)*)/route\.[cm]?[jt]sx?$"
+)
+
+
+# Only the amalgamator supplies source. No input path, cache or graph can add code.
+_EMBEDDED: dict[str, str] = {}
+
+
+def _load_section(name: str) -> None:
+    source = _EMBEDDED.get(name)
+    if source is not None:
+        exec(compile(source, f"<fleet-repo-map:{name}>", "exec"), globals())
+        del _EMBEDDED[name]
+
+
+def _ensure_cold_modules(*, incremental: bool = False) -> None:
+    """Compile only the builders required by this graph path, once per process."""
+    _load_section("_00_source")
+    if incremental:
+        # The overlay requests the other extractors only when their inputs change.
+        required = ("_30_code_graph", "_40_sql_routes", "_40_nodes", "_50_overlay_inc")
+    else:
+        required = tuple(k for k in _EMBEDDED if k.startswith(("_10_", "_30_", "_40_", "_50_")))
+    for name in required:
+        _load_section(name)
+
+
+def __getattr__(name: str):
+    """Expose the same graph helpers to callers loading the executable as a module."""
+    if _EMBEDDED and not name.startswith("__"):
+        _ensure_cold_modules()
+        for section in tuple(_EMBEDDED):
+            _load_section(section)
+        if name in globals():
+            return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _prune_dir(name: str) -> bool:
@@ -100,19 +170,6 @@ def _prune_dir(name: str) -> bool:
 
 def _in_archive_snapshot(rel: str) -> bool:
     return any(ARCHIVE_SNAPSHOT_DIR_RE.fullmatch(seg) for seg in rel.split("/")[:-1])
-
-
-def _match_cleanroom(val: str) -> str | None:
-    low = (val or "").lower()
-    for tok in CLEANROOM_TOKENS:
-        if tok in low:
-            return tok
-    return None
-
-
-def _refuse(reason: str) -> None:
-    sys.stderr.write(f"fleet-repo-map: refused on clean-room boundary ({reason})\n")
-    raise SystemExit(2)
 
 
 def _check_path_cleanroom(raw_val: str, label: str, split_pathsep: bool = False) -> None:
@@ -162,9 +219,10 @@ class _GitInfo:
 
 
 def _git_info_args() -> list[str]:
-    # --revs-only also allows a newly initialized repository with an unborn HEAD.
+    # rev-parse echoes the ^ marker. Tag HEAD so that a missing revision
+    # cannot shift origin/main into its place on an unborn branch.
     return ["rev-parse", "--git-common-dir", "--show-toplevel", "--git-path", "info/sparse-checkout",
-            "--revs-only", "HEAD", "refs/remotes/origin/main"]
+            "--revs-only", "^HEAD", "refs/remotes/origin/main"]
 
 
 def _parse_git_info(root: Path, raw: str) -> _GitInfo:
@@ -173,9 +231,11 @@ def _parse_git_info(root: Path, raw: str) -> _GitInfo:
     if len(lines) >= 3:
         info.top = Path(lines[1]).resolve()
         info.sparse_path = root / lines[2]
-    if len(lines) in (4, 5) and re.fullmatch(r"[0-9a-f]{40}", lines[3]):
-        info.head_sha = lines[3]
-        info.origin_main = len(lines) == 5
+    for rev in lines[3:]:
+        if re.fullmatch(r"\^[0-9a-f]{40}", rev):
+            info.head_sha = rev[1:]
+        elif re.fullmatch(r"[0-9a-f]{40}", rev):
+            info.origin_main = True
     return info
 
 
@@ -358,6 +418,100 @@ def _check_contained_path(
     return full, None
 
 
+# --- DEFER: _00_source ---
+def _is_test_file(rel: str) -> bool:
+    low = rel.lower()
+    if low.startswith(("e2e/", "test/", "tests/", "__tests__/", "benchmarks/", "evals/")):
+        return True
+    if "/__tests__/" in low or "/__mocks__/" in low or "/fixtures/" in low:
+        return True
+    if "test" not in low and ".spec." not in low:
+        return False
+    if re.search(r"(?:^|/)[A-Za-z0-9_]+Tests\.[A-Za-z0-9]+$", rel):
+        return True
+    return bool(re.search(r"(?:^|/)(?:test_[^/]+|[^/]+\.(?:test|spec)|[^/]+[-_.]tests|[^/]+_test)\.[a-z0-9]+$", low))
+
+
+def _is_nonprod_fixture_file(rel: str) -> bool:
+    """Detect non-production test fixtures / synthetic local harnesses (never counted as prod SQL callers)."""
+    low = rel.lower()
+    if "fixture" not in low and "real-local" not in low and "src/test" not in low:
+        return False
+    if "/static-rule-fixtures/" in low or low.startswith("config/static-rule-fixtures/"):
+        return True
+    if "/__fixtures__/" in low or low.startswith("__fixtures__/"):
+        return True
+    if any(seg in low for seg in ("/e2e-fixtures/", "/test-fixtures/")) or low.startswith(("e2e-fixtures/", "test-fixtures/")):
+        return True
+    if "/real-local/" in low or ".real-local." in low:
+        return True
+    if low.startswith(("src/test/", "src/tests/")) or "/src/test/" in low:
+        return True
+    return bool(re.search(r"(?:^|/)[^/]+[-_.]fixture\.[a-z0-9]+$", low))
+
+
+def _classify_file_kind(rel: str) -> str:
+    if _is_test_file(rel):
+        return "test"
+    if rel.startswith(".github/workflows/") and rel.endswith((".yml", ".yaml")):
+        return "workflow"
+    if (
+        rel.startswith(SQL_MIGRATION_ROOT_PREFIXES)
+        or rel.startswith(("src/db/migrations/", "drizzle/"))
+    ) and rel.lower().endswith(".sql"):
+        return "sql-migration"
+    if NEXT_API_ROUTE_RE.match(rel):
+        return "api-route"
+    if rel.startswith(("src/app/", "app/", "src/components/", "components/", "apps/")) and rel.endswith((".tsx", ".jsx")):
+        return "ui"
+    if rel.endswith(".md"):
+        return "doc"
+    if rel.startswith(("src/lib/", "lib/", "packages/", "api/internal/", "crates/")):
+        return "lib"
+    if rel.endswith((".json", ".toml", ".yml", ".yaml")):
+        return "config"
+    return "source"
+
+
+def _strip_ts_comments_preserve_strings(src: str) -> str:
+    """Strip JS/TS `//` and `/* */` comments while preserving string/template literals and line counts."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch in ("'", '"', "`"):
+            q = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c2 = src[i]
+                out.append(c2)
+                if c2 == "\\" and i + 1 < n:
+                    out.append(src[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c2 == q:
+                    break
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                out.append("\n" if src[i] == "\n" else " ")
+                i += 1
+            i = min(n, i + 2)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _strip_yaml_comment(val: str) -> str:
     """Strip inline YAML # comments while respecting quotes and backslash escapes."""
     in_sq = in_dq = False
@@ -400,6 +554,7 @@ def _strip_toml_comment(val: str) -> str:
     return val.strip()
 
 
+# --- END DEFER ---
 def _safe_read_text_rel(
     root_res: Path, rel: str, max_bytes: int | None = None, *,
     prefix_bytes: int | None = None, allow_edge_whitespace: bool = False,
@@ -464,8 +619,11 @@ def _safe_read_json_rel(root_res: Path, rel: str) -> object | None:
         return None
 
 
+# --- DEFER: _00_write ---
 def _atomic_write_contained(root_res: Path, norm_rel: str, content: str) -> None:
     """Create non-symlink parent dirs and atomically write content inside root_res."""
+    import uuid
+
     _, err = _check_contained_path(root_res, norm_rel, require_regular=True, allow_missing=True)
     if err:
         _refuse(f"target {norm_rel!r} failed containment ({err})")
@@ -518,6 +676,7 @@ def _atomic_write_contained(root_res: Path, norm_rel: str, content: str) -> None
         os.close(dfd)
 
 
+# --- END DEFER ---
 def _find_sibling_tool(name: str) -> str | None:
     here = Path(__file__).resolve().parent / name
     if here.is_file() and os.access(here, os.X_OK):

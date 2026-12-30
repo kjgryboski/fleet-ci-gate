@@ -1,3 +1,6 @@
+import urllib.parse
+
+
 def _walk_repo_files(
     root_res: Path, exclude_rel: str | None = None, *, state: _GitState | None = None
 ) -> tuple[list[str], list[str], dict[str, int], bool, dict | None, set[str]]:
@@ -202,12 +205,6 @@ def _parse_workflows(root_res: Path, files: list[str]) -> list[dict]:
             "runners": sorted(runners),
         })
     return out
-
-
-WORKSPACE_ROOTS = ("apps/", "web/", "packages/", "libs/")
-NEXT_API_ROUTE_RE = re.compile(
-    r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?app/(api(?:/[^/]+)*)/route\.[cm]?[jt]sx?$"
-)
 
 
 def _next_route_prefixes(files: list[str]) -> collections.Counter[str]:

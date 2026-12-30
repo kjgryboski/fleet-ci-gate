@@ -158,6 +158,7 @@ def _overlay_reparse_set(
 
     packages = {os.path.dirname(p) for p in delta if p.endswith(".go")}
     if packages:
+        _load_section("_40_discovery")
         for directory in packages:
             members = {p for p in files if p.endswith(".go") and os.path.dirname(p) == directory}
             reparse.update(p for p in members if p.endswith("_test.go"))
@@ -177,9 +178,15 @@ def _overlay_reparse_set(
     return reparse
 
 
-def _refresh_routes(root: Path, graph: dict, touched: set[str], files: set[str]) -> set[str] | None:
+def _refresh_routes(
+    root: Path, graph: dict, touched: set[str], files: set[str], use_server: set[str],
+) -> set[str] | None:
     routes = graph["nodes"]["routes"]
     next_routes = {r["file"]: r for r in routes if r.get("source") not in ("go-chi", "openapi")}
+    # An older CI graph can report a directive without a corresponding route.
+    # The bounded analyzer can refresh existing routes only.
+    if not use_server.issubset(next_routes):
+        return None
     if not next_routes:
         return set()
     selected = touched.intersection(next_routes)
@@ -221,6 +228,8 @@ def _refresh_routes(root: Path, graph: dict, touched: set[str], files: set[str])
         return None
     sqlite = {k: t for k, t in graph["nodes"]["sql_tables"].items() if t.get("dialect") == "sqlite"}
     if sqlite:
+        _load_section("_40_discovery")
+        _load_section("_40_lineage")
         syms = {t["symbol"]: k for k, t in sqlite.items() if t.get("symbol")}
         names = {t["name"]: k for k, t in sqlite.items()}
         _attach_turso_routes(reply["items"], _turso_route_callers(root, files, reply["items"], syms, names))
@@ -294,6 +303,7 @@ def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str])
 
 
 def _patch_client_links(graph: dict, before: set[str]) -> set[str]:
+    _load_section("_40_lineage")
     facts = graph["analysis"]
     nodes = graph["nodes"]
     calls, ui, cron, count = _attach_client_lineage(
@@ -376,6 +386,7 @@ def _patch_sql(
     candidates = {f for f in touched if not _is_test_file(f) and f.endswith((*ROUTE_CODE_EXTS, ".go"))}
     if not candidates and not refreshed:
         return True
+    _load_section("_40_services")
     skip = {r["file"] for r in routes if r.get("source") not in ("go-chi", "openapi")}
     services = _extract_service_and_go_sql_refs(
         root, candidates & files, cg["lang"], tables, rpcs, skip, ts_sym_info=cg["ts_sym_info"],
@@ -394,6 +405,7 @@ def _patch_sql(
     if not changed:
         return True
 
+    _load_section("_40_lineage")
     _, route_index, table_seen, rpc_seen, direct = _route_sql_links(routes, tables, rpcs)
     region = _sql_cone(nodes, changed, route_index)
     if region is None:
@@ -464,6 +476,7 @@ def _apply_incremental_overlay(
         if files is None or len(files) != stats["tracked_files"] + len(added) - len(deleted):
             return False
         if added or deleted:
+            _load_section("_10_walk_stacks")
             if _detect_stacks(root, sorted(files)) != graph["stacks"]:
                 return False
             caps = ((ROUTE_CODE_EXTS, TS_MAX_FILES), (".go", GO_MAX_FILES), (".py", PY_MAX_FILES))
@@ -485,10 +498,11 @@ def _apply_incremental_overlay(
         if deleted and not any(f.endswith(ROUTE_CODE_EXTS) and not f.endswith(".d.ts") for f in files):
             stats["ts_parser"] = "none"
         touched = reparse | deleted
-        if set(facts["use_server"]).intersection(touched) != set(cg["use_server"]):
+        directives = set(cg["use_server"])
+        if set(facts["use_server"]).intersection(touched) != directives:
             return False
 
-        refreshed = _refresh_routes(root, graph, touched, files)
+        refreshed = _refresh_routes(root, graph, touched, files, directives)
         if refreshed is None:
             return False
         old_edges = {p: graph["nodes"]["files"].get(p, {}) for p in touched}

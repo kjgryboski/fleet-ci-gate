@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -15,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 TOOL = Path(__file__).resolve().parents[1] / "bin" / "fleet-repo-map"
 QUERIES = {
@@ -92,9 +91,11 @@ def fixture(root: Path) -> str:
 
 
 def load_tool():
-    loader = importlib.machinery.SourceFileLoader("maps_bench", str(TOOL))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
+    # The untimed reference uses the same source bytes as every CLI invocation.
+    # Leave the install directory and interpreter bytecode settings untouched.
+    module = types.ModuleType("maps_bench")
+    module.__file__ = str(TOOL)
+    exec(compile(TOOL.read_bytes(), str(TOOL), "exec"), vars(module))
     return module
 
 
@@ -113,7 +114,8 @@ def measure(mod, root, cache, sha, rounds):
     # Prime a CI-keyed index. A fallback would recreate it, changing its identity.
     _, first = cli(root, QUERIES["health"])
     assert first["cache_hit"] and first["ts_parser"] == "typescript-ast"
-    index = cache / f"graph-idx-ci-mixed10k-{sha[:12]}.sqlite"
+    fp = mod._compute_live_fingerprint(root, "graph", "full", "")
+    index = cache / f"graph-idx-ci-mixed10k-{sha[:12]}-{fp[:12]}.sqlite"
     before = index.stat()
     db = sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True)
     try:

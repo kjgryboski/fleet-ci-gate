@@ -1,3 +1,136 @@
+def _sql_rpc_base_name(key: str) -> str:
+    """Strip `(args)` signature and optional schema prefix: `public.get_orders(uuid)` -> `get_orders`."""
+    no_sig = key.split("(", 1)[0].strip()
+    return no_sig.split(".")[-1].lower()
+
+
+def _sql_rpc_schema_name(key: str) -> str:
+    """Strip `(args)` signature keeping schema: `public.get_orders(uuid)` -> `public.get_orders`."""
+    return key.split("(", 1)[0].strip().lower()
+
+
+def _build_sql_ref_index(sql_tables: dict, sql_rpcs: dict) -> dict:
+    """Group active objects once. Keep all schemas and overloads in each bucket."""
+    by_name: dict[tuple[str, str], dict] = collections.defaultdict(dict)
+    for key, obj in sorted(sql_tables.items()):
+        if not obj.get("dropped"):
+            by_name["table", key.lower().rsplit(".", 1)[-1]][key] = obj
+    for key, obj in sorted(sql_rpcs.items()):
+        if not obj.get("dropped"):
+            by_name["rpc", _sql_rpc_base_name(key)][key] = obj
+    return dict(by_name)
+
+
+def _sql_bucket(records, index: dict | None, kind: str, name: str):
+    if index is not None:
+        return index.get((kind, name), {}).items()
+    if isinstance(records, _IndexedRecords):
+        return records.by_name(name)
+    return sorted(records.items())
+
+
+def _match_sql_rpcs(sql_rpcs: dict[str, dict], query: str, index: dict | None = None) -> list[tuple[str, dict]]:
+    """Match signature-keyed sql_rpcs for explicit user CLI queries (`slice`/`blast-radius`)."""
+    q = query.strip().lower()
+    if not q:
+        return []
+    has_sig = "(" in q
+    q_no_sig = q.split("(", 1)[0]
+    has_schema = "." in q_no_sig
+    exact: list[tuple[str, dict]] = []
+    by_name: list[tuple[str, dict]] = []
+    for k, rec in _sql_bucket(sql_rpcs, index, "rpc", _sql_rpc_base_name(q)):
+        if rec.get("dropped"):
+            continue
+        kl = k.lower()
+        if kl == q or (has_sig and not has_schema and kl.split(".", 1)[-1] == q):
+            exact.append((k, rec))
+        elif not has_sig:
+            if has_schema and _sql_rpc_schema_name(k) == q_no_sig:
+                by_name.append((k, rec))
+            elif not has_schema and _sql_rpc_base_name(k) == q_no_sig:
+                by_name.append((k, rec))
+    return exact if has_sig else (exact or by_name)
+
+
+def _resolve_sql_rpc_ref(
+    raw_ref: str,
+    sql_rpcs: dict[str, dict],
+    index: dict | None = None,
+) -> tuple[list[str], list[str]]:
+    """Resolve a route `.rpc(raw_ref)` reference into `(definitive_keys, ambiguous_candidates)`.
+
+    - Qualified `schema.fn`: all active overloads in that exact schema are definitive.
+    - Unqualified `fn`:
+      - If active overloads exist in `public`, those are definitive (PostgREST default schema).
+      - Else if all active matches live in a SINGLE non-public schema, those are definitive.
+      - Else if active matches span >1 non-public schemas, returns `([], all_keys)` (AMBIGUOUS).
+    """
+    q = raw_ref.strip().lower()
+    if not q:
+        return [], []
+    matches = _match_sql_rpcs(sql_rpcs, q, index)
+    if not matches:
+        return [], []
+    q_no_sig = q.split("(", 1)[0]
+    if "." in q_no_sig:
+        return [k for k, _ in matches], []
+    pub = [k for k, _ in matches if _sql_rpc_schema_name(k).startswith("public.")]
+    if pub:
+        return pub, []
+    schemas = {_sql_rpc_schema_name(k).split(".", 1)[0] for k, _ in matches if "." in _sql_rpc_schema_name(k)}
+    keys = [k for k, _ in matches]
+    if len(schemas) <= 1:
+        return keys, []
+    return [], keys
+
+
+def _match_sql_tables_query(sql_tables: dict[str, dict], query: str, index: dict | None = None) -> list[str]:
+    """Match active tables for explicit user CLI queries (`slice`/`blast-radius`)."""
+    ref = query.strip().lower()
+    if not ref:
+        return []
+    bucket = _sql_bucket(sql_tables, index, "table", ref.rsplit(".", 1)[-1])
+    active = [tk for tk, tv in bucket if not tv.get("dropped")]
+    if "." in ref:
+        return [tk for tk in active if tk.lower() == ref]
+    return [tk for tk in active if tk.lower() == ref or tk.lower().split(".")[-1] == ref]
+
+
+def _resolve_sql_table_ref(
+    raw_ref: str,
+    sql_tables: dict[str, dict],
+    index: dict | None = None,
+) -> tuple[list[str], list[str]]:
+    """Resolve a route `.from(raw_ref)` reference into `(definitive_keys, ambiguous_candidates)`.
+
+    - Qualified `schema.table`: exact match on active tables -> `([tk], [])` or `([], [])`.
+    - Unqualified `table`:
+      - If `public.<table>` is active, returns `(["public.<table>"], [])` (PostgREST default schema).
+      - Else if exactly 1 non-public active table matches, returns `([tk], [])`.
+      - Else if >1 non-public active tables match, returns `([], sorted_candidates)` (AMBIGUOUS).
+    """
+    ref = raw_ref.strip().lower()
+    if not ref:
+        return [], []
+    matches = _match_sql_tables_query(sql_tables, ref, index)
+    if "." in ref:
+        return matches, []
+    if not matches:
+        return [], []
+    pub = [tk for tk in matches if tk.lower() == f"public.{ref}"]
+    if pub:
+        return pub, []
+    if len(matches) == 1:
+        return matches, []
+    return [], matches
+
+
+def _looks_like_file_path(q: str) -> bool:
+    return "/" in q or q.lower().endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs", ".sql", ".md", ".yml", ".yaml", ".json"))
+
+
+# --- DEFER: _70_lookup ---
 def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
     """Compute 1-hop or 2-hop neighborhood around a repo file or API route."""
     files_map = graph["nodes"]["files"]
@@ -457,6 +590,8 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     }
 
 
+# --- END DEFER ---
+# --- DEFER: _70_changes ---
 def _build_staged_snapshot_graph(root_res: Path, snap_dir: Path) -> tuple[dict | None, str | None]:
     """Materialize the exact Git index snapshot into a private temp dir and build its repo-graph.
 
@@ -611,6 +746,13 @@ def _git_changed_files(
     return sorted(changed), None
 
 
+# --- END DEFER ---
+def _markdown_text(text: str) -> str:
+    """Escape undecodable filesystem characters consistently for display, write and check."""
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+# --- DEFER: _70_diff ---
 def _suggest_hz_test_command(tests: list[str], stacks: list[str], root_res: Path | None = None) -> str | None:
     return _group_tests_by_runner(tests, stacks, root_res)[1]
 
@@ -884,11 +1026,6 @@ def _query_diff_impact(
     }
 
 
-def _markdown_text(text: str) -> str:
-    """Escape undecodable filesystem characters consistently for display, write and check."""
-    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
-
-
 def _render_diff_impact_markdown(res: dict) -> str:
     """Render compact, bounded Markdown PR diff-impact briefing suitable for $GITHUB_STEP_SUMMARY."""
     lines: list[str] = []
@@ -993,6 +1130,8 @@ def _append_step_summary_safe(summary_path: Path, markdown: str) -> None:
         os.close(parent_fd)
 
 
+# --- END DEFER ---
+# --- DEFER: _70_health ---
 def _compute_repo_health(graph: dict) -> dict:
     """Compute actionable repository architecture, auth, SQL, cycle, and test-coverage health scorecard."""
     nodes = graph.get("nodes") or {}
@@ -1154,6 +1293,11 @@ def _compute_repo_health(graph: dict) -> dict:
         },
         **({"design_catalog": graph["design_catalog"]} if graph.get("design_catalog") else {}),
     }
+
+
+# --- END DEFER ---
+# --- DEFER: _70_reports ---
+_load_section("_00_source")
 
 
 def _build_brief(
@@ -1741,6 +1885,11 @@ def _build_pack(
     return payload, md
 
 
+# --- END DEFER ---
+# --- DEFER: _70_risk ---
+_load_section("_00_source")
+
+
 def _risk_exposure(nd, f_routes, tables, rpcs, ref_index):
     """Resolve SQL depth and exposure only for files with a route or SQL edge."""
     f_tables = set(nd.get("sql_tables") or [])
@@ -1908,6 +2057,7 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
     }
 
 
+# --- END DEFER ---
 def _safe_read_external_bytes(path: Path, label: str, max_bytes: int | None = None) -> tuple[bytes | None, str | None]:
     """Read an external regular file without following symlinks in any component."""
     raw_str = str(path)
@@ -1949,6 +2099,13 @@ def _safe_read_external_bytes(path: Path, label: str, max_bytes: int | None = No
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+# --- DEFER: _70_fleet ---
+import datetime
+
+_load_section("_00_source")
+_load_section("_20_json")
 
 
 def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 * 1024) -> tuple[dict | None, str | None]:
@@ -2669,6 +2826,7 @@ def collect_snapshot(
     use_live_cache: bool = False,
     info: _GitInfo | None = None,
 ) -> dict:
+    _ensure_cold_modules()
     root_res = root.resolve()
     fp: str | None = None
     state = _collect_git_state(root_res, info) if use_live_cache and not no_cache else None
@@ -3033,11 +3191,27 @@ def build_target_content(root_res: Path, target_rel: str, snap: dict, max_lines:
     return header + note + body + "\n"
 
 
+# --- END DEFER ---
 SUBCOMMANDS = (
     "graph", "slice", "blast-radius", "diff-impact", "brief", "health", "hydrate",
     "fleet-graph", "fleet-impact", "overlay", "capabilities",
     "tests-for", "pack", "risk-rank",
 )
+
+
+class _QueryHelpFormatter(argparse.HelpFormatter):
+    """Keep argparse's validation, but load its Python 3.14 color theme on first use."""
+
+    def _set_color(self, color):
+        # The formatter is constructed even for successful non-interactive
+        # queries. Older argparse versions do not call this hook.
+        self._requested_color = color
+
+    def __getattr__(self, name):
+        if name in ("_theme", "_decolor") and "_requested_color" in vars(self):
+            super()._set_color(self._requested_color)
+            return vars(self)[name]
+        raise AttributeError(name)
 
 
 def _parse_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
@@ -3060,8 +3234,10 @@ def _parse_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Na
     return args
 
 
-def _run_subcommand(cmd: str, rest: list[str]) -> int:
+# --- DEFER: _70_admin ---
+def _run_admin_command(cmd: str, rest: list[str]) -> int:
     if cmd == "hydrate":
+        _load_section("_20_hydrate")
         check_cleanroom(root=Path(os.getcwd()), raw_root=os.getcwd())
         ap = argparse.ArgumentParser(prog="fleet-repo-map hydrate")
         ap.add_argument("--root", default=None)
@@ -3124,6 +3300,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         topo_p = Path(args.topology) if args.topology else None
         if args.topology:
             _check_path_cleanroom(args.topology, "topology")
+        _load_section("_70_fleet")
         fg, md = _build_fleet_graph(topology_path=topo_p)
         if not fg.get("ok", True):
             if args.json:
@@ -3152,6 +3329,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--strict-exit", action="store_true")
         args = _parse_args(ap, rest)
         topo_p = Path(args.topology) if args.topology else None
+        _load_section("_70_fleet")
+        _load_section("_70_lookup")
         res = _query_fleet_impact(args.target, topology_path=topo_p)
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
@@ -3167,7 +3346,13 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             return 1
         return 1 if (args.strict_exit and not res["ok"]) else 0
 
-    ap = argparse.ArgumentParser(prog=f"fleet-repo-map {cmd}")
+# --- END DEFER ---
+def _run_subcommand(cmd: str, rest: list[str]) -> int:
+    if cmd in ("hydrate", "fleet-graph", "fleet-impact"):
+        _load_section("_70_admin")
+        return _run_admin_command(cmd, rest)
+
+    ap = argparse.ArgumentParser(prog=f"fleet-repo-map {cmd}", formatter_class=_QueryHelpFormatter)
     if cmd in ("slice", "blast-radius"):
         ap.add_argument("target", help="Repo-relative file path, API route, SQL table, or RPC name")
     elif cmd in ("brief", "tests-for", "pack"):
@@ -3264,17 +3449,22 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
 
     include_status = not getattr(args, "no_worktree_status", False)
     use_live = include_status and not args.no_cache and (args.live or cmd != "graph")
-    state = _collect_git_state(root_res, info) if use_live and not getattr(args, "staged", False) else None
     diff_files: list[str] | None = None
+    if getattr(args, "files_from", None) is not None or getattr(args, "files", None):
+        _load_section("_70_changes")
     if getattr(args, "files_from", None) is not None:
         diff_files = _read_changed_files(root_res, args.files_from)
     elif getattr(args, "files", None):
         diff_files = [_checked_changed_path(root_res, x.strip(), "--files") for x in args.files.split(",") if x.strip()]
-    elif (
+    state = None
+    if use_live and not getattr(args, "staged", False):
+        state = _collect_git_state(root_res, info, scan_routes=True)
+    if diff_files is None and (
         cmd == "diff-impact"
         or (cmd in ("brief", "pack") and args.diff)
         or (cmd == "tests-for" and (args.staged or not args.targets))
     ):
+        _load_section("_70_changes")
         diff_files, gerr = _git_changed_files(
             root_res, base_ref=args.base, staged=args.staged, include_worktree_status=include_status, state=state
         )
@@ -3305,6 +3495,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     # An edit may be followed by another edit immediately. Materialize an index for
     # that fingerprint on its first reuse instead of indexing every intermediate save.
     if fp and (cache_hit or not graph.get("incremental_overlay")):
+        _load_section("_60_writer")
         _save_sqlite_index(graph, fp, root_res)
     return _run_graph_query(cmd, args, root_res, graph, cache_hit, diff_files)
 
@@ -3312,6 +3503,16 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
 def _run_graph_query(
     cmd: str, args: argparse.Namespace, root_res: Path, graph: dict, cache_hit: bool, diff_files: list[str] | None
 ) -> int:
+    if cmd in ("slice", "blast-radius", "brief", "tests-for", "pack"):
+        _load_section("_70_lookup")
+    if cmd in ("brief", "tests-for", "pack", "diff-impact"):
+        _load_section("_70_reports")
+        if cmd == "diff-impact" or diff_files is not None:
+            _load_section("_70_diff")
+    if cmd in ("health", "risk-rank") and not isinstance(graph["nodes"]["routes"], _IndexedRoutes):
+        _load_section("_70_health" if cmd == "health" else "_70_risk")
+    if cmd == "overlay" or (cmd == "graph" and args.output):
+        _load_section("_70_fleet")
     if cmd == "graph":
         text = json.dumps(graph, separators=(",", ":"), sort_keys=True) + "\n"
         if args.output:
@@ -3324,6 +3525,7 @@ def _run_graph_query(
                 _, oerr = _check_contained_path(root_res, rel, require_regular=True, allow_missing=True)
                 if oerr:
                     _refuse(f"output {rel!r} failed containment ({oerr})")
+                _load_section("_00_write")
                 _atomic_write_contained(root_res, rel, text)
             else:
                 _atomic_write_external(out_p, text)
@@ -3583,6 +3785,12 @@ def main(argv: list[str] | None = None) -> int:
     if sub_cmd is not None:
         return _run_subcommand(sub_cmd, sub_rest)
 
+    _load_section("_70_map")
+    return _run_map_command(raw_argv)
+
+
+# --- DEFER: _70_map ---
+def _run_map_command(raw_argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
         description="Deterministic polyglot repository map generator, code graph & manifest verifier",
         epilog="Commands: " + ", ".join(SUBCOMMANDS) +
@@ -3619,6 +3827,7 @@ def main(argv: list[str] | None = None) -> int:
     if terr:
         _refuse(f"target {target_rel!r} failed containment ({terr})")
 
+    _load_section("_70_fleet")
     snap = collect_snapshot(
         root_res,
         target_rel=target_rel,
@@ -3638,6 +3847,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.write:
+        _load_section("_00_write")
         _atomic_write_contained(root_res, target_rel, rendered)
         if args.json:
             print(json.dumps({"ok": True, "target": target_rel, "mode": args.mode, "lines": len(rendered.splitlines())}))
@@ -3716,5 +3926,6 @@ def main(argv: list[str] | None = None) -> int:
     return 1
 
 
+# --- END DEFER ---
 if __name__ == "__main__":
     raise SystemExit(main())

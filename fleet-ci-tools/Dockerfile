@@ -5,7 +5,7 @@ FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809
 
 LABEL org.opencontainers.image.source="https://github.com/kjgryboski/fleet-ci-gate"
 
-RUN apk add --no-cache coreutils git python3 py3-markdown-it-py ripgrep chromium nss freetype harfbuzz ca-certificates ttf-freefont \
+RUN apk add --no-cache git python3 py3-markdown-it-py ripgrep chromium nss freetype harfbuzz ca-certificates ttf-freefont \
  && git config --system safe.directory '*' \
  && corepack enable \
  && corepack prepare pnpm@12.30.1 --activate

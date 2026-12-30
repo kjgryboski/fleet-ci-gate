@@ -21,7 +21,8 @@ ROUTES = BIN / "route-auth-map"
 def load_tool():
     loader = importlib.machinery.SourceFileLoader("maps_v250", str(TOOL))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
+    with mock.patch.object(sys, "dont_write_bytecode", True):
+        loader.exec_module(module)
     return module
 
 
@@ -106,8 +107,56 @@ class CacheDiscoveryTests(RepoCase):
             self.assertTrue(maps._discovery_path(path), path)
         for path in ("src/__tests__/ignored.ts", "lib/__mocks__/", "apps/x/e2e-fixtures/route.ts",
                      "web/x/docs/guide.md", "apps/y/dist/app/file.ts", "web/x/node_modules/",
-                     "docs/README.md", "supabase/apply-manifests/", "supabase/.temp/config", "tmp/t.log"):
+                     "docs/README.md", "supabase/apply-manifests/", "supabase/.temp/config", "tmp/t.log",
+                     "tmp/route.ts", "logs/route.ts", "apps/x/logs/route.ts", "web/x/tmp/route.ts",
+                     "src/.vercel/state", "src/.supabase/state", "src/.playwright-mcp/state", "src/.claude/state"):
             self.assertFalse(maps._discovery_path(path), path)
+
+    def _assert_local_routes(self, *, ignored):
+        self.write("package.json", '{"dependencies":{"next":"16"}}')
+        if ignored:
+            # Exercise both the collapsed directory and individual file forms of !!.
+            self.write(".gitignore", "/src/app/api/logs/\n/src/app/api/tmp/route.ts\n")
+        self.seed()
+        self.assertTrue(self.cli("graph", "--live")["hydrated_from_ci"])
+        for name in ("logs", "tmp"):
+            with self.subTest(name=name):
+                rel = f"src/app/api/{name}/route.ts"
+                self.assertTrue(maps._discovery_path(rel))
+                self.assertTrue(maps._discovery_path(f"src/app/api/{name}/"))
+                route = self.write(rel, "export function GET() { return 1; }")
+                state = maps._collect_git_state(self.root)
+                self.assertEqual(maps._has_gitignored_discovery_files(self.root), ignored)
+                self.assertEqual(maps._has_gitignored_discovery_files(self.root, state), ignored)
+                if not ignored:
+                    self.assertIn(("??", rel, None), state.changes)
+                self.assertFalse(maps._ci_eligible(self.root, state))
+                live = self.cli("graph", "--live")
+                self.assertEqual(live, self.cli("graph", "--no-cache"))
+                self.assertIn(rel, {r["file"] for r in live["nodes"]["routes"]})
+                route.rename(self.home / f"{name}.ts")
+
+    def test_untracked_source_logs_and_tmp_routes(self):
+        self._assert_local_routes(ignored=False)
+
+    def test_gitignored_source_logs_and_tmp_routes(self):
+        self._assert_local_routes(ignored=True)
+
+    def test_unborn_head_never_uses_the_origin_commit(self):
+        self.write("m.py", "def run(): pass")
+        self.seed()
+        self.git("update-ref", "refs/remotes/origin/main", self.sha)
+        info = maps._check_git_cleanroom(self.root)
+        self.assertEqual(info.head_sha, self.sha)
+        self.assertTrue(info.origin_main)
+        self.git("switch", "-q", "--orphan", "blank")
+        for info in (maps._check_git_cleanroom(self.root), maps._collect_git_state(self.root).info,
+                     maps._parse_git_info(self.root, f".git\n{self.root}\n.git/info/sparse-checkout\n{self.sha}\n")):
+            self.assertIsNone(info.head_sha)
+        live = self.cli("graph", "--live")
+        self.assertNotIn("git_head", live)
+        self.assertNotIn("hydrated_from_ci", live)
+        self.assertNotIn("m.py", live["nodes"]["files"])
 
     def test_one_status_and_index_per_invocation(self):
         self.write("m.py", "def a(): pass")
@@ -125,8 +174,97 @@ class CacheDiscoveryTests(RepoCase):
         self.assertIn("-c core.trustctime=true status --porcelain=v1 -z -uall", calls)
         self.assertEqual(calls.count(" ls-files "), 1, calls)
 
+    def test_overlapped_route_scan_keeps_the_same_fingerprint_and_link_guard(self):
+        self.write("src/app/api/demo/route.ts", "export function GET() {}")
+        # The route scan must notice the link independently of Git's changed paths.
+        self.write(".gitignore", "/src/other\n")
+        self.commit()
+        for link in (False, True):
+            if link:
+                (self.root / "src/other").symlink_to(self.home / maps.CLEANROOM_TOKENS[0])
+            info = maps._check_git_cleanroom(self.root)
+            state = maps._collect_git_state(self.root, info, scan_routes=True)
+            self.assertFalse(state.changes)
+            self.assertEqual(state.route_digest is None, link)
+            with mock.patch("threading.Thread.start", side_effect=RuntimeError("unavailable")):
+                serial = maps._collect_git_state(self.root, info, scan_routes=True)
+            self.assertEqual(serial.route_digest, state.route_digest)
+            self.assertEqual(serial.ls_files, state.ls_files)
+            first = maps._compute_live_fingerprint(self.root, "graph", "full", "", state)
+            self.assertEqual(first, maps._compute_live_fingerprint(self.root, "graph", "full", ""))
+            self.assertEqual(first is None, link)
+        self.cli("health", rc=2)
+
 
 class StandaloneTests(RepoCase):
+    def install(self):
+        directory = self.home / "bin"
+        directory.mkdir()
+        tool = directory / TOOL.name
+        shutil.copy2(TOOL, tool)
+        self.assertEqual(tool.read_bytes().splitlines()[0], b"#!/usr/bin/env python3")
+        return tool
+
+    def test_refusal_leaves_writable_install_and_checkout_untouched(self):
+        tool = self.install()
+        env = os.environ.copy()
+        for name in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "PYTHONPATH"):
+            env.pop(name, None)
+        env["HOME"] = str(self.home)
+        before = set(self.home.rglob("*"))
+        refused = self.home / f"{maps.CLEANROOM_TOKENS[0]}-test"
+        for invocation in ([str(tool)], [sys.executable, str(tool)]):
+            proc = subprocess.run([*invocation, "--root", str(refused), "health", "--json"],
+                                  cwd=self.root, capture_output=True, env=env, timeout=10)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertEqual(proc.stdout, b"")
+            self.assertIn(b"refused", proc.stderr)
+            self.assertEqual(set(self.home.rglob("*")), before)
+
+    def test_pythonpath_and_dont_write_bytecode_are_honored(self):
+        tool = self.install()
+        site = self.home / "site"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(
+            'import sys\nprint("site loaded", sys.dont_write_bytecode, file=sys.stderr)\n'
+        )
+        env = dict(os.environ, PYTHONPATH=str(site), PYTHONDONTWRITEBYTECODE="1")
+        proc = subprocess.run([str(tool), "--version"], cwd=self.root, capture_output=True, env=env, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(b"site loaded True", proc.stderr)
+        self.assertIn(maps.VERSION.encode(), proc.stdout)
+        self.assertFalse(list(self.home.rglob("__pycache__")))
+        self.assertFalse(list(self.home.rglob("*.pyc")))
+
+    def test_read_only_install_supports_cold_and_warm_queries(self):
+        tool = self.install()
+        tool.chmod(0o555)
+        tool.parent.chmod(0o555)
+        self.addCleanup(tool.parent.chmod, 0o755)
+        self.write("m.py", "def run(): pass")
+        self.commit()
+        with mock.patch.dict(os.environ, PYTHONDONTWRITEBYTECODE=""):
+            cold = self.cli("health", "--no-cache", tool=tool)
+            self.assertEqual(self.cli("health", tool=tool), cold)
+            warm = self.cli("health", tool=tool)
+        self.assertTrue(warm.pop("cache_hit"))
+        self.assertFalse(cold.pop("cache_hit"))
+        self.assertEqual(warm, cold)
+        self.assertEqual(list(tool.parent.iterdir()), [tool])
+
+    def test_pep562_loads_cold_symbols_once(self):
+        module = load_tool()
+        self.assertNotIn("_compute_hubs_and_cycles", vars(module))
+        self.assertNotIn("_extract_code_graph", vars(module))
+        first = module._compute_hubs_and_cycles
+        self.assertEqual(first.__code__.co_filename, "<fleet-repo-map:_30_code_graph>")
+        self.assertIs(module._extract_code_graph.__globals__, vars(module))
+        self.assertTrue(callable(module.build_repo_graph))
+        module._ensure_cold_modules()
+        self.assertIs(module._compute_hubs_and_cycles, first)
+        with self.assertRaises(AttributeError):
+            getattr(module, "_no_such_function")
+
     def test_installed_executable_and_plain_python_have_identical_results(self):
         tool = self.home / "fleet-repo-map"
         shutil.copy2(TOOL, tool)
@@ -183,6 +321,32 @@ class OverlayTests(RepoCase):
         for key in ("hydrated_base_sha", "incremental_dirty_count", "incremental_overlay", "hydrated_from_ci", "hydrated_sha"):
             live.pop(key)
         self.assertEqual(live, self.cli("graph", "--no-cache"))
+
+    def test_label_becoming_a_leading_directive_adds_server_action(self):
+        path = "src/app/actions.ts"
+        label = 'export const LABEL = "use server";'
+        self.write(path, label)
+        base = self.seed()
+        self.assertNotIn(path, base["analysis"]["use_server"])
+        self.assertFalse(base["nodes"]["routes"])
+        self.write(path, '"use server";\n' + label)
+        live = self.cli("graph", "--live")
+        self.assertEqual(live, self.cli("graph", "--no-cache"))
+        self.assertIn(path, live["analysis"]["use_server"])
+        self.assertIn((path, "server-action"), {(r["file"], r["kind"]) for r in live["nodes"]["routes"]})
+
+    def test_stale_directive_fact_without_indexed_route_forces_cold_build(self):
+        path = "src/app/actions.ts"
+        self.write(path, 'export const LABEL = "use server";')
+        self.write("src/app/api/other/route.ts", "export function GET() {}")
+        base = self.seed()
+        # Earlier CI artifacts classified an ordinary string as a directive.
+        base["analysis"]["use_server"] = [path]
+        maps._ci_cache_save("demo", self.sha, base)
+        self.write(path, "/* lead */\n 'use server';\nexport async function post() {}")
+        live = self.cli("graph", "--live")
+        self.assertEqual(live, self.cli("graph", "--no-cache"))
+        self.assertIn(path, {r["file"] for r in live["nodes"]["routes"] if r["kind"] == "server-action"})
 
     def test_body_skips_graph_algorithms_and_uses_one_batch(self):
         self.write("lib/module.ts", "export function value() {return 1}")
@@ -308,10 +472,75 @@ class SQLiteIndexTests(RepoCase):
 
     def index(self):
         self.assertTrue(self.cli("health")["cache_hit"])
-        name = f"graph-idx-ci-demo-{self.sha[:12]}.sqlite"
+        fp = maps._compute_live_fingerprint(self.root, "graph", "full", "")
+        name = f"graph-idx-ci-demo-{self.sha[:12]}-{fp[:12]}.sqlite"
         path = self.directory / name
         self.assertTrue(path.is_file(), list(self.directory.iterdir()))
         return path
+
+    def test_clean_worktrees_keep_separate_reusable_sidecars(self):
+        first = self.index()
+        other = self.home / "second" / "demo"
+        self.git("worktree", "add", "-q", "--detach", str(other), self.sha)
+        with mock.patch.object(self, "root", other):
+            second = self.index()
+            self.assertNotEqual(first, second)
+            self.assertEqual(self.run_indexed("health")["repo"], "demo")
+        self.assertEqual(self.run_indexed("health")["repo"], "demo")
+        self.assertTrue(second.exists())
+        for name in (first.name, second.name, f"graph-idx-ci-demo-{self.sha[:12]}.sqlite"):
+            self.assertRegex(name, maps.SQLITE_CACHE_FILE_RE)
+
+    def test_index_accepts_coarse_mtime_and_checks_full_ci_sha(self):
+        import sqlite3
+        path = self.index()
+        seconds = int(path.stat().st_mtime)
+        os.utime(path, (seconds, seconds))
+        self.assertEqual(self.run_indexed("health")["repo"], "demo")
+        db = sqlite3.connect(path)
+        try:
+            meta = dict(db.execute("SELECT key,value FROM meta"))
+            self.assertEqual(meta["ci_sha"], self.sha)
+            self.assertEqual(meta["tool_version"], maps.VERSION)
+            self.assertEqual(meta["schema_version"], str(maps.SQLITE_IDX_SCHEMA_VERSION))
+            self.assertEqual(meta["fingerprint"], maps._compute_live_fingerprint(self.root, "graph", "full", ""))
+            other = self.sha[:-1] + ("0" if self.sha[-1] != "0" else "1")
+            db.execute("UPDATE meta SET value=? WHERE key='ci_sha'", (other,))
+            db.commit()
+        finally:
+            db.close()
+        before = path.stat()
+        self.assertEqual(self.cli("health")["repo"], "demo")
+        self.assertFalse(os.path.samestat(before, path.stat()))
+        self.assertEqual(self.run_indexed("health")["repo"], "demo")
+
+    def test_index_rejects_multiple_links_before_opening_sqlite(self):
+        path = self.index()
+        other = self.home / "linked.sqlite"
+        os.link(path, other)
+        before = other.read_bytes()
+        with mock.patch.object(maps.sqlite3, "connect", side_effect=AssertionError("opened linked index")):
+            state = maps._collect_git_state(self.root)
+            fp = maps._compute_live_fingerprint(self.root, "graph", "full", "", state)
+            self.assertIsNone(maps._run_indexed_query("health", None, self.root, state, fp, None))
+        self.assertEqual(self.cli("health")["repo"], "demo")
+        self.assertTrue(path.samefile(other))
+        self.assertEqual(other.read_bytes(), before)
+
+    def test_warm_commands_do_not_load_graph_builders(self):
+        import contextlib
+        import io
+        self.index()
+        for args in (("health",), ("risk-rank",), ("slice", "/api/pay"), ("blast-radius", "pay"),
+                     ("diff-impact", "--files", "src/use.ts"), ("tests-for", "src/use.ts"),
+                     ("pack", "src/use.ts"), ("brief", "src/use.ts")):
+            with self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as out:
+                module = load_tool()
+                with mock.patch.object(module, "_ensure_cold_modules", side_effect=AssertionError("cold compile on hit")):
+                    self.assertEqual(module.main([*args, "--root", str(self.root), "--json"]), 0)
+                self.assertTrue(json.loads(out.getvalue())["cache_hit"])
+                for cold in ("_extract_code_graph", "_ci_cache_load", "_apply_incremental_overlay", "_populate_index"):
+                    self.assertNotIn(cold, vars(module))
 
     def test_all_queries_use_private_index_without_deserializing_graph(self):
         import sqlite3
