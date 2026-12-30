@@ -5427,8 +5427,7 @@ def _extract_code_graph(
     swift_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
 
     truncated_files = (
-        max(0, len(ts_files) - TS_MAX_FILES)
-        + max(0, len(go_files) - GO_MAX_FILES)
+        max(0, len(go_files) - GO_MAX_FILES)
         + max(0, len(py_files) - PY_MAX_FILES)
         + max(0, len(rs_files) - RS_MAX_FILES)
         + max(0, len(swift_files) - SWIFT_MAX_FILES)
@@ -5457,9 +5456,19 @@ def _extract_code_graph(
             discovery_errors.append(f"workspace package.json exceeded size cap: {', '.join(ts_ctx['skipped_large_pkgs'][:5])}")
         ts_payload_files: list[dict] = []
         ts_sources: dict[str, str] = {}
-        for rel in ts_files[:TS_MAX_FILES]:
+        ts_count = 0
+        for rel in ts_files:
+            declaration = rel.endswith(TS_DECLARATION_EXTS)
+            if ts_count >= TS_MAX_FILES and not declaration:
+                truncated_files += 1
+                continue
             txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
-            if rel.endswith(TS_DECLARATION_EXTS) and (not txt or "@kj/" not in txt):
+            if declaration and (not txt or "@kj/" not in txt):
+                lang_map.pop(rel, None)
+                continue
+            ts_count += 1
+            if ts_count > TS_MAX_FILES:
+                truncated_files += 1
                 continue
             if err == "too-large":
                 skipped_large_paths.add(rel)
@@ -6632,6 +6641,7 @@ def _turso_route_callers(
             "auth_class": it.get("auth_class"),
             "uses_service_role": bool(it.get("uses_service_role")),
             "has_unguarded_method": bool(it.get("has_unguarded_method")),
+            "unguarded_methods": it.get("unguarded_methods", []),
         }
         for tk in sorted(hit_keys):
             callers_by_key[tk].append(summary)
@@ -7600,6 +7610,7 @@ _EMBEDDED['_40_lineage'] = r'''def _propagate_transitive_sql_callers(
                             "auth_class": rt.get("auth_class"),
                             "uses_service_role": bool(rt.get("uses_service_role")),
                             "has_unguarded_method": bool(rt.get("has_unguarded_method")),
+                            "unguarded_methods": rt.get("unguarded_methods", []),
                             "hops": depth,
                             "via": list(reversed(path)),
                         })
@@ -7712,6 +7723,7 @@ def _route_sql_links(routes_items: list[dict], active_sql_tables: dict, active_s
             "auth_class": it.get("auth_class"),
             "uses_service_role": bool(it.get("uses_service_role")),
             "has_unguarded_method": bool(it.get("has_unguarded_method")),
+            "unguarded_methods": it.get("unguarded_methods", []),
         }
         pending_rpc_ambig: list[tuple[str, str]] = []
         for rpc_name in it.get("rpcs", []):
@@ -7817,6 +7829,7 @@ def _sql_lineage(
                 "auth_class": c.get("auth_class"),
                 "uses_service_role": bool(c.get("uses_service_role")),
                 "has_unguarded_method": bool(c.get("has_unguarded_method")),
+                "unguarded_methods": c.get("unguarded_methods", []),
             }
             for tk_hit in sorted(rpc_trans_tables.get(rk_entry, ())):
                 if c_pair not in tbl_via_rpc_seen[tk_hit]:
@@ -9004,8 +9017,12 @@ def _apply_incremental_overlay(
             _load_section("_10_walk_stacks")
             if _detect_stacks(root, sorted(files)) != graph["stacks"]:
                 return False
-            caps = (((*ROUTE_CODE_EXTS, ".astro"), TS_MAX_FILES), (".go", GO_MAX_FILES), (".py", PY_MAX_FILES))
-            if any(sum(f.endswith(exts) for f in files) > cap for exts, cap in caps):
+            # Declaration edits invalidate the overlay. Only indexed declarations count.
+            ts_count = sum(f.endswith((*ROUTE_CODE_EXTS, ".astro")) and
+                           (not f.endswith(TS_DECLARATION_EXTS) or f in graph["nodes"]["files"])
+                           for f in files)
+            if ts_count > TS_MAX_FILES or any(sum(f.endswith(ext) for f in files) > cap
+                                              for ext, cap in ((".go", GO_MAX_FILES), (".py", PY_MAX_FILES))):
                 return False
         reparse = _overlay_reparse_set(root, graph, files, added, modified, deleted)
         if reparse is None:
@@ -9031,7 +9048,7 @@ def _apply_incremental_overlay(
                 stats["ts_parser"] = cg["ts_parser"]
             if cg["ts_parser"] != stats["ts_parser"]:
                 return False
-        if deleted and not any(f.endswith((*ROUTE_CODE_EXTS, ".astro")) and not f.endswith(TS_DECLARATION_EXTS) for f in files):
+        if deleted and not ts_count:
             stats["ts_parser"] = "none"
         touched = reparse | deleted
         directives = set(cg["use_server"])
@@ -9514,7 +9531,7 @@ _INVARIANT_RULES = frozenset({
 })
 _PUBLIC_ROLES = frozenset({"public", "anon", "authenticated"})
 _TENANT_COLUMNS = frozenset({"facility_id", "tenant_id", "workspace_id"})
-_TAUTOLOGY = re.compile(r"\(?\s*(?:true|1\s*=\s*1|'t'\s*::\s*bool(?:ean)?|not\s+false)\s*\)?", re.I)
+_TAUTOLOGY = re.compile(r"(?:true|1\s*=\s*1|'t(?:rue)?'\s*::\s*bool(?:ean)?|not(?:\s+false|\s*\(\s*false\s*\)))", re.I)
 _LIGHT_REPOS = frozenset({"vaultdash", "propvault", "bookclub"})
 
 
@@ -9588,6 +9605,20 @@ def _rls_exposed(table: dict, stacks: set[str]) -> bool:
     return not (restricted and grants.isdisjoint(_PUBLIC_ROLES))
 
 
+def _is_tautology(predicate: str) -> bool:
+    # Only accept paired wrappers around a single, fully matched predicate.
+    start, end = 0, len(predicate)
+    while True:
+        while start < end and predicate[start].isspace():
+            start += 1
+        while start < end and predicate[end - 1].isspace():
+            end -= 1
+        if start >= end or predicate[start] != "(" or predicate[end - 1] != ")":
+            return bool(_TAUTOLOGY.fullmatch(predicate, start, end))
+        start += 1
+        end -= 1
+
+
 def _permissive_write(policy: dict) -> bool:
     if (not policy.get("permissive") or policy.get("dropped")
             or policy.get("command") not in {"ALL", "INSERT", "UPDATE", "DELETE"}):
@@ -9597,7 +9628,7 @@ def _permissive_write(policy: dict) -> bool:
         roles = roles.split(",")
     if _PUBLIC_ROLES.isdisjoint(r.strip().strip('"').lower() for r in roles):
         return False
-    return any(_TAUTOLOGY.fullmatch((policy.get(k) or "").strip()) for k in ("using", "with_check"))
+    return any(_is_tautology(policy.get(k) or "") for k in ("using", "with_check"))
 
 
 def _security_findings(graph: dict, impact: dict | None, routes):
@@ -9763,11 +9794,13 @@ def _review_tokens(path: str) -> set[str]:
 
 def _review_tier(graph: dict, impact: dict, routes, errors: list[dict], binary: bool) -> dict:
     changed = {row["file"] for row in impact["changed_files"]}
-    paths = {p for p in changed if p.endswith(".sql") or p.startswith(".github/workflows/") or not (
-        _is_test_file(p) or _is_nonprod_fixture_file(p) or p.startswith("docs/")
-        or p.lower().endswith((".md", ".mdx", ".rst", ".txt"))
-    )}
+    paths = {p for p in changed if _openapi_file(p) or p.lower().endswith(".sql")
+             or p.startswith((".github/workflows/", ".github/actions/"))
+             or not (_is_test_file(p) or _is_nonprod_fixture_file(p) or p.startswith("docs/")
+                     or p.lower().endswith((".md", ".mdx", ".rst", ".txt")))}
     labels, reasons, full = set(), set(), set()
+    if errors:
+        full.add("invariant_error")
     if paths:
         if "cross_repo_contract" in impact["risk_flags"]:
             full.add("cross_repo_contract")
@@ -9776,8 +9809,6 @@ def _review_tier(graph: dict, impact: dict, routes, errors: list[dict], binary: 
             labels.add("migration")
         if any(p.startswith((".github/workflows/", ".github/actions/")) for p in paths):
             full.add("workflow_change")
-        if errors:
-            full.add("invariant_error")
         for key in impact["impacted_rpcs"]:
             fn = graph["nodes"]["sql_rpcs"][key]
             if fn.get("security") == "DEFINER" and (

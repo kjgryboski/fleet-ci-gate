@@ -78,6 +78,32 @@ class InvariantCommands(Fixture):
             self.cli("invariants", "--allowlist", overrides, rc=2)
         self.cli("invariants", "--only", "bogus", rc=2)
 
+    def test_wrapped_write_tautologies(self):
+        self.write(MIG, """
+            CREATE TABLE items (id int);
+            CREATE POLICY nested ON items FOR UPDATE USING (((true)));
+            CREATE POLICY casted ON items FOR UPDATE USING ('true'::boolean);
+            CREATE POLICY negated ON items FOR UPDATE USING (NOT (false));
+            CREATE POLICY scoped ON items FOR UPDATE USING ((true) AND (id > 0));
+        """)
+        rows = self.report("--only", "permissive_rls_write")["findings"]
+        self.assertCountEqual([row["policy"] for row in rows], ["nested", "casted", "negated"])
+
+    def test_sql_caller_preserves_unguarded_methods(self):
+        self.write(MIG, """
+            CREATE TABLE public.items (id int);
+            CREATE FUNCTION public.list_items() RETURNS SETOF public.items
+                LANGUAGE sql AS $$ SELECT * FROM public.items; $$;
+        """)
+        self.write("app/api/profile/route.ts", """
+            export async function GET() { await db.auth.getUser(); return db.rpc('list_items'); }
+            export async function DELETE() { return remove(); }
+        """)
+        row, = self.report("--files", MIG, "--only", "route_unguarded_method")["findings"]
+        self.assertEqual(row["methods"], ["DELETE"])
+        items = self.report(cmd="graph")["nodes"]["sql_tables"]["public.items"]
+        self.assertEqual(items["rpc_route_callers"][0]["unguarded_methods"], ["DELETE"])
+
     def test_scoped_impact_from_git_and_nul_delimited_paths(self):
         self.git("init", "-q")
         self.write(MIG, "CREATE TABLE old_table (id int);")
@@ -187,6 +213,50 @@ class ContractCommands(Fixture):
         file = cache / f"{graph['repo']}-{sha[:12]}.json.gz"
         file.write_bytes(gzip.compress(json.dumps({**graph, "git_head": sha}).encode()))
         file.chmod(0o600)
+
+    def test_e2e_client_error_requires_two_families(self):
+        self.write("api/openapi/openapi.yaml", "paths:\n  /v1/checkout:\n    get: {}\n")
+        path = "e2e/checkout.spec.ts"
+        self.write(path, "fetch('/v1/does-not-exist');")
+        result = self.report("--files", path)
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(result["findings"][0]["rule"], "openapi_client_route_drift")
+        self.assertEqual(result["review_tier"], "protected_two_family")
+        self.assertIn("invariant_error", result["review_reasons"])
+        self.assertIn("SA-L270", result["standing_policy_refs"])
+        self.write(path, "fetch('/v1/checkout');")
+        self.assertEqual(self.diff(path)["review_tier"], "standard")
+
+    def test_test_file_import_error_requires_two_families(self):
+        path = "src/foo.test.ts"
+        self.write(path, "import { missing } from '@kj/vault-core';")
+        result = self.report("--files", path, "--provider-root", self.provider())
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(result["findings"][0]["rule"], "vault_core_symbol_drift")
+        self.assertEqual(result["review_tier"], "protected_two_family")
+        self.assertIn("invariant_error", result["review_reasons"])
+        self.assertIn("SA-L270", result["standing_policy_refs"])
+
+    def test_protected_paths_inside_docs_and_tests(self):
+        for path, reason, content in (
+            ("docs/openapi.yaml", "cross_repo_contract", "paths: {}\n"),
+            (".github/actions/test/action.yml", "workflow_change", "name: test\n"),
+            ("docs/change.SQL", "migration_change", "SELECT 1;"),
+        ):
+            with self.subTest(path=path):
+                self.write(path, content)
+                result = self.diff(path)
+                self.assertEqual(result["review_tier"], "protected_two_family")
+                self.assertIn(reason, result["review_reasons"])
+
+    def test_skipped_declarations_do_not_consume_ts_limit(self):
+        for ext in ("ts", "mts", "cts"):
+            self.write("a.d." + ext, "declare const value: number;")
+        self.write("types.d.mts", "export type { Flag } from '@kj/vault-core';")
+        self.write("src/client.ts", "export const client = 1;")
+        env = dict(self.env, FLEET_REPO_MAP_TS_MAX_FILES="2")
+        files = self.report(cmd="graph", env=env)["nodes"]["files"]
+        self.assertEqual(set(files), {"src/client.ts", "types.d.mts"})
 
     def test_direct_and_offline_provider_with_imports_and_reexports(self):
         provider = self.provider()

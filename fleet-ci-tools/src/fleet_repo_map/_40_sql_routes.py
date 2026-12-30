@@ -575,6 +575,7 @@ def _turso_route_callers(
             "auth_class": it.get("auth_class"),
             "uses_service_role": bool(it.get("uses_service_role")),
             "has_unguarded_method": bool(it.get("has_unguarded_method")),
+            "unguarded_methods": it.get("unguarded_methods", []),
         }
         for tk in sorted(hit_keys):
             callers_by_key[tk].append(summary)
@@ -1545,6 +1546,7 @@ def _propagate_transitive_sql_callers(
                             "auth_class": rt.get("auth_class"),
                             "uses_service_role": bool(rt.get("uses_service_role")),
                             "has_unguarded_method": bool(rt.get("has_unguarded_method")),
+                            "unguarded_methods": rt.get("unguarded_methods", []),
                             "hops": depth,
                             "via": list(reversed(path)),
                         })
@@ -1657,6 +1659,7 @@ def _route_sql_links(routes_items: list[dict], active_sql_tables: dict, active_s
             "auth_class": it.get("auth_class"),
             "uses_service_role": bool(it.get("uses_service_role")),
             "has_unguarded_method": bool(it.get("has_unguarded_method")),
+            "unguarded_methods": it.get("unguarded_methods", []),
         }
         pending_rpc_ambig: list[tuple[str, str]] = []
         for rpc_name in it.get("rpcs", []):
@@ -1762,6 +1765,7 @@ def _sql_lineage(
                 "auth_class": c.get("auth_class"),
                 "uses_service_role": bool(c.get("uses_service_role")),
                 "has_unguarded_method": bool(c.get("has_unguarded_method")),
+                "unguarded_methods": c.get("unguarded_methods", []),
             }
             for tk_hit in sorted(rpc_trans_tables.get(rk_entry, ())):
                 if c_pair not in tbl_via_rpc_seen[tk_hit]:

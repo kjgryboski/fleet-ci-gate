@@ -9,7 +9,7 @@ _INVARIANT_RULES = frozenset({
 })
 _PUBLIC_ROLES = frozenset({"public", "anon", "authenticated"})
 _TENANT_COLUMNS = frozenset({"facility_id", "tenant_id", "workspace_id"})
-_TAUTOLOGY = re.compile(r"\(?\s*(?:true|1\s*=\s*1|'t'\s*::\s*bool(?:ean)?|not\s+false)\s*\)?", re.I)
+_TAUTOLOGY = re.compile(r"(?:true|1\s*=\s*1|'t(?:rue)?'\s*::\s*bool(?:ean)?|not(?:\s+false|\s*\(\s*false\s*\)))", re.I)
 _LIGHT_REPOS = frozenset({"vaultdash", "propvault", "bookclub"})
 
 
@@ -83,6 +83,20 @@ def _rls_exposed(table: dict, stacks: set[str]) -> bool:
     return not (restricted and grants.isdisjoint(_PUBLIC_ROLES))
 
 
+def _is_tautology(predicate: str) -> bool:
+    # Only accept paired wrappers around a single, fully matched predicate.
+    start, end = 0, len(predicate)
+    while True:
+        while start < end and predicate[start].isspace():
+            start += 1
+        while start < end and predicate[end - 1].isspace():
+            end -= 1
+        if start >= end or predicate[start] != "(" or predicate[end - 1] != ")":
+            return bool(_TAUTOLOGY.fullmatch(predicate, start, end))
+        start += 1
+        end -= 1
+
+
 def _permissive_write(policy: dict) -> bool:
     if (not policy.get("permissive") or policy.get("dropped")
             or policy.get("command") not in {"ALL", "INSERT", "UPDATE", "DELETE"}):
@@ -92,7 +106,7 @@ def _permissive_write(policy: dict) -> bool:
         roles = roles.split(",")
     if _PUBLIC_ROLES.isdisjoint(r.strip().strip('"').lower() for r in roles):
         return False
-    return any(_TAUTOLOGY.fullmatch((policy.get(k) or "").strip()) for k in ("using", "with_check"))
+    return any(_is_tautology(policy.get(k) or "") for k in ("using", "with_check"))
 
 
 def _security_findings(graph: dict, impact: dict | None, routes):
@@ -258,11 +272,13 @@ def _review_tokens(path: str) -> set[str]:
 
 def _review_tier(graph: dict, impact: dict, routes, errors: list[dict], binary: bool) -> dict:
     changed = {row["file"] for row in impact["changed_files"]}
-    paths = {p for p in changed if p.endswith(".sql") or p.startswith(".github/workflows/") or not (
-        _is_test_file(p) or _is_nonprod_fixture_file(p) or p.startswith("docs/")
-        or p.lower().endswith((".md", ".mdx", ".rst", ".txt"))
-    )}
+    paths = {p for p in changed if _openapi_file(p) or p.lower().endswith(".sql")
+             or p.startswith((".github/workflows/", ".github/actions/"))
+             or not (_is_test_file(p) or _is_nonprod_fixture_file(p) or p.startswith("docs/")
+                     or p.lower().endswith((".md", ".mdx", ".rst", ".txt")))}
     labels, reasons, full = set(), set(), set()
+    if errors:
+        full.add("invariant_error")
     if paths:
         if "cross_repo_contract" in impact["risk_flags"]:
             full.add("cross_repo_contract")
@@ -271,8 +287,6 @@ def _review_tier(graph: dict, impact: dict, routes, errors: list[dict], binary: 
             labels.add("migration")
         if any(p.startswith((".github/workflows/", ".github/actions/")) for p in paths):
             full.add("workflow_change")
-        if errors:
-            full.add("invariant_error")
         for key in impact["impacted_rpcs"]:
             fn = graph["nodes"]["sql_rpcs"][key]
             if fn.get("security") == "DEFINER" and (

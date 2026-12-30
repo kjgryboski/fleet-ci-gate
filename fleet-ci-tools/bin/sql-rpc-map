@@ -1810,8 +1810,15 @@ def _column_not_null(rest: str) -> bool:
 
 def parse_create_table_columns(body: str) -> list[dict]:
     cols = []
+    primary = set()
+    table_pk = re.compile(rf"^\s*(?:CONSTRAINT\s+{IDENT_RE}\s+)?PRIMARY\s+KEY\s*"
+                          rf"\(\s*(?P<cols>{IDENT_RE}(?:\s*,\s*{IDENT_RE})*)\s*\)", re.I)
     col_head_re = re.compile(rf"^\s*(?P<col>{IDENT_RE})\s+(?P<rest>.+)$", re.DOTALL)
     for item in split_top_level_commas(body):
+        key = table_pk.match(item)
+        if key:
+            primary.update(norm_ident(col) for col in split_top_level_commas(key.group("cols")))
+            continue
         m = col_head_re.match(item)
         if not m:
             continue
@@ -1820,6 +1827,9 @@ def parse_create_table_columns(body: str) -> list[dict]:
             continue
         cols.append({"name": first, "type": extract_balanced_type(m.group("rest")),
                      "not_null": _column_not_null(m.group("rest"))})
+    for col in cols:
+        if col["name"] in primary:
+            col["not_null"] = True
     return cols
 
 

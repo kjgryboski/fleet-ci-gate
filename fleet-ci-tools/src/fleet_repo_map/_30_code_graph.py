@@ -2495,8 +2495,7 @@ def _extract_code_graph(
     swift_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
 
     truncated_files = (
-        max(0, len(ts_files) - TS_MAX_FILES)
-        + max(0, len(go_files) - GO_MAX_FILES)
+        max(0, len(go_files) - GO_MAX_FILES)
         + max(0, len(py_files) - PY_MAX_FILES)
         + max(0, len(rs_files) - RS_MAX_FILES)
         + max(0, len(swift_files) - SWIFT_MAX_FILES)
@@ -2525,9 +2524,19 @@ def _extract_code_graph(
             discovery_errors.append(f"workspace package.json exceeded size cap: {', '.join(ts_ctx['skipped_large_pkgs'][:5])}")
         ts_payload_files: list[dict] = []
         ts_sources: dict[str, str] = {}
-        for rel in ts_files[:TS_MAX_FILES]:
+        ts_count = 0
+        for rel in ts_files:
+            declaration = rel.endswith(TS_DECLARATION_EXTS)
+            if ts_count >= TS_MAX_FILES and not declaration:
+                truncated_files += 1
+                continue
             txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
-            if rel.endswith(TS_DECLARATION_EXTS) and (not txt or "@kj/" not in txt):
+            if declaration and (not txt or "@kj/" not in txt):
+                lang_map.pop(rel, None)
+                continue
+            ts_count += 1
+            if ts_count > TS_MAX_FILES:
+                truncated_files += 1
                 continue
             if err == "too-large":
                 skipped_large_paths.add(rel)

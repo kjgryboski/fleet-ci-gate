@@ -143,6 +143,15 @@ class Replay(unittest.TestCase):
         self.assertFalse(tables["public.missing"]["defined"])
         self.assertIsNone(tables["public.missing"]["rls_enabled"])
 
+    def test_table_primary_key_implies_not_null(self):
+        tables = self.dump("""
+            CREATE TABLE t_table_pk (facility_id uuid, id uuid, PRIMARY KEY (facility_id, id));
+            CREATE TABLE named_pk (id uuid, tenant_id uuid, workspace_id uuid UNIQUE,
+                                   CONSTRAINT named_key PRIMARY KEY (id, "tenant_id"));
+        """)["tables"]
+        self.assertEqual(tables["public.t_table_pk"]["tenant_not_null_cols"], ["facility_id"])
+        self.assertEqual(tables["public.named_pk"]["tenant_not_null_cols"], ["tenant_id"])
+
     def test_table_privileges_and_tenant_column_changes(self):
         tables = self.dump("""
             CREATE TABLE a (facility_id uuid NOT NULL, tenant_id uuid, workspace_id text DEFAULT 'NOT NULL');

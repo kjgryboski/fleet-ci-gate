@@ -513,8 +513,12 @@ def _apply_incremental_overlay(
             _load_section("_10_walk_stacks")
             if _detect_stacks(root, sorted(files)) != graph["stacks"]:
                 return False
-            caps = (((*ROUTE_CODE_EXTS, ".astro"), TS_MAX_FILES), (".go", GO_MAX_FILES), (".py", PY_MAX_FILES))
-            if any(sum(f.endswith(exts) for f in files) > cap for exts, cap in caps):
+            # Declaration edits invalidate the overlay. Only indexed declarations count.
+            ts_count = sum(f.endswith((*ROUTE_CODE_EXTS, ".astro")) and
+                           (not f.endswith(TS_DECLARATION_EXTS) or f in graph["nodes"]["files"])
+                           for f in files)
+            if ts_count > TS_MAX_FILES or any(sum(f.endswith(ext) for f in files) > cap
+                                              for ext, cap in ((".go", GO_MAX_FILES), (".py", PY_MAX_FILES))):
                 return False
         reparse = _overlay_reparse_set(root, graph, files, added, modified, deleted)
         if reparse is None:
@@ -540,7 +544,7 @@ def _apply_incremental_overlay(
                 stats["ts_parser"] = cg["ts_parser"]
             if cg["ts_parser"] != stats["ts_parser"]:
                 return False
-        if deleted and not any(f.endswith((*ROUTE_CODE_EXTS, ".astro")) and not f.endswith(TS_DECLARATION_EXTS) for f in files):
+        if deleted and not ts_count:
             stats["ts_parser"] = "none"
         touched = reparse | deleted
         directives = set(cg["use_server"])
