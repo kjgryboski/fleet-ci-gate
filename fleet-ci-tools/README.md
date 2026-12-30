@@ -10,7 +10,7 @@ deterministic repository mapping analyzers so application lockfiles stay minimal
 
 Edit `src/fleet_repo_map/_*.py` and run `python3 -B scripts/build_fleet_repo_map.py` from
 this directory. Commit the generated `bin/fleet-repo-map` alongside the sources.
-The builder joins the eight modules in filename order into a single executable
+The builder joins the modules in filename order into a single executable
 with one shared namespace. The container and standalone installations only need
 the binaries. Keep the three commands together. `route-auth-map` reads the adjacent
 `fleet-repo-map` to share its trusted TypeScript runtime and workspace resolver.
@@ -19,7 +19,7 @@ the binaries. Keep the three commands together. `route-auth-map` reads the adjac
 module, the combined program and the source strings recovered from its syntax
 tree. It also verifies the executable byte for byte.
 
-## Reading a 2.6 graph
+## Reading a 2.8 graph
 
 Graph schema 1 keeps the existing top-level keys. `stats.api_routes` counts HTTP
 routes across App Router, Pages Router and standalone Node and Python servers.
@@ -48,9 +48,39 @@ views are in `nodes.sql_views` with their referenced tables, views and service
 files. For example, `fleet-repo-map pack duckdb.v_orders --json` follows a
 view to its underlying streams.
 
+## Cross-repository contracts
+
+`nodes.external_http_calls` holds up to 200 distinct calls per repository.
+HTTP and mobile calls carry a registered destination and a normalized path.
+Supabase calls group literal table names by client destination and caller file.
+Relative paths without a known origin can still contribute to local `ui_callers`.
+
+`fleet-repo-map fleet-graph --json --markdown-out FLEET-CONTRACT-GRAPH.md`
+joins complete, hydrated schema-1 graphs from 2.3.x through 2.8.x.
+`http_contracts`, `mobile_contracts` and `xrepo_supabase` contain verified
+matches. `external_webhooks` lists known inbound providers. Missing, ambiguous
+and external targets stay in `unverified_or_external_http` for diagnosis.
+For example, `fleet-repo-map fleet-impact propvault:/api/export/rules --json`
+lists verified callers in `cross_repo_consumers`. Query a caller file to see
+its `cross_repo_providers`.
+
+## Runtime telemetry
+
+`fleet-repo-map overlay --telemetry telemetry.json --min-window-days 60 --json`
+reports `window_sufficient` for database counters and `route_window_sufficient`
+for HTTP observations. A `snapshot_diff` window runs from `window_start` to
+`collected_at` and requires `stats_reset_stable: true`. A null `stats_reset`
+is valid. Any recorded reset must precede or equal the start. Legacy snapshots
+continue to measure elapsed time from `stats_reset`.
+
+Set `http_window_days` to the measured HTTP coverage to evaluate routes
+independently. For route counts alone, use `window_mode: "http_only"` with that
+coverage and a `routes` array. Unobserved database objects remain unobserved.
+Incomplete or sparse graphs cannot produce zero-hit candidates.
+
 ## Incremental repository maps
 
-With a complete 2.6.x CI graph, live queries use HEAD or the main merge base and
+With a complete 2.8.x CI graph, live queries use HEAD or the main merge base and
 reparse up to 50 changed files and affected dependents. Parser changes, sparse
 checkouts, discovery inputs, server dispatch or database schema changes,
 and changes that can invalidate global resolution
