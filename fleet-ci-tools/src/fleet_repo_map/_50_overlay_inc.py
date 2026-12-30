@@ -23,7 +23,7 @@ def _invalidates_graph(path: str) -> bool:
         or path.startswith((*DISCOVERY_ROOTS, "api/openapi/"))
         or fnmatch.fnmatchcase(name, "tsconfig*.json") or path.lower().endswith((".sql", ".d.ts"))
         or _is_generated_type_file(path)
-        or (path.startswith(("src/db/", "db/")) and "schema" in name.lower())
+        or SQLITE_SCHEMA_RE.match(path)
         or (path.endswith(".go") and not path.endswith("_test.go") and ("httpapi/" in path or name in ("router.go", "routes.go")))
         or (path.startswith("requirements") and path.endswith(".txt"))
         or any(_prune_dir(part) for part in path.split("/")[:-1])
@@ -117,19 +117,24 @@ def _overlay_reparse_set(
     if any(row.get("file") in delta for row in graph["nodes"]["sql_tables"].values()):
         return None
     candidates = files | deleted if deleted else files
-    if any(path in facts["use_server"] or NEXT_API_ROUTE_RE.match(path)
+    if any(path in facts["use_server"] or NEXT_API_ROUTE_RE.match(path) or PAGES_API_ROUTE_RE.match(path)
            or _module_shadow(path, candidates) for path in added | deleted):
         return None
     if graph.get("design_catalog") and any(p.startswith("pieces/") for p in added | deleted):
         return None
     membership_changes = added | deleted
     for r in graph["nodes"]["routes"]:
-        if r.get("source") in ("go-chi", "openapi"):
+        if r.get("source") in ("go-chi", "openapi") or r.get("kind") in ("http-route", "mcp-tool"):
             if r["file"] in delta or delta.intersection(r.get("handler_files") or ()):
                 return None
         elif r["file"] in membership_changes:
             return None
 
+    if (any(p.endswith((*ROUTE_CODE_EXTS, ".py")) for p in delta)
+            and any(t.get("dialect") == "duckdb" for t in (
+                *graph["nodes"]["sql_tables"].values(), *graph["nodes"].get("sql_views", {}).values()
+            ))):
+        return None
     reparse = added | modified
     for path in deleted:
         nd = nodes.get(path, {})
@@ -179,10 +184,11 @@ def _overlay_reparse_set(
 
 
 def _refresh_routes(
-    root: Path, graph: dict, touched: set[str], files: set[str], use_server: set[str],
+    root: Path, graph: dict, touched: set[str], files: set[str], use_server: set[str], ts_symbols: dict,
 ) -> set[str] | None:
     routes = graph["nodes"]["routes"]
-    next_routes = {r["file"]: r for r in routes if r.get("source") not in ("go-chi", "openapi")}
+    next_routes = {r["file"]: r for r in routes
+                   if r.get("source") not in ("go-chi", "openapi") and r.get("kind") not in ("http-route", "mcp-tool")}
     # An older CI graph can report a directive without a corresponding route.
     # The bounded analyzer can refresh existing routes only.
     if not use_server.issubset(next_routes):
@@ -233,11 +239,13 @@ def _refresh_routes(
     if sqlite:
         _load_section("_40_discovery")
         _load_section("_40_lineage")
-        syms = {t["symbol"]: k for k, t in sqlite.items() if t.get("symbol")}
+        syms = {(t["file"], t["symbol"]): k for k, t in sqlite.items() if t.get("symbol")}
         names = {t["name"]: k for k, t in sqlite.items()}
-        _attach_turso_routes(reply["items"], _turso_route_callers(root, files, reply["items"], syms, names))
+        symbols = {**graph["analysis"].get("ts_symbols", {}), **ts_symbols}
+        callers = _turso_route_callers(root, files, reply["items"], syms, names, symbols)
+        _attach_turso_routes(reply["items"], callers)
     for i, route in enumerate(routes):
-        if route["file"] in actual:
+        if route["file"] in actual and route["kind"] == actual[route["file"]]["kind"]:
             routes[i] = actual[route["file"]]
     return selected
 
@@ -390,7 +398,7 @@ def _patch_sql(
     if not candidates and not refreshed:
         return True
     _load_section("_40_services")
-    skip = {r["file"] for r in routes if r.get("source") not in ("go-chi", "openapi")}
+    skip = {r["file"] for r in routes if r.get("source") not in ("go-chi", "openapi") and r.get("kind") not in ("http-route", "mcp-tool")}
     services = _extract_service_and_go_sql_refs(
         root, candidates & files, cg["lang"], tables, rpcs, skip, ts_sym_info=cg["ts_sym_info"],
     )
@@ -491,6 +499,9 @@ def _apply_incremental_overlay(
         facts = graph["analysis"]
         prior = graph["nodes"]["files"] if stats["ts_parser"] == "typescript-ast" and not added and not deleted else None
         cg = _extract_code_graph(root, files, files, only=reparse, previous=facts, prior_nodes=prior)
+        # New server entry points and DDL can change the catalog globally.
+        if cg["surface_routes"] or cg["ddl_tables"] or cg["duckdb_sources"]:
+            return False
         if cg["truncated_files"] or cg["skipped_large_files"] or cg["discovery_errors"]:
             return False
         if cg["ts_parser"] != "none":
@@ -505,7 +516,7 @@ def _apply_incremental_overlay(
         if set(facts["use_server"]).intersection(touched) != directives:
             return False
 
-        refreshed = _refresh_routes(root, graph, touched, files, directives)
+        refreshed = _refresh_routes(root, graph, touched, files, directives, cg["ts_sym_info"])
         if refreshed is None:
             return False
         old_edges = {p: graph["nodes"]["files"].get(p, {}) for p in touched}

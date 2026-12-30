@@ -244,6 +244,91 @@ def _extract_cron_callers(
     return out
 
 
+DUCKDB_SIGNAL_RE = re.compile(r"\b(?:duckdb|read_parquet\s*\(|read_json_auto\s*\(|ASOF\s+JOIN\b)", re.I)
+DUCKDB_DDL_RE = re.compile(
+    r'\bCREATE\s+(?:OR\s+REPLACE\s+)?(TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?'
+    r'(?:(?:"?main"?)\.)?"?([a-z_]\w*)"?\s*(?=AS\b|\()', re.I,
+)
+DUCKDB_REF_RE = re.compile(r'\b(?:FROM|JOIN)\s+(?:main\.)?"?([a-z_]\w*)"?', re.I)
+
+
+def _clean_sql(text: str) -> str:
+    """Ignore comments and literal values while retaining declaration offsets."""
+    return re.sub(r"--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:[^']|'')*'", lambda m: " " * len(m[0]), text, flags=re.S)
+
+
+def _extract_duckdb_tables_and_views(root: Path, files: set[str], cg: dict) -> tuple[dict, dict]:
+    """Collect physical streams and analytical views without running any SQL."""
+    def workspace(path):
+        match = re.match(r"^((?:apps|packages|web|services|libs)/[^/]+)/", path)
+        return match[1] if match else ""
+
+    enabled = {workspace(f) for f in cg["duckdb_sources"]}
+    sqlite = {workspace(f) for f in files if SQLITE_SCHEMA_RE.match(f)}
+    for rel in sorted(f for f in files if f == "package.json" or f.endswith("/package.json"))[:WORKSPACE_PKG_MAX_FILES]:
+        obj = _safe_read_json_rel(root, rel)
+        if isinstance(obj, dict):
+            deps = {name.lower() for field in ("dependencies", "devDependencies")
+                    for name in (obj.get(field) if isinstance(obj.get(field), dict) else {})}
+            if any("duckdb" in name for name in deps):
+                enabled.add(workspace(rel))
+            if deps.intersection({"sqlite3", "better-sqlite3", "@libsql/client"}):
+                sqlite.add(workspace(rel))
+    definitions = []
+    for rel in sorted(f for f in files if f.lower().endswith(".sql") and not _is_test_file(f)
+                      and not _match_cleanroom(f) and not _is_nonprod_fixture_file(f)
+                      and not f.startswith(("supabase/", "api/schema/", "packages/migrate/"))):
+        txt, err = _safe_read_text_rel(root, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
+        if err or not txt:
+            continue
+        clean = _clean_sql(txt)
+        signal = DUCKDB_SIGNAL_RE.search(clean)
+        if signal:
+            enabled.add(workspace(rel))
+        if (SQLITE_MIGRATION_RE.match(rel) and not signal
+                and (workspace(rel) in sqlite or "drizzle" in rel.split("/"))):
+            continue
+        if "create" not in txt.lower():
+            continue
+        for m in DUCKDB_DDL_RE.finditer(clean):
+            end = clean.find(";", m.end())
+            sql = clean[m.end():end if end >= 0 else len(clean)]
+            refs = {f"duckdb.{s.lower()}" for s in DUCKDB_REF_RE.findall(sql)}
+            definitions.append((rel, txt.count("\n", 0, m.start()) + 1, m[1].lower(), m[2].lower(), refs))
+    if not enabled:
+        return {}, {}
+    for rel, items in sorted(cg["ddl_tables"].items()):
+        if SQLITE_SCHEMA_RE.match(rel):
+            continue
+        definitions.extend((rel, line, "table", name.lower(), set()) for name, line in items)
+
+    tables, views, refs = {}, {}, {}
+    for rel, line, kind, name, targets in definitions:
+        if "" not in enabled and workspace(rel) not in enabled:
+            continue
+        key = f"duckdb.{name}"
+        node = {"schema": "duckdb", "name": name, "kind": f"duckdb-{kind}", "dialect": "duckdb",
+                "key": key, "file": rel, "line": line, "created_in": f"{rel}:{line}",
+                "sql_files": [rel], "dropped": False}
+        if kind == "table":
+            tables.setdefault(key, node)
+        else:
+            views[key] = node
+            refs[key] = targets
+    for key, targets in refs.items():
+        views[key]["referenced_tables"] = sorted(targets & tables.keys())
+        views[key]["referenced_views"] = sorted((targets - {key}) & views.keys())
+        for target in views[key]["referenced_tables"]:
+            tables[target].setdefault("referenced_by_views", []).append(key)
+    for rel, info in sorted(cg["ts_sym_info"].items()):
+        for ref in info.get("sql_refs", ()):
+            name = "duckdb." + ref.removeprefix("main.").removeprefix("duckdb.")
+            if name in views:
+                views[name].setdefault("service_files", []).append(rel)
+    return tables, views
+
+
+
 DRIZZLE_SQLITE_TABLE_RE = re.compile(
     r"export\s+const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*sqliteTable\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]"
 )
@@ -259,27 +344,25 @@ def _extract_turso_tables(
     mat_set: set[str],
     stacks: list[str],
     routes_items: list[dict],
+    ts_sym_info: dict,
 ) -> tuple[dict[str, dict], dict[str, list[dict]], int, list[str], set[str]]:
     """Extract SQLite/Turso/Drizzle tables (sqliteTable + src/db/migrations/*.sql) and link route callers."""
     has_turso_surface = (
         "nextjs-turso" in stacks
-        or any(f.startswith(("src/db/", "db/")) and "schema" in Path(f).name.lower() for f in mat_set)
-        or any(f.startswith(("src/db/migrations/", "drizzle/")) and f.endswith(".sql") for f in mat_set)
+        or any(SQLITE_SCHEMA_RE.match(f) or SQLITE_MIGRATION_RE.match(f) for f in mat_set)
     )
     if not has_turso_surface:
         return {}, {}, 0, [], set()
 
     tables: dict[str, dict] = {}
-    sym_to_tkey: dict[str, str] = {}
+    sym_to_tkey: dict[tuple[str, str], str] = {}
     tname_to_tkey: dict[str, str] = {}
     trunc_count = 0
     trunc_errors: list[str] = []
 
     schema_files = sorted(
         f for f in mat_set
-        if f.startswith(("src/db/", "db/"))
-        and f.endswith((".ts", ".tsx"))
-        and "schema" in Path(f).name.lower()
+        if SQLITE_SCHEMA_RE.match(f)
         and not _is_test_file(f)
         and not _match_cleanroom(f)
     )
@@ -289,23 +372,27 @@ def _extract_turso_tables(
         trunc_errors.append(f"turso schema discovery truncated {n_sc} file(s) (cap={TURSO_SCHEMA_MAX_FILES})")
     turso_skipped_large: set[str] = set()
     for rel in schema_files[:TURSO_SCHEMA_MAX_FILES]:
-        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
-        if err == "too-large":
-            turso_skipped_large.add(rel)
-            trunc_errors.append(f"turso schema exceeded size cap: {rel}")
-            continue
-        if err or not txt:
-            continue
-        for m in DRIZZLE_SQLITE_TABLE_RE.finditer(txt):
-            sym, tname = m.group(1), m.group(2)
+        if rel in ts_sym_info:
+            declarations = ts_sym_info[rel].get("sqlite_tables", ())
+        else:
+            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
+            if err == "too-large":
+                turso_skipped_large.add(rel)
+                trunc_errors.append(f"turso schema exceeded size cap: {rel}")
+                continue
+            if err or not txt:
+                continue
+            declarations = [(m[1], m[2], txt.count("\n", 0, m.start()) + 1)
+                            for m in DRIZZLE_SQLITE_TABLE_RE.finditer(_strip_ts_comments_preserve_strings(txt))]
+        for sym, tname, line_no in declarations:
             tkey = f"sqlite.{tname.lower()}"
-            line_no = txt.count("\n", 0, m.start()) + 1
             if tkey not in tables:
                 tables[tkey] = {
                     "key": tkey,
                     "name": tname.lower(),
                     "schema": "sqlite",
                     "dialect": "sqlite",
+                    "kind": "sqlite-table",
                     "symbol": sym,
                     "file": rel,
                     "line": line_no,
@@ -319,13 +406,12 @@ def _extract_turso_tables(
                     "triggers": [],
                     "sql_files": [],
                 }
-            sym_to_tkey[sym] = tkey
+            sym_to_tkey[rel, sym] = tkey
             tname_to_tkey[tname.lower()] = tkey
 
     mig_files = sorted(
         f for f in mat_set
-        if f.startswith(("src/db/migrations/", "drizzle/"))
-        and f.lower().endswith(".sql")
+        if SQLITE_MIGRATION_RE.match(f) and not _is_test_file(f)
         and not _match_cleanroom(f)
     )
     if len(mig_files) > TURSO_MIG_MAX_FILES:
@@ -340,7 +426,7 @@ def _extract_turso_tables(
             continue
         if err or not txt:
             continue
-        for m in SQLITE_CREATE_TABLE_RE.finditer(txt):
+        for m in SQLITE_CREATE_TABLE_RE.finditer(_clean_sql(txt)):
             tname = m.group(1).lower()
             tkey = f"sqlite.{tname}"
             line_no = txt.count("\n", 0, m.start()) + 1
@@ -350,6 +436,7 @@ def _extract_turso_tables(
                     "name": tname,
                     "schema": "sqlite",
                     "dialect": "sqlite",
+                    "kind": "sqlite-table",
                     "symbol": "",
                     "file": rel,
                     "line": line_no,
@@ -370,44 +457,65 @@ def _extract_turso_tables(
     if not tables:
         return {}, {}, trunc_count, trunc_errors, turso_skipped_large
 
-    callers_by_key = _turso_route_callers(root_res, mat_set, routes_items, sym_to_tkey, tname_to_tkey)
+    callers_by_key = _turso_route_callers(root_res, mat_set, routes_items, sym_to_tkey, tname_to_tkey, ts_sym_info)
     return tables, callers_by_key, trunc_count, trunc_errors, turso_skipped_large
 
 
 def _turso_route_callers(
     root_res: Path, mat_set: set[str], routes_items: list[dict],
-    sym_to_tkey: dict[str, str], tname_to_tkey: dict[str, str],
+    sym_to_tkey: dict[tuple[str, str], str], tname_to_tkey: dict[str, str], ts_sym_info: dict,
 ) -> dict[str, list[dict]]:
     callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    seen_rf: dict[str, set[str]] = collections.defaultdict(set)
+    unique_symbols = {}
+    for (_, sym), key in sym_to_tkey.items():
+        if unique_symbols.setdefault(sym, key) != key:
+            unique_symbols[sym] = None
     sql_ref_re = re.compile(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?\b", re.IGNORECASE)
     sym_import_re = re.compile(r"import\s*\{([^}]{1,2000})\}\s*from\s*['\"][^'\"]*db/[^'\"]*schema[^'\"]*['\"]")
     for it in routes_items:
         rf = it.get("file", "")
-        if not rf or rf not in mat_set:
-            continue
-        txt, err = _safe_read_text_rel(root_res, rf, max_bytes=256 * 1024)
-        if err or not txt:
+        if not rf or rf not in mat_set or it.get("kind") == "mcp-tool":
             continue
         hit_keys: set[str] = set()
-        for sm in sym_import_re.finditer(txt):
-            for tok in sm.group(1).split(","):
-                name = tok.strip().split(" as ", 1)[0].strip()
-                if name in sym_to_tkey:
-                    hit_keys.add(sym_to_tkey[name])
-        for qm in sql_ref_re.finditer(txt):
-            tn = qm.group(1).lower()
-            if tn in tname_to_tkey:
-                hit_keys.add(tname_to_tkey[tn])
-        if "tbl(" in txt:
-            for tm in re.finditer(r"\btbl\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)", txt):
-                tn = tm.group(1).lower()
+        info = ts_sym_info.get(rf)
+        if info is not None:
+            if it.get("kind") == "http-route":
+                branch = info.get("http_deps", {}).get(it["route"], {})
+                refs, deps = branch.get("sql", ()), branch.get("imports", {})
+            else:
+                refs, deps = info.get("sql_refs", ()), info.get("mod_dep_map", {})
+                for sym in info.get("unresolved_schema_symbols", ()):
+                    if key := unique_symbols.get(sym):
+                        hit_keys.add(key)
+            for ref in refs:
+                name = ref.removeprefix("sqlite.")
+                if name in tname_to_tkey:
+                    hit_keys.add(tname_to_tkey[name])
+            for module, symbols in deps.items():
+                hit_keys.update(sym_to_tkey[module, sym] for sym in symbols if (module, sym) in sym_to_tkey)
+        elif it.get("kind") != "http-route":
+            # Legacy regex-only installations have no TypeScript binding facts.
+            txt, err = _safe_read_text_rel(root_res, rf, max_bytes=256 * 1024)
+            if err or not txt:
+                continue
+            for sm in sym_import_re.finditer(txt):
+                for tok in sm.group(1).split(","):
+                    name = tok.strip().split(" as ", 1)[0].strip()
+                    if key := unique_symbols.get(name):
+                        hit_keys.add(key)
+            for qm in sql_ref_re.finditer(txt):
+                tn = qm.group(1).lower()
                 if tn in tname_to_tkey:
                     hit_keys.add(tname_to_tkey[tn])
-        for cm in re.finditer(r"\bconst\s+[A-Z][A-Z0-9_]*TABLE[A-Z0-9_]*\s*=\s*['\"]([a-z][a-z0-9_]*)['\"]", txt):
-            tn = cm.group(1).lower()
-            if tn in tname_to_tkey:
-                hit_keys.add(tname_to_tkey[tn])
+            if "tbl(" in txt:
+                for tm in re.finditer(r"\btbl\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)", txt):
+                    tn = tm.group(1).lower()
+                    if tn in tname_to_tkey:
+                        hit_keys.add(tname_to_tkey[tn])
+            for cm in re.finditer(r"\bconst\s+[A-Z][A-Z0-9_]*TABLE[A-Z0-9_]*\s*=\s*['\"]([a-z][a-z0-9_]*)['\"]", txt):
+                tn = cm.group(1).lower()
+                if tn in tname_to_tkey:
+                    hit_keys.add(tname_to_tkey[tn])
         if not hit_keys:
             continue
         summary = {
@@ -420,9 +528,7 @@ def _turso_route_callers(
             "has_unguarded_method": bool(it.get("has_unguarded_method")),
         }
         for tk in sorted(hit_keys):
-            if rf not in seen_rf[tk]:
-                seen_rf[tk].add(rf)
-                callers_by_key[tk].append(summary)
+            callers_by_key[tk].append(summary)
     return callers_by_key
 
 
@@ -768,13 +874,13 @@ def _extract_service_and_go_sql_refs(
         return {}, {}
     ref_index = _build_sql_ref_index(active_sql_tables, active_sql_funcs)
     known_table_names: set[str] = set()
-    sqlite_sym_to_key: dict[str, str] = {}
+    sqlite_sym_to_key: dict[tuple[str, str], str] = {}
     for tk, tv in active_sql_tables.items():
         tname = (tv.get("name") or tk.split(".")[-1]).lower()
         known_table_names.add(tname)
         sym = tv.get("symbol")
         if sym:
-            sqlite_sym_to_key[sym] = tk
+            sqlite_sym_to_key[tv["file"], sym] = tk
     known_rpc_names: set[str] = {_sql_rpc_base_name(rk) for rk in active_sql_funcs}
 
     file_tables: dict[str, set[str]] = collections.defaultdict(set)
@@ -944,27 +1050,32 @@ def _extract_service_and_go_sql_refs(
                     def_rks, _ = _resolve_sql_rpc_ref(rref, active_sql_funcs, ref_index)
                     for rk in def_rks:
                         file_rpcs[rel].add(rk)
-        if sqlite_sym_to_key and ("/db/schema" in txt or "db/schema" in txt or "drizzle" in txt):
+        if sqlite_sym_to_key and ("db/" in txt or "drizzle" in txt or sym_map.get(rel, {}).get("mod_dep_map")):
             # Exclude schema-definition declarations (`export const x = sqliteTable(...)`) and pure import-only refs
             rel_sinfo = sym_map.get(rel)
-            if rel_sinfo and rel_sinfo.get("is_db_bootstrap"):
-                pass  # Generic DB driver init imports `* as schema` for drizzle(client, { schema }), not table queries
+            if rel_sinfo:
+                if not rel_sinfo.get("is_db_bootstrap"):
+                    for module, deps in rel_sinfo.get("mod_dep_map", {}).items():
+                        for sym in deps:
+                            key = sqlite_sym_to_key.get((module, sym))
+                            if key:
+                                file_tables[rel].add(key)
             else:
-                # Prefer AST mod_dep_map (handles `import { fooItems as items }` aliases and excludes unused imports!)
-                if rel_sinfo and rel_sinfo.get("mod_dep_map"):
-                    for _tgt_m, orig_deps in rel_sinfo["mod_dep_map"].items():
-                        for orig_sym in orig_deps:
-                            tk_hit = sqlite_sym_to_key.get(orig_sym)
-                            if tk_hit:
-                                file_tables[rel].add(tk_hit)
                 # Strip single- and multi-line import statements before regex fallback
                 non_imp_txt = re.sub(r"(?ms)^\s*import\b[^;]*?;", "", txt)
                 non_imp_txt = re.sub(r"(?m)^\s*import\b[^\n]*$", "", non_imp_txt)
-                for sym, tk in sqlite_sym_to_key.items():
+                counts = collections.Counter(sym for _, sym in sqlite_sym_to_key)
+                for (_, sym), tk in sqlite_sym_to_key.items():
+                    if counts[sym] != 1:
+                        continue
                     if sym in non_imp_txt and re.search(rf"\b{re.escape(sym)}\b", non_imp_txt):
                         if not re.search(rf"\b{re.escape(sym)}\s*=\s*(?:sqliteTable|pgTable|mysqlTable)\s*\(", non_imp_txt):
                             file_tables[rel].add(tk)
         rel_sinfo_ddl = sym_map.get(rel)
+        if rel_sinfo_ddl and not rel_sinfo_ddl.get("is_db_bootstrap"):
+            for ref in rel_sinfo_ddl.get("sql_refs", ()):
+                keys, _ = _resolve_sql_table_ref(ref.removeprefix("main."), active_sql_tables, ref_index)
+                file_tables[rel].update(k for k in keys if active_sql_tables[k].get("dialect") in ("sqlite", "duckdb"))
         if known_table_names and not (rel_sinfo_ddl and rel_sinfo_ddl.get("is_db_bootstrap")):
             has_inline_sql = any(kw in txt for kw in ("executeSQL", "SELECT ", "SELECT\n", "INSERT INTO ", "INSERT INTO\n", "UPDATE ", "DELETE FROM ", "tbl("))
             if has_inline_sql:
@@ -1033,8 +1144,8 @@ def _propagate_transitive_sql_callers(
     imported_by: dict[str, list[str]],
     lang_map: dict[str, str],
     file_to_routes: dict[str, list[dict]],
-    direct_table_seen: dict[str, set[str]],
-    direct_rpc_seen: dict[str, set[str]],
+    direct_table_seen: dict[str, set[tuple[str, str]]],
+    direct_rpc_seen: dict[str, set[tuple[str, str]]],
     active_sql_tables: dict[str, dict] | None = None,
     active_sql_funcs: dict[str, dict] | None = None,
     files_set: set[str] | None = None,
@@ -1087,7 +1198,7 @@ def _propagate_transitive_sql_callers(
 
     def _bfs_for_sources(
         sources_by_key: dict[str, set[str]],
-        direct_seen: dict[str, set[str]],
+        direct_seen: dict[str, set[tuple[str, str]]],
         is_rpc: bool = False,
     ) -> tuple[dict[str, list[dict]], dict[str, set[str]]]:
         trans_by_key: dict[str, list[dict]] = collections.defaultdict(list)
@@ -1162,7 +1273,7 @@ def _propagate_transitive_sql_callers(
                 from_map = sinfo.get("sql_from_exp", {})
                 if tqual in from_map:
                     out_syms.update(from_map[tqual])
-                if tsch in ("public", "sqlite") and tname in from_map:
+                if tsch in ("public", "sqlite", "duckdb") and tname in from_map:
                     out_syms.update(from_map[tname])
                 elif not out_syms and tname in from_map:
                     if not any(k2.endswith("." + tname) and k2 != tqual for k2 in from_map):
@@ -1214,6 +1325,11 @@ def _propagate_transitive_sql_callers(
             if not matched_syms:
                 return False, frozenset()
 
+            if cinfo.get("http_deps"):
+                paths = {url for url, branch in cinfo["http_deps"].items()
+                         if (used := branch["imports"].get(cur)) and
+                         (is_wild_active or "*" in used or active_syms.intersection(used))}
+                return bool(paths), frozenset(paths)
             next_syms: set[str] = set()
             if is_star_reexp:
                 # Exact symbol passthrough for `export * from cur` (NO wildcard blowup!)
@@ -1289,9 +1405,13 @@ def _propagate_transitive_sql_callers(
                         rf = rt.get("file", cur)
                         rpath = rt.get("route", "")
                         rk_id = (rf, rpath)
-                        if rf in direct_seen.get(key, set()) or rk_id in emitted_route_keys:
+                        if rk_id in direct_seen.get(key, set()) or rk_id in emitted_route_keys:
                             continue
 
+                        if rt.get("kind") == "mcp-tool":
+                            continue
+                        if rt.get("source") == "node-http" and depth and rpath not in active_syms:
+                            continue
                         if is_go_cur and rt.get("handlers") and h_src:
                             if depth > 0:
                                 imm_pkg = Path(path[-2]).parent.name
@@ -1416,15 +1536,15 @@ def _propagate_transitive_sql_callers(
 
 def _attach_turso_routes(routes_items: list[dict], turso_callers: dict) -> None:
     # Attach direct SQLite/Turso tables back onto matching route items so forward diff-impact sees them
-    rf_to_sqlite_tks: dict[str, set[str]] = collections.defaultdict(set)
+    rf_to_sqlite_tks: dict[tuple[str, str], set[str]] = collections.defaultdict(set)
     for tkey, clist in turso_callers.items():
         for rec_c in clist:
             rf = rec_c.get("file", "")
             if rf:
-                rf_to_sqlite_tks[rf].add(tkey)
+                rf_to_sqlite_tks[rf, rec_c["route"]].add(tkey)
     for it_r in routes_items:
         rf = it_r.get("file", "")
-        extra_tks = rf_to_sqlite_tks.get(rf)
+        extra_tks = rf_to_sqlite_tks.get((rf, it_r["route"]))
         if extra_tks:
             cur_t = list(it_r.get("tables") or [])
             for tk in sorted(extra_tks):
@@ -1437,17 +1557,18 @@ def _route_sql_links(routes_items: list[dict], active_sql_tables: dict, active_s
     """Compute direct route caller summaries, keeping ambiguous refs separate."""
     ref_index = _build_sql_ref_index(active_sql_tables, active_sql_funcs)
     rpc_callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    rpc_seen_files: dict[str, set[str]] = collections.defaultdict(set)
+    rpc_seen_files: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
     rpc_ambig_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    rpc_ambig_seen: dict[str, set[str]] = collections.defaultdict(set)
+    rpc_ambig_seen: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
     table_callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    table_seen_files: dict[str, set[str]] = collections.defaultdict(set)
+    table_seen_files: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
     table_ambig_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    table_ambig_seen: dict[str, set[str]] = collections.defaultdict(set)
+    table_ambig_seen: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
     file_to_route: dict[str, dict] = {}
     for it in routes_items:
         f = it.get("file", "")
         rpath = it.get("route", "")
+        surface = (f, rpath)
         if f:
             file_to_route[f] = it
         summary = {
@@ -1463,27 +1584,27 @@ def _route_sql_links(routes_items: list[dict], active_sql_tables: dict, active_s
         for rpc_name in it.get("rpcs", []):
             def_rks, amb_rks = _resolve_sql_rpc_ref(rpc_name, active_sql_funcs, ref_index)
             for rk in def_rks:
-                if f not in rpc_seen_files[rk]:
-                    rpc_seen_files[rk].add(f)
+                if surface not in rpc_seen_files[rk]:
+                    rpc_seen_files[rk].add(surface)
                     rpc_callers_by_key[rk].append(summary)
             for rk in amb_rks:
                 pending_rpc_ambig.append((rk, rpc_name))
         for rk, rpc_name in pending_rpc_ambig:
-            if f not in rpc_seen_files[rk] and f not in rpc_ambig_seen[rk]:
-                rpc_ambig_seen[rk].add(f)
+            if surface not in rpc_seen_files[rk] and surface not in rpc_ambig_seen[rk]:
+                rpc_ambig_seen[rk].add(surface)
                 rpc_ambig_by_key[rk].append({**summary, "raw_ref": rpc_name})
         pending_tbl_ambig: list[tuple[str, str]] = []
         for tbl_name in it.get("tables", []):
             def_tks, amb_tks = _resolve_sql_table_ref(tbl_name, active_sql_tables, ref_index)
             for tk in def_tks:
-                if f not in table_seen_files[tk]:
-                    table_seen_files[tk].add(f)
+                if surface not in table_seen_files[tk]:
+                    table_seen_files[tk].add(surface)
                     table_callers_by_key[tk].append(summary)
             for tk in amb_tks:
                 pending_tbl_ambig.append((tk, tbl_name))
         for tk, tbl_name in pending_tbl_ambig:
-            if f not in table_seen_files[tk] and f not in table_ambig_seen[tk]:
-                table_ambig_seen[tk].add(f)
+            if surface not in table_seen_files[tk] and surface not in table_ambig_seen[tk]:
+                table_ambig_seen[tk].add(surface)
                 table_ambig_by_key[tk].append({**summary, "raw_ref": tbl_name})
 
     # Build multi-route index per file (Go handler files often serve multiple OpenAPI routes!)
@@ -1638,6 +1759,7 @@ def _sql_lineage(
     }
     sql_tables_out: dict[str, dict] = {
         tkey: {
+            "kind": "sql-table",
             **rec,
             "route_callers": table_callers_by_key.get(tkey, []),
             **(
@@ -1690,7 +1812,7 @@ def _attach_client_lineage(routes_items: list[dict], client_api_refs: dict, cron
 
     exact_static_routes: set[str] = set()
     for it_s in routes_items:
-        if it_s.get("kind") != "api-route":
+        if it_s.get("kind") not in HTTP_ROUTE_KINDS:
             continue
         rp_s = str(it_s.get("route") or "").split("?")[0].split("#")[0].rstrip("/")
         if rp_s and "[" not in rp_s and "{" not in rp_s and ":" not in rp_s:
@@ -1700,7 +1822,7 @@ def _attach_client_lineage(routes_items: list[dict], client_api_refs: dict, cron
     cron_linked_routes_cnt = 0
     top_half_edge_cnt = 0
     for it in routes_items:
-        if it.get("kind") != "api-route":
+        if it.get("kind") not in HTTP_ROUTE_KINDS:
             continue
         rpath = str(it.get("route") or "")
         if not rpath:
@@ -1753,6 +1875,16 @@ def _attach_client_lineage(routes_items: list[dict], client_api_refs: dict, cron
             cron_linked_routes_cnt += 1
             top_half_edge_cnt += len(matched_crons)
 
+    # Standalone mobile repositories may have no local server. Keep concrete
+    # Swift call paths even when no local route can supply a canonical URL.
+    for client, refs in client_api_refs.items():
+        if not client.endswith(".swift"):
+            continue
+        matched = file_calls_routes.get(client, ())
+        external = {ref for ref in refs if "*" not in ref and
+                    not any(_route_matches_client_ref(route, ref) for route in matched)}
+        if external:
+            file_calls_routes[client].update(external)
     return file_calls_routes, ui_linked_routes_cnt, cron_linked_routes_cnt, top_half_edge_cnt
 
 
@@ -1814,7 +1946,7 @@ def _build_cold_graph(
         incomplete = True
         errors.extend(cg["discovery_errors"])
 
-    # Pull full route-auth-map v4 items for ALL Next.js / route / server-action repos
+    # Pull full route-auth-map items for ALL Next.js / route / server-action repos
     routes_items: list[dict] = []
     ram = _find_sibling_tool("route-auth-map")
     needs_ram = (
@@ -1925,6 +2057,8 @@ def _build_cold_graph(
             existing_rpaths = {r.get("route") for r in routes_items}
             routes_items.extend(gr for gr in go_routes if gr.get("route") not in existing_rpaths)
 
+    routes_items.extend(cg["surface_routes"])
+
     route_tested_by: dict[str, set[str]] = collections.defaultdict(set)
     for tfile, refs in cg["test_api_refs"].items():
         for ar in refs:
@@ -1932,8 +2066,12 @@ def _build_cold_graph(
 
     active_sql_funcs = {k: v for k, v in sorted(sql_dump.get("functions", {}).items()) if not v.get("dropped")}
     active_sql_tables = {k: v for k, v in sorted(sql_dump.get("tables", {}).items()) if not v.get("dropped")}
+    duck_tables, duck_views = _extract_duckdb_tables_and_views(root_res, set(materialized_files), cg)
+    # A DuckDB project can also name its SQL directory db/. Attribute a
+    # physical DDL source to one dialect only.
+    duck_sql = {node["file"] for node in duck_tables.values() if node["file"].endswith(".sql")}
     turso_tables, turso_callers, turso_trunc, turso_errors, turso_skipped_large = _extract_turso_tables(
-        root_res, files, set(materialized_files), stacks, routes_items
+        root_res, files, set(materialized_files) - duck_sql, stacks, routes_items, cg["ts_sym_info"]
     )
     if turso_trunc > 0 or turso_errors or turso_skipped_large:
         incomplete = True
@@ -1941,6 +2079,7 @@ def _build_cold_graph(
     for tkey, trec in turso_tables.items():
         if tkey not in active_sql_tables:
             active_sql_tables[tkey] = trec
+    active_sql_tables.update(duck_tables)
     _attach_turso_routes(routes_items, turso_callers)
     file_to_route, file_to_routes_multi, table_seen_files, rpc_seen_files, direct = _route_sql_links(
         routes_items, active_sql_tables, active_sql_funcs,
@@ -1961,6 +2100,13 @@ def _build_cold_graph(
         next_route_files,
         ts_sym_info=cg.get("ts_sym_info"),
     )
+    # Stream definitions and queries can share a file. The ordinary service
+    # scan omits schema bootstrap files, so use the AST's actual SQL reads here.
+    for rel, symbols in cg["ts_sym_info"].items():
+        for ref in symbols.get("sql_refs", ()):
+            key = "duckdb." + ref.removeprefix("main.").removeprefix("duckdb.")
+            if key in duck_tables:
+                svc_file_tables.setdefault(rel, set()).add(key)
     trans_tbl_callers, trans_rpc_callers, route_trans_tbl, route_trans_rpc = _propagate_transitive_sql_callers(
         root_res,
         svc_file_tables,
@@ -2010,7 +2156,7 @@ def _build_cold_graph(
         if _match_cleanroom(rel):
             continue
         kind = _classify_file_kind(rel)
-        if rel not in cg["lang"] and rel not in file_to_route and rel not in file_to_routes_multi and kind not in ("sql-migration", "workflow", "api-route"):
+        if rel not in cg["lang"] and rel not in file_to_route and rel not in file_to_routes_multi and kind not in HTTP_ROUTE_KINDS and kind not in ("sql-migration", "workflow"):
             continue
         tlist = set(cg["tested_by"].get(rel, []))
         rinfo = file_to_route.get(rel)
@@ -2038,6 +2184,7 @@ def _build_cold_graph(
         for vk, vrec in sorted((sql_dump.get("views") or {}).items())
         if isinstance(vrec, dict)
     }
+    sql_views_out.update(duck_views)
     sql_tables_out, sql_rpcs_out = _sql_lineage(
         active_sql_tables, active_sql_funcs, direct, trans_tbl_callers, trans_rpc_callers,
         svc_files_by_table, svc_files_by_rpc,
@@ -2060,7 +2207,10 @@ def _build_cold_graph(
             "skipped_large_files": len(set(cg.get("skipped_large_paths", [])) | turso_skipped_large),
             "skipped_large_paths": sorted(set(cg.get("skipped_large_paths", [])) | turso_skipped_large)[:25],
             "ts_parser": cg.get("ts_parser", "none"),
-            "api_routes": sum(1 for r in routes_items if r.get("kind") == "api-route"),
+            "api_routes": sum(1 for r in routes_items if r.get("kind") in HTTP_ROUTE_KINDS),
+            "pages_api_routes": sum(1 for r in routes_items if r.get("kind") == "pages-api-route"),
+            "http_routes": sum(1 for r in routes_items if r.get("kind") == "http-route"),
+            "mcp_tools": sum(1 for r in routes_items if r.get("kind") == "mcp-tool"),
             "server_actions": sum(1 for r in routes_items if r.get("kind") == "server-action"),
             "ui_linked_routes": ui_linked_routes_cnt,
             "cron_linked_routes": cron_linked_routes_cnt,

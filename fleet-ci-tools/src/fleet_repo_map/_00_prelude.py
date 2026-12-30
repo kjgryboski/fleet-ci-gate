@@ -125,6 +125,14 @@ PRUNE_DIRS = frozenset({
 ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12})(?:[-_].*)?$", re.I)
 HTTP_METHODS_LOWER = ("get", "post", "put", "patch", "delete", "head", "options")
 WORKSPACE_ROOTS = ("apps/", "web/", "packages/", "libs/")
+HTTP_ROUTE_KINDS = frozenset({"api-route", "pages-api-route", "http-route"})
+SURFACE_ROUTE_KINDS = HTTP_ROUTE_KINDS | frozenset({"mcp-tool"})
+SQLITE_DB_PREFIX = r"^(?:(?:web|apps|packages|facility|services)/[^/]+/)?(?:src/)?"
+SQLITE_SCHEMA_RE = re.compile(SQLITE_DB_PREFIX + r"db/(?:.*/)?[^/]*schema[^/]*\.tsx?$", re.I)
+SQLITE_MIGRATION_RE = re.compile(SQLITE_DB_PREFIX + r"(?:db|drizzle)/.*\.sql$", re.I)
+PAGES_API_ROUTE_RE = re.compile(
+    r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?pages/(api/(?:(?!tests?/)[^/]+/)*(?!_)[^/]+)\.(?:[jt]sx?|[cm]js)$"
+)
 NEXT_API_ROUTE_RE = re.compile(
     r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?app/(api(?:/[^/]+)*)/route\.[cm]?[jt]sx?$"
 )
@@ -457,9 +465,11 @@ def _classify_file_kind(rel: str) -> str:
         return "workflow"
     if (
         rel.startswith(SQL_MIGRATION_ROOT_PREFIXES)
-        or rel.startswith(("src/db/migrations/", "drizzle/"))
+        or SQLITE_MIGRATION_RE.match(rel)
     ) and rel.lower().endswith(".sql"):
         return "sql-migration"
+    if PAGES_API_ROUTE_RE.match(rel) and not rel.endswith((".d.ts", *ROUTE_TEST_SUFFIXES)):
+        return "pages-api-route"
     if NEXT_API_ROUTE_RE.match(rel):
         return "api-route"
     if rel.startswith(("src/app/", "app/", "src/components/", "components/", "apps/")) and rel.endswith((".tsx", ".jsx")):

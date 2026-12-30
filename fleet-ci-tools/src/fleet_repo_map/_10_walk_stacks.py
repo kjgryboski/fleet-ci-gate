@@ -211,9 +211,13 @@ def _next_route_prefixes(files: list[str]) -> collections.Counter[str]:
     """Count route files per URL prefix, excluding workspace names and route groups."""
     counts: collections.Counter[str] = collections.Counter()
     for path in files:
-        match = NEXT_API_ROUTE_RE.match(path)
+        if _is_test_file(path) or path.endswith((".d.ts", *ROUTE_TEST_SUFFIXES)) or _in_archive_snapshot(path):
+            continue
+        page = PAGES_API_ROUTE_RE.match(path)
+        match = page or NEXT_API_ROUTE_RE.match(path)
         if match:
-            segments = [s for s in match[1].split("/") if not (s.startswith("(") and s.endswith(")"))]
+            url = match[1].removesuffix("/index") if page else match[1]
+            segments = [s for s in url.split("/") if not (s.startswith("(") and s.endswith(")"))]
             counts["/" + "/".join(segments[:2])] += 1
     return counts
 
@@ -250,7 +254,7 @@ def _detect_stacks(root_res: Path, files: list[str]) -> list[str]:
                 deps.update(obj[k])
     has_next = "next" in deps or any(f.endswith(("next.config.ts", "next.config.mjs", "next.config.js")) for f in files)
     has_api_dir = any(
-        f.startswith(("src/app/api/", "app/api/"))
+        PAGES_API_ROUTE_RE.match(f) or f.startswith(("src/app/api/", "app/api/"))
         or bool(re.match(r"^(?:web|apps)/[^/]+/(?:src/)?app/api/", f))
         for f in files
     )
@@ -425,7 +429,7 @@ def _inspect_nextjs_supabase(root_res: Path, files: list[str], no_cache: bool) -
                 if ra.returncode == 0:
                     ad = json.loads(ra.stdout)
                     items = [it for it in ad.get("items", []) if not _in_archive_snapshot(it["file"])]
-                    api_items = [e for e in items if e.get("kind") == "api-route"]
+                    api_items = [e for e in items if e.get("kind") in HTTP_ROUTE_KINDS]
                     act_items = [e for e in items if e.get("kind") == "server-action"]
                     info["route_auth_map"] = {
                         "version": ad.get("version"),

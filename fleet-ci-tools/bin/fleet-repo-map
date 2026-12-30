@@ -129,6 +129,14 @@ PRUNE_DIRS = frozenset({
 ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12})(?:[-_].*)?$", re.I)
 HTTP_METHODS_LOWER = ("get", "post", "put", "patch", "delete", "head", "options")
 WORKSPACE_ROOTS = ("apps/", "web/", "packages/", "libs/")
+HTTP_ROUTE_KINDS = frozenset({"api-route", "pages-api-route", "http-route"})
+SURFACE_ROUTE_KINDS = HTTP_ROUTE_KINDS | frozenset({"mcp-tool"})
+SQLITE_DB_PREFIX = r"^(?:(?:web|apps|packages|facility|services)/[^/]+/)?(?:src/)?"
+SQLITE_SCHEMA_RE = re.compile(SQLITE_DB_PREFIX + r"db/(?:.*/)?[^/]*schema[^/]*\.tsx?$", re.I)
+SQLITE_MIGRATION_RE = re.compile(SQLITE_DB_PREFIX + r"(?:db|drizzle)/.*\.sql$", re.I)
+PAGES_API_ROUTE_RE = re.compile(
+    r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?pages/(api/(?:(?!tests?/)[^/]+/)*(?!_)[^/]+)\.(?:[jt]sx?|[cm]js)$"
+)
 NEXT_API_ROUTE_RE = re.compile(
     r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?app/(api(?:/[^/]+)*)/route\.[cm]?[jt]sx?$"
 )
@@ -460,9 +468,11 @@ def _classify_file_kind(rel: str) -> str:
         return "workflow"
     if (
         rel.startswith(SQL_MIGRATION_ROOT_PREFIXES)
-        or rel.startswith(("src/db/migrations/", "drizzle/"))
+        or SQLITE_MIGRATION_RE.match(rel)
     ) and rel.lower().endswith(".sql"):
         return "sql-migration"
+    if PAGES_API_ROUTE_RE.match(rel) and not rel.endswith((".d.ts", *ROUTE_TEST_SUFFIXES)):
+        return "pages-api-route"
     if NEXT_API_ROUTE_RE.match(rel):
         return "api-route"
     if rel.startswith(("src/app/", "app/", "src/components/", "components/", "apps/")) and rel.endswith((".tsx", ".jsx")):
@@ -936,9 +946,13 @@ def _next_route_prefixes(files: list[str]) -> collections.Counter[str]:
     """Count route files per URL prefix, excluding workspace names and route groups."""
     counts: collections.Counter[str] = collections.Counter()
     for path in files:
-        match = NEXT_API_ROUTE_RE.match(path)
+        if _is_test_file(path) or path.endswith((".d.ts", *ROUTE_TEST_SUFFIXES)) or _in_archive_snapshot(path):
+            continue
+        page = PAGES_API_ROUTE_RE.match(path)
+        match = page or NEXT_API_ROUTE_RE.match(path)
         if match:
-            segments = [s for s in match[1].split("/") if not (s.startswith("(") and s.endswith(")"))]
+            url = match[1].removesuffix("/index") if page else match[1]
+            segments = [s for s in url.split("/") if not (s.startswith("(") and s.endswith(")"))]
             counts["/" + "/".join(segments[:2])] += 1
     return counts
 
@@ -975,7 +989,7 @@ def _detect_stacks(root_res: Path, files: list[str]) -> list[str]:
                 deps.update(obj[k])
     has_next = "next" in deps or any(f.endswith(("next.config.ts", "next.config.mjs", "next.config.js")) for f in files)
     has_api_dir = any(
-        f.startswith(("src/app/api/", "app/api/"))
+        PAGES_API_ROUTE_RE.match(f) or f.startswith(("src/app/api/", "app/api/"))
         or bool(re.match(r"^(?:web|apps)/[^/]+/(?:src/)?app/api/", f))
         for f in files
     )
@@ -1150,7 +1164,7 @@ def _inspect_nextjs_supabase(root_res: Path, files: list[str], no_cache: bool) -
                 if ra.returncode == 0:
                     ad = json.loads(ra.stdout)
                     items = [it for it in ad.get("items", []) if not _in_archive_snapshot(it["file"])]
-                    api_items = [e for e in items if e.get("kind") == "api-route"]
+                    api_items = [e for e in items if e.get("kind") in HTTP_ROUTE_KINDS]
                     act_items = [e for e in items if e.get("kind") == "server-action"]
                     info["route_auth_map"] = {
                         "version": ad.get("version"),
@@ -2938,17 +2952,16 @@ function collectBindingIdents(nameNode, outSet) {
   }
 }
 
-function isOrmTableDefInit(initNode) {
-  if (!initNode) return false;
+function ormTableDefInit(initNode) {
+  if (!initNode) return;
   let cur = initNode;
   while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur)) {
     cur = cur.expression;
   }
-  if (!ts.isCallExpression(cur)) return false;
+  if (!ts.isCallExpression(cur)) return;
   const ex = cur.expression;
-  if (ts.isIdentifier(ex) && ORM_DEF_CALLEES.has(ex.text)) return true;
-  if (ts.isPropertyAccessExpression(ex) && ORM_DEF_CALLEES.has(ex.name.text)) return true;
-  return false;
+  const name = ts.isIdentifier(ex) ? ex.text : ts.isPropertyAccessExpression(ex) ? ex.name.text : "";
+  if (ORM_DEF_CALLEES.has(name)) return {name, table:cur.arguments[0]};
 }
 
 function extractInlineSqlTables(text, outSet) {
@@ -2967,6 +2980,267 @@ function extractInlineSqlTables(text, outSet) {
     if (t) outSet.add(t);
   }
 }
+
+// Reuse the existing SourceFile. Server dispatch and tool definitions are
+// deliberately gated so ordinary client code pays no second traversal.
+function collectSurfaces(sf, src, rec, imports, tableConsts) {
+  const http = /\b(?:createServer|pathname|(?:req|request)\.method|method(?=\s*===?)|path\.match|handle\w*Route|(?:app|router)\.(?:get|post|put|patch|delete|options|head))\b/.test(src);
+  const mcp = /inputSchema|tools\/list|\.registerTool\s*\(|\.tool\s*\(/.test(src);
+  const duck = /\bduckdb|\b(?:read_parquet|read_json_auto)\s*\(|ASOF\s+JOIN/i.test(src);
+  const ddl = /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW)\b/i.test(src);
+  if (!http && !mcp && !ddl && !duck) return;
+  // Comments and lists of supported file extensions are not database usage.
+  if (duck && rec.specs.some(s => /^(?:@duckdb\/|duckdb(?:$|[-/]))/i.test(s))) rec.duckdb_signal = true;
+
+  const K = ts.SyntaxKind, rows = [], tools = new Set(), streams = new Map(), tables = new Map();
+  const verb = /^(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)$/;
+  const literal = n => n && ts.isStringLiteralLike(n) ? n.text : "";
+  const key = n => n && (ts.isIdentifier(n) || ts.isStringLiteralLike(n)) ? n.text : "";
+  const name = n => n && ts.isPropertyAccessExpression(n) ? n.name.text : key(n);
+  const line = n => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+  function unwrap(n) {
+    while (n && (ts.isAsExpression(n) || ts.isSatisfiesExpression(n) ||
+           ts.isParenthesizedExpression(n) || ts.isAwaitExpression(n) || ts.isNonNullExpression(n))) n = n.expression;
+    return n;
+  }
+  function regexPath(expr) {
+    const n = unwrap(expr);
+    if (!n || !ts.isCallExpression(n)) return;
+    const call = n.expression;
+    if (!ts.isPropertyAccessExpression(call)) return;
+    const exec = name(call) === "exec";
+    if (!exec && name(call) !== "match") return;
+    const arg = exec ? n.arguments[0] : call.expression;
+    const rx = exec ? call.expression : n.arguments[0];
+    if (!/^(?:path|pathname)$/.test(name(arg)) || !rx || !ts.isRegularExpressionLiteral(rx)) return;
+    if (!/^\/\^.*\$\/[iug]*$/.test(rx.text)) return;
+    const path = rx.text.slice(2, rx.text.lastIndexOf("$")).replace(/\\\//g,"/")
+      .replace(/\((?:\[\^\/\]\+|\\d\+|\[[0-9a-fA-F-]+\]\{\d+\}|\[0-9\]\+)\)/g, "{param}")
+      .replace(/\\\./g, ".");
+    if (/^\/[a-z0-9_.\-/{}]+$/i.test(path)) return path;
+  }
+  function combined(value) {
+    const m = /^([A-Z]+) (\/[^\s?#]*)$/.exec(value);
+    return m && verb.test(m[1]) ? {method:m[1], path:m[2]} : {};
+  }
+  // Split OR into alternatives and join AND constraints without constructing
+  // an unbounded product for deeply nested expressions.
+  function constraints(n, vars) {
+    n = unwrap(n);
+    if (ts.isBinaryExpression(n)) {
+      const op = n.operatorToken.kind;
+      if (op === K.AmpersandAmpersandToken || op === K.BarBarToken) {
+        const a = constraints(n.left, vars), b = constraints(n.right, vars);
+        if (op === K.BarBarToken) return [...a, ...b].slice(0,32);
+        return a.flatMap(x => b.map(y => ({...x,...y}))).slice(0,32);
+      }
+      if (op === K.EqualsEqualsEqualsToken || op === K.EqualsEqualsToken) {
+        const variable = literal(n.left) ? n.right : n.left;
+        const value = literal(n.left) || literal(n.right);
+        if (name(variable) === "method" && verb.test(value)) return [{method:value}];
+        if (/^(?:pathname|path)$/.test(name(variable)) && value.startsWith("/")) return [{path:value}];
+        if (vars.get(key(variable)) === "$route" || key(variable) === "route") return [combined(value)];
+      }
+    }
+    const path = regexPath(n) || vars.get(key(n));
+    return path?.startsWith("/") ? [{path}] : [{}];
+  }
+  function authCall(ex) {
+    const id = name(ex);
+    if (/^(?:timingSafe(?:Hex)?Equal|(?:verify|check|require|authenticate)?Bearer\w*|bearer\w*)$/.test(id)) return "cron-or-token";
+    if (/^(?:verifySession\w*|requireAuth\w*|authenticate\w*)$/.test(id) ||
+        name(ex?.expression) === "auth" && id.startsWith("verify")) return "session-rbac";
+  }
+  // A verifier returning a boolean can be used for an optional feature.
+  // Require that its result actually controls access to the branch.
+  function evidence(n, vars, negative = false) {
+    n = unwrap(n);
+    if (!n) return;
+    if (ts.isPrefixUnaryExpression(n) && n.operator === K.ExclamationToken)
+      return evidence(n.operand, vars, !negative);
+    if (ts.isBinaryExpression(n)) {
+      const op = n.operatorToken.kind;
+      if (op === K.AmpersandAmpersandToken || op === K.BarBarToken) {
+        const a = evidence(n.left, vars, negative), b = evidence(n.right, vars, negative);
+        return (op === K.BarBarToken) !== negative ? a && b : a || b;
+      }
+      if (op === (negative ? K.ExclamationEqualsEqualsToken : K.EqualsEqualsEqualsToken)) {
+        const a = n.getText(sf);
+        if (/\bbearer\b/i.test(a) && /authorization|headers/i.test(a)) return "cron-or-token";
+      }
+    }
+    if (negative) return;
+    if (ts.isIdentifier(n)) {
+      const value = vars.get(n.text);
+      if (value === "cron-or-token" || value === "session-rbac") return value;
+    }
+    if (ts.isCallExpression(n)) {
+      if (key(n.expression) === "Boolean") return evidence(n.arguments[0], vars);
+      return authCall(n.expression);
+    }
+  }
+  function exits(n) {
+    if (!n) return false;
+    if (ts.isBlock(n)) return exits(n.statements[n.statements.length - 1]);
+    return ts.isReturnStatement(n) || ts.isThrowStatement(n);
+  }
+  function gate(st, vars) {
+    if (ts.isIfStatement(st) && exits(st.thenStatement) && !st.elseStatement)
+      return evidence(st.expression, vars, true);
+    if (ts.isVariableStatement(st) && (st.declarationList.flags & ts.NodeFlags.Const)) {
+      for (const d of st.declarationList.declarations) {
+        const guard = evidence(d.initializer, vars);
+        if (guard && ts.isIdentifier(d.name)) vars.set(d.name.text, guard);
+      }
+    }
+    if (ts.isExpressionStatement(st)) {
+      const expr = unwrap(st.expression);
+      if (ts.isCallExpression(expr) && /^(?:requireAuth|verifySession)/.test(name(expr.expression)))
+        return authCall(expr.expression);
+    }
+  }
+  function branchGate(n, vars) {
+    if (!n) return;
+    if (ts.isFunctionLike(n)) return branchGate(n.body, new Map());
+    if (ts.isBlock(n) || ts.isCaseClause(n)) {
+      const local = new Map(vars);
+      for (const s of n.statements) {
+        const g = gate(s, local);
+        if (g) return g;
+        if (exits(s)) break;
+      }
+    } else return evidence(n, vars) || authCall(n);
+  }
+  function emit(method, path, auth, node) {
+    if (!verb.test(method) || !path || !/^\/[^\s?#]*$/.test(path)) return;
+    const route = path.replace(/:([A-Za-z_]\w*)/g, "{$1}").replace(/\/+$/, "") || "/";
+    rows.push([route, method, auth || "", line(node)]);
+    // One server can dispatch many independent queries. Keep SQL literals
+    // and imported names inside the matching branch, including ORM aliases.
+    const deps = (rec.http_deps ??= Object.create(null));
+    const refs = new Set(deps[route]?.sql || []), pairs = new Set(deps[route]?.imports || []);
+    function collect(n) {
+      if (isTypeOnlyNode(n)) return;
+      if (ts.isIdentifier(n)) {
+        const imp = imports.get(n.text);
+        if (imp) pairs.add(imp.mod + "\0" + imp.orig);
+        if (tableConsts.has(n.text)) refs.add(tableConsts.get(n.text));
+      } else if (ts.isStringLiteralLike(n) || ts.isTemplateLiteralToken(n)) {
+        extractInlineSqlTables(n.text, refs);
+      } else if (ts.isCallExpression(n) && /^(from|tbl)$/.test(name(n.expression))) {
+        const table = literal(n.arguments[0]);
+        if (table) refs.add(table.toLowerCase());
+      }
+      ts.forEachChild(n, collect);
+    }
+    if (ts.isIfStatement(node)) collect(node.thenStatement);
+    else collect(node);
+    deps[route] = {sql:[...refs].sort(), imports:[...pairs].sort()};
+  }
+  function toolArray(node) {
+    const a = unwrap(node);
+    if (!a || !ts.isArrayLiteralExpression(a)) return;
+    for (const value of a.elements) {
+      const v = unwrap(value);
+      if (!ts.isObjectLiteralExpression(v) || !v.properties.some(p => key(p.name) === "inputSchema")) continue;
+      const id = literal(v.properties.find(p => key(p.name) === "name")?.initializer);
+      if (id) tools.add(id);
+    }
+  }
+  function toolResults(n) {
+    if (!n || isTypeOnlyNode(n)) return;
+    if (ts.isReturnStatement(n)) toolArray(n.expression);
+    if (ts.isPropertyAssignment(n) && key(n.name) === "tools") toolArray(n.initializer);
+    ts.forEachChild(n, toolResults);
+  }
+  let hasDynamicDdl = false;
+  function visit(n, vars, shared, constraint) {
+    if (!n || isTypeOnlyNode(n)) return;
+    if (duck && !rec.duckdb_signal) {
+      if ((ts.isStringLiteralLike(n) || ts.isTemplateLiteralToken(n)) &&
+          /\b(?:read_parquet|read_json_auto)\s*\(|\bASOF\s+JOIN\b/i.test(n.text))
+        rec.duckdb_signal = true;
+      if ((ts.isCallExpression(n) || ts.isNewExpression(n)) &&
+          (/^duckdb/i.test(name(n.expression)) || /^duckdb$/i.test(name(n.expression.expression)) ||
+           /^(?:spawn|execFile)(?:Sync)?$/.test(name(n.expression)) && literal(n.arguments?.[0]) === "duckdb"))
+        rec.duckdb_signal = true;
+    }
+    if (ts.isFunctionLike(n)) {
+      visit(n.body, new Map(), undefined, {});
+      return;
+    }
+    if (ts.isSourceFile(n) || ts.isBlock(n)) {
+      const env = new Map(vars);
+      for (const st of n.statements) {
+        visit(st, env, shared, constraint);
+        if (http) shared = gate(st, env) || shared;
+      }
+      return;
+    }
+    if (ts.isVariableDeclaration(n) && n.initializer) {
+      const id = key(n.name), init = unwrap(n.initializer);
+      if (http && id) {
+        const path = regexPath(init);
+        if (path) vars.set(id, path);
+        else if (ts.isTemplateExpression(init) && init.templateSpans.length === 2 &&
+            name(init.templateSpans[0].expression) === "method" && name(init.templateSpans[1].expression) === "pathname")
+          vars.set(id, "$route");
+        else vars.delete(id);
+      }
+      if (mcp && /TOOL_DEFINITIONS|TOOLS/i.test(id)) toolArray(init);
+      if (ddl && /SCHEMA_BY_STREAM|STREAMS/.test(id) && ts.isObjectLiteralExpression(init)) {
+        for (const p of init.properties) if (/^[a-z_]\w*$/i.test(key(p.name))) streams.set(key(p.name), line(p));
+      }
+    }
+    if (mcp && ts.isIfStatement(n) && ts.isBinaryExpression(n.expression) &&
+        [K.EqualsEqualsEqualsToken, K.EqualsEqualsToken].includes(n.expression.operatorToken.kind) &&
+        [literal(n.expression.left), literal(n.expression.right)].includes("tools/list"))
+      toolResults(n.thenStatement);
+    if (mcp && ts.isCaseClause(n) && literal(n.expression) === "tools/list") toolResults(n);
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+      const op = name(n.expression), first = literal(n.arguments[0]);
+      if (mcp && op === "setRequestHandler" && name(n.arguments[0]) === "ListToolsRequestSchema")
+        toolResults(n.arguments[1]);
+      if (mcp && first && (op === "tool" || op === "registerTool") &&
+          /(?:server|mcp)$/i.test(name(n.expression.expression))) tools.add(first);
+      if (http && /^(app|router)$/.test(name(n.expression.expression)) && verb.test(op.toUpperCase()))
+        emit(op.toUpperCase(), first, n.arguments.slice(1).map(arg => branchGate(arg, vars)).find(Boolean) || shared, n);
+    }
+    if (ddl && (ts.isStringLiteralLike(n) || ts.isTemplateExpression(n))) {
+      const text = ts.isTemplateExpression(n) ? n.head.text : n.text;
+      if (ts.isTemplateExpression(n) && /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?["\x60]?$/i.test(text)) hasDynamicDdl = true;
+      for (const m of text.matchAll(/\bCREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?!IF\s+NOT\b)["\x60]?([a-z_]\w*)["\x60]?(?=\s|\()/gi))
+        tables.set(m[1], line(n));
+    }
+    if (http && ts.isIfStatement(n)) {
+      const conditions = constraints(n.expression, vars);
+      let nested = constraint;
+      for (const c of conditions) {
+        if (!c.method && !c.path) continue;
+        const pair = {...constraint,...c};
+        if (pair.method && pair.path)
+          emit(pair.method, pair.path, branchGate(n.thenStatement, vars) || evidence(n.expression, vars) || shared, n);
+        else if (conditions.length === 1) nested = pair;
+      }
+      visit(n.thenStatement, new Map(vars), shared, nested);
+      visit(n.elseStatement, new Map(vars), shared, constraint);
+      return;
+    }
+    if (http && ts.isSwitchStatement(n) && (key(n.expression) === "route" || vars.get(key(n.expression)) === "$route")) {
+      for (const c of n.caseBlock.clauses) {
+        const pair = combined(literal(c.expression));
+        if (pair.path) emit(pair.method, pair.path, branchGate(c, vars) || shared, c);
+      }
+    }
+    ts.forEachChild(n, c => visit(c, vars, shared, constraint));
+  }
+  visit(sf, new Map(), undefined, {});
+  if (rows.length) rec.http_routes = rows;
+  if (tools.size) rec.mcp_tools = [...tools].filter(v => /^[\w.-]+$/.test(v)).sort();
+  if (hasDynamicDdl) for (const [key, pos] of streams) tables.set(key, pos);
+  if (tables.size) rec.ddl_tables = [...tables.entries()];
+}
+
 
 const out = {};
 for (const item of input.files) {
@@ -3020,6 +3294,7 @@ for (const item of input.files) {
     return d;
   };
   const drizzleDefSyms = new Set();
+  const sqliteTables = [];
   const moduleSchemaVars = new Map();
   const moduleTableConsts = new Map();
   let hasDbBootstrapCall = false;
@@ -3139,8 +3414,13 @@ for (const item of input.files) {
         if (wantSyms) {
           const idents = new Set();
           collectBindingIdents(vd.name, idents);
-          if (isOrmTableDefInit(vd.initializer)) {
+          const def = ormTableDefInit(vd.initializer);
+          if (def) {
             for (const nm of idents) drizzleDefSyms.add(nm);
+            if (def.name === "sqliteTable" && isExp && ts.isIdentifier(vd.name) && def.table &&
+                ts.isStringLiteralLike(def.table) && /^[A-Za-z_]\w*$/.test(def.table.text)) {
+              sqliteTables.push([vd.name.text, def.table.text, sf.getLineAndCharacterOfPosition(vd.getStart(sf)).line + 1]);
+            }
             continue;
           }
           if (ts.isIdentifier(vd.name) && vd.initializer) {
@@ -3328,6 +3608,8 @@ for (const item of input.files) {
     client_api_refs: clientApiRefs,
   };
 
+  if (wantSyms && item.is_client_candidate) collectSurfaces(sf, src, rec, localToImp, moduleTableConsts);
+
   if (wantSyms) {
     // Walk each top-level declaration to record direct imported refs, sibling decl refs, and SQL .from()/.rpc()/inline refs
     const declImpRefs = new Map();  // dKey -> Set<"mod\0orig">
@@ -3511,9 +3793,13 @@ for (const item of input.files) {
     rec.star_reexports = starReexports;
     rec.named_reexports = namedReexports;
     rec.mod_dep_map = modDepOut;
+    const sqlRefs = new Set();
+    for (const refs of declFroms.values()) for (const ref of refs) sqlRefs.add(ref);
+    if (sqlRefs.size) rec.sql_refs = [...sqlRefs].sort();
     rec.sql_from_exp = sqlFromOut;
     rec.sql_rpc_exp = sqlRpcOut;
     if (drizzleDefSyms.size > 0) rec.drizzle_def_syms = Array.from(drizzleDefSyms);
+    if (sqliteTables.length) rec.sqlite_tables = sqliteTables;
     if (hasDbBootstrapCall && hasDbExp) rec.is_db_bootstrap = true;
     if (hasCreateTableDdl && drizzleDefSyms.size === 0 && (/(?:local-schema|schema|migration|setup-fts)/i.test(rel) || (hasDbBootstrapCall && hasDbExp))) {
       rec.is_ddl_bootstrap = true;
@@ -4287,6 +4573,142 @@ def _same_ts_projection(text: str, signature: str) -> bool:
     return _ts_projection_signature(text, spans) == signature
 
 
+def _python_http_routes(tree) -> list[tuple[str, str, str, int]]:
+    """Resolve handler-local dispatch and one self helper in the existing parse."""
+    import ast
+    rows = []
+    funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
+    methods = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+
+    def attr(n, base, name):
+        return (isinstance(n, ast.Attribute) and n.attr == name
+                and isinstance(n.value, ast.Name) and n.value.id == base)
+
+    def path_of(test):
+        if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq):
+            a, b = test.left, test.comparators[0]
+            if attr(b, "self", "path"):
+                a, b = b, a
+            if attr(a, "self", "path") and isinstance(b, ast.Constant):
+                return b.value
+        if (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute)
+                and test.func.attr == "startswith" and attr(test.func.value, "self", "path")
+                and test.args and isinstance(test.args[0], ast.Constant)):
+            return test.args[0].value
+
+    def guarded(n, negative=False):
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+            return guarded(n.operand, not negative)
+        if isinstance(n, ast.BoolOp):
+            combine = all if isinstance(n.op, ast.Or) != negative else any
+            return combine(guarded(v, negative) for v in n.values)
+        return not negative and isinstance(n, ast.Call) and (
+            attr(n.func, "self", "_authorized") or attr(n.func, "hmac", "compare_digest")
+        )
+
+    def denies_access(st):
+        return (isinstance(st, ast.If) and guarded(st.test, negative=True)
+                and isinstance(st.body[-1], (ast.Return, ast.Raise)))
+
+    def branch_guard(body):
+        for st in body:
+            if denies_access(st):
+                return True
+            if isinstance(st, (ast.Return, ast.Raise)):
+                break
+        return False
+
+    def add(path, method, protected, node):
+        if isinstance(path, str) and path.startswith("/") and method in methods:
+            rows.append((path.rstrip("/") or "/", method, "cron-or-token" if protected else "", node.lineno))
+
+    def dispatch(body, method, helpers, protected=False):
+        for st in body:
+            if isinstance(st, (*funcs, ast.ClassDef)):
+                continue
+            if isinstance(st, ast.If):
+                path = path_of(st.test)
+                gated = guarded(st.test)
+                if path:
+                    add(path, method, protected or gated or branch_guard(st.body), st)
+                else:
+                    dispatch(st.body, method, helpers, protected or gated)
+                dispatch(st.orelse, method, helpers, protected or guarded(st.test, negative=True))
+                if denies_access(st):
+                    protected = True
+                continue
+            if isinstance(st, (ast.Try, ast.With, ast.AsyncWith)):
+                dispatch(st.body, method, helpers, protected)
+                continue
+            if helpers:
+                for call in ast.walk(st):
+                    if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                            and call.func.attr in helpers and attr(call.func, "self", call.func.attr)):
+                        dispatch(helpers[call.func.attr].body, method, {}, protected)
+
+    for node in tree.body:
+        if isinstance(node, funcs):
+            for decorator in node.decorator_list:
+                if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Attribute):
+                    continue
+                fn = decorator.func
+                if not isinstance(fn.value, ast.Name) or fn.value.id not in ("app", "router"):
+                    continue
+                if decorator.args and isinstance(decorator.args[0], ast.Constant):
+                    add(decorator.args[0].value, fn.attr.upper(), branch_guard(node.body), node)
+        if isinstance(node, ast.ClassDef) and any(
+            getattr(b, "id", getattr(b, "attr", "")) == "BaseHTTPRequestHandler" for b in node.bases
+        ):
+            helpers = {f.name: f for f in node.body if isinstance(f, funcs) and f.name.startswith("_")}
+            for f in node.body:
+                if isinstance(f, funcs) and f.name.startswith("do_") and f.name[3:] in methods:
+                    dispatch(f.body, f.name[3:], helpers)
+    return rows
+
+
+def _surface_routes(rel, source, rows, tools=()):
+    """Combine methods for a dispatch path without sharing branch-local auth."""
+    by_path = collections.defaultdict(dict)
+    for path, method, gate, line in rows:
+        auth = gate or ("public-explicit" if method in ("GET", "HEAD") and
+                        re.match(r"^/(?:api/)?health(?:z|check)?(?:/|$)", path) else "public-or-unclassified")
+        existing = by_path[path].get(method)
+        if existing and existing["auth_class"] == "public-or-unclassified":
+            continue
+        by_path[path][method] = {"auth_class": auth, "line": line}
+    for tool in tools:
+        by_path[f"mcp:{tool}"]["TOOL"] = {"auth_class": "local-ipc"}
+    for path, info in sorted(by_path.items()):
+        ipc = "TOOL" in info
+        classes = {m["auth_class"] for m in info.values()}
+        unguarded = sorted(m for m in info if info[m]["auth_class"] == "public-or-unclassified")
+        yield {
+            "kind": "mcp-tool" if ipc else "http-route", "source": "mcp" if ipc else source,
+            "route": path, "methods": sorted(info), "file": rel, "handler_files": [rel],
+            "method_auth": info, "auth_class": next(c for c in (
+                "local-ipc", "session-rbac", "cron-or-token", "public-explicit", "public-or-unclassified"
+            ) if c in classes),
+            "has_unguarded_method": 0 < len(unguarded) < len(info), "unguarded_methods": unguarded,
+            "auth_guards": [], "uses_service_role": False, "rpcs": [], "tables": [],
+        }
+
+
+def _swift_route_literals(clean: str) -> set[str]:
+    paths = set()
+    for pattern in (
+        r'"(?:[^"\\]|\\.)*?(/(?:api|v[1-9])/[A-Za-z0-9_.\-\[\]{}:\\()/*]+)(?:[?#][^"]*)?"',
+        r'\bappendingPathComponent\s*\(\s*"((?:api|v[1-9])/[^"]+)"',
+        r'\bmakeVoiceRequest\s*\([^,]+,\s*"(/[a-z][a-z0-9_/-]*)"',
+    ):
+        for match in re.finditer(pattern, clean):
+            path = re.sub(r"\\\([^)]+\)", "*", match[1])
+            path = re.sub(r"\{[^}/]+\}", "*", path).split("?")[0].split("#")[0].strip("/")
+            if path and path != "api" and not re.fullmatch(r"v[1-9]", path):
+                paths.add("/" + path)
+    return paths
+
+
+
 def _extract_code_graph(
     root_res: Path, files: list[str] | set[str], materialized_files: list[str] | set[str], *,
     only: set[str] | None = None, previous: dict | None = None, prior_nodes: dict | None = None,
@@ -4307,6 +4729,9 @@ def _extract_code_graph(
     lang_map: dict[str, str] = {}
     test_api_refs: dict[str, set[str]] = collections.defaultdict(set)
     client_api_refs: dict[str, set[str]] = collections.defaultdict(set)
+    surface_routes = []
+    ddl_tables = {}
+    duckdb_sources = set()
     ts_sym_info: dict[str, dict] = {}
     truncated_files = 0
 
@@ -4412,7 +4837,7 @@ def _extract_code_graph(
             is_client_cand = (
                 not is_t_rel
                 and not _is_nonprod_fixture_file(rel)
-                and not NEXT_API_ROUTE_RE.match(rel)
+                and not (NEXT_API_ROUTE_RE.match(rel) or PAGES_API_ROUTE_RE.match(rel))
                 and not rel_low.endswith((".d.ts", ".generated.ts", ".generated.js", ".generated.mjs", ".generated.cjs"))
                 and "api-route-manifest" not in rel_low
             )
@@ -4440,7 +4865,7 @@ def _extract_code_graph(
             for chunk in ts_chunks:
                 try:
                     proc = subprocess.run(
-                        [node_bin, "-e", TS_GRAPH_NODE_SCRIPT],
+                        [node_bin, "-e", TS_GRAPH_NODE_SCRIPT], cwd="/", env={"PATH": os.defpath},
                         input=json.dumps({"ts_js_path": ts_js, "files": chunk}),
                         capture_output=True,
                         text=True,
@@ -4502,7 +4927,7 @@ def _extract_code_graph(
                 is_c_fb = (
                     not is_t_fb
                     and not _is_nonprod_fixture_file(rel)
-                    and not NEXT_API_ROUTE_RE.match(rel)
+                    and not (NEXT_API_ROUTE_RE.match(rel) or PAGES_API_ROUTE_RE.match(rel))
                     and not rel_low_fb.endswith((".d.ts", ".generated.ts", ".generated.js", ".generated.mjs", ".generated.cjs"))
                     and "api-route-manifest" not in rel_low_fb
                 )
@@ -4541,6 +4966,13 @@ def _extract_code_graph(
                 client_api_refs[rel].add(cr)
             if rel in ts_parsed and not _is_test_file(rel):
                 rec_s = ts_parsed[rel]
+                surface_routes.extend(_surface_routes(
+                    rel, "node-http", rec_s.get("http_routes", ()), rec_s.get("mcp_tools", ()),
+                ))
+                if rec_s.get("ddl_tables"):
+                    ddl_tables[rel] = rec_s["ddl_tables"]
+                if rec_s.get("duckdb_signal"):
+                    duckdb_sources.add(rel)
                 imp_resolved: dict[str, set[str]] = collections.defaultdict(set)
                 for sp_m, syms_m in (rec_s.get("imp_syms") or {}).items():
                     tgt_m = _resolve_ts_spec(rel, sp_m, files_set, ts_ctx)
@@ -4561,19 +4993,37 @@ def _extract_code_graph(
                 mod_dep_resolved: dict[str, dict[str, set[str]]] = collections.defaultdict(
                     lambda: collections.defaultdict(set)
                 )
+                unresolved_schema_symbols = set()
                 for sp_m, orig_map in (rec_s.get("mod_dep_map") or {}).items():
                     tgt_m = _resolve_ts_spec(rel, sp_m, files_set, ts_ctx)
                     if tgt_m:
                         for orig_k, exp_list in (orig_map or {}).items():
                             mod_dep_resolved[tgt_m][str(orig_k)].update(str(x) for x in (exp_list or []))
+                    elif not _match_cleanroom(sp_m) and re.search(r"(?:^|/)db/.*schema[^/]*$", sp_m, re.I):
+                        # In a sparse workspace the schema path may be missing.
+                        # Keep only symbols actually referenced by a declaration.
+                        unresolved_schema_symbols.update(orig_map)
+                http_deps = {}
+                for url, deps in rec_s.get("http_deps", {}).items():
+                    bindings = collections.defaultdict(set)
+                    for pair in deps["imports"]:
+                        spec, _, symbol = pair.partition("\0")
+                        target = _resolve_ts_spec(rel, spec, files_set, ts_ctx)
+                        if target:
+                            bindings[target].add(symbol)
+                    http_deps[url] = {"sql": deps["sql"], "imports": dict(bindings)}
                 ts_sym_info[rel] = {
+                    "http_deps": http_deps,
                     "imp_syms": dict(imp_resolved),
                     "star_reexports": star_resolved,
                     "named_reexports": dict(named_resolved),
                     "mod_dep_map": {k: dict(v) for k, v in mod_dep_resolved.items()},
+                    "sql_refs": rec_s.get("sql_refs", []),
                     "sql_from_exp": {str(k): set(v) for k, v in (rec_s.get("sql_from_exp") or {}).items()},
                     "sql_rpc_exp": {str(k): set(v) for k, v in (rec_s.get("sql_rpc_exp") or {}).items()},
                     "drizzle_def_syms": set(rec_s.get("drizzle_def_syms") or []),
+                    "sqlite_tables": rec_s.get("sqlite_tables", []),
+                    "unresolved_schema_symbols": sorted(unresolved_schema_symbols),
                     "is_db_bootstrap": bool(rec_s.get("is_db_bootstrap")),
                     "is_ddl_bootstrap": bool(rec_s.get("is_ddl_bootstrap")),
                 }
@@ -4725,6 +5175,9 @@ def _extract_code_graph(
                         exps.append(node.name)
             if exps:
                 exports_map[rel] = exps
+            if (not _is_test_file(rel) and not _is_nonprod_fixture_file(rel)
+                    and ("BaseHTTPRequestHandler" in txt or "@app." in txt or "@router." in txt)):
+                surface_routes.extend(_surface_routes(rel, "python-http", _python_http_routes(tree)))
             cur_pkg = str(Path(rel).parent).replace("\\", "/").replace("/", ".")
             if cur_pkg == ".":
                 cur_pkg = ""
@@ -4753,6 +5206,9 @@ def _extract_code_graph(
                         stgt = py_mod_to_file.get(sub_mod)
                         if stgt and stgt != rel:
                             edges[rel].add(stgt)
+            if ("duckdb" in pending.get(rel, ()) and "duckdb" not in py_mod_to_file
+                    and not _is_test_file(rel) and not _is_nonprod_fixture_file(rel)):
+                duckdb_sources.add(rel)
 
     # 4. Rust extraction
     if rs_files:
@@ -4815,14 +5271,12 @@ def _extract_code_graph(
                     tgt = swift_sym_to_file.get(m.group(1))
                     if tgt and tgt != rel:
                         edges[rel].add(tgt)
-            for m_api in re.finditer(r'"(?:[^"\\]|\\.)*?(/(?:api|v[1-9])/[A-Za-z0-9_.\-\[\]{}:\\()/*]+)(?:[?#][^"]*)?"', clean_s):
-                norm_s = re.sub(r"\\\([^)]+\)", "*", m_api.group(1))
-                norm_s = re.sub(r"\{[^}/]+\}", "*", norm_s).split("?")[0].split("#")[0].rstrip("/")
-                if norm_s and norm_s != "/api" and not re.fullmatch(r"/v[1-9]", norm_s):
-                    if _is_test_file(rel):
-                        test_api_refs[rel].add(norm_s)
-                    elif not _is_nonprod_fixture_file(rel):
-                        client_api_refs[rel].add(norm_s)
+            refs = _swift_route_literals(clean_s)
+            if refs:
+                if _is_test_file(rel):
+                    test_api_refs[rel].update(refs)
+                elif not _is_nonprod_fixture_file(rel):
+                    client_api_refs[rel].update(refs)
 
     # Ensure Python/Rust/Swift edges are counted in runtime_edges too
     for f, tgts in edges.items():
@@ -4866,6 +5320,9 @@ def _extract_code_graph(
         "ts_parser": ts_parser,
         "discovery_errors": discovery_errors,
         "ts_ctx": ts_ctx,
+        "surface_routes": surface_routes,
+        "ddl_tables": ddl_tables,
+        "duckdb_sources": duckdb_sources,
         "ts_sym_info": ts_sym_info,
         "go_symbols": go_symbols,
         "ts_projection": ts_projection,
@@ -5119,6 +5576,91 @@ _EMBEDDED['_40_discovery'] = r'''def _extract_cron_callers(
     return out
 
 
+DUCKDB_SIGNAL_RE = re.compile(r"\b(?:duckdb|read_parquet\s*\(|read_json_auto\s*\(|ASOF\s+JOIN\b)", re.I)
+DUCKDB_DDL_RE = re.compile(
+    r'\bCREATE\s+(?:OR\s+REPLACE\s+)?(TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?'
+    r'(?:(?:"?main"?)\.)?"?([a-z_]\w*)"?\s*(?=AS\b|\()', re.I,
+)
+DUCKDB_REF_RE = re.compile(r'\b(?:FROM|JOIN)\s+(?:main\.)?"?([a-z_]\w*)"?', re.I)
+
+
+def _clean_sql(text: str) -> str:
+    """Ignore comments and literal values while retaining declaration offsets."""
+    return re.sub(r"--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:[^']|'')*'", lambda m: " " * len(m[0]), text, flags=re.S)
+
+
+def _extract_duckdb_tables_and_views(root: Path, files: set[str], cg: dict) -> tuple[dict, dict]:
+    """Collect physical streams and analytical views without running any SQL."""
+    def workspace(path):
+        match = re.match(r"^((?:apps|packages|web|services|libs)/[^/]+)/", path)
+        return match[1] if match else ""
+
+    enabled = {workspace(f) for f in cg["duckdb_sources"]}
+    sqlite = {workspace(f) for f in files if SQLITE_SCHEMA_RE.match(f)}
+    for rel in sorted(f for f in files if f == "package.json" or f.endswith("/package.json"))[:WORKSPACE_PKG_MAX_FILES]:
+        obj = _safe_read_json_rel(root, rel)
+        if isinstance(obj, dict):
+            deps = {name.lower() for field in ("dependencies", "devDependencies")
+                    for name in (obj.get(field) if isinstance(obj.get(field), dict) else {})}
+            if any("duckdb" in name for name in deps):
+                enabled.add(workspace(rel))
+            if deps.intersection({"sqlite3", "better-sqlite3", "@libsql/client"}):
+                sqlite.add(workspace(rel))
+    definitions = []
+    for rel in sorted(f for f in files if f.lower().endswith(".sql") and not _is_test_file(f)
+                      and not _match_cleanroom(f) and not _is_nonprod_fixture_file(f)
+                      and not f.startswith(("supabase/", "api/schema/", "packages/migrate/"))):
+        txt, err = _safe_read_text_rel(root, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
+        if err or not txt:
+            continue
+        clean = _clean_sql(txt)
+        signal = DUCKDB_SIGNAL_RE.search(clean)
+        if signal:
+            enabled.add(workspace(rel))
+        if (SQLITE_MIGRATION_RE.match(rel) and not signal
+                and (workspace(rel) in sqlite or "drizzle" in rel.split("/"))):
+            continue
+        if "create" not in txt.lower():
+            continue
+        for m in DUCKDB_DDL_RE.finditer(clean):
+            end = clean.find(";", m.end())
+            sql = clean[m.end():end if end >= 0 else len(clean)]
+            refs = {f"duckdb.{s.lower()}" for s in DUCKDB_REF_RE.findall(sql)}
+            definitions.append((rel, txt.count("\n", 0, m.start()) + 1, m[1].lower(), m[2].lower(), refs))
+    if not enabled:
+        return {}, {}
+    for rel, items in sorted(cg["ddl_tables"].items()):
+        if SQLITE_SCHEMA_RE.match(rel):
+            continue
+        definitions.extend((rel, line, "table", name.lower(), set()) for name, line in items)
+
+    tables, views, refs = {}, {}, {}
+    for rel, line, kind, name, targets in definitions:
+        if "" not in enabled and workspace(rel) not in enabled:
+            continue
+        key = f"duckdb.{name}"
+        node = {"schema": "duckdb", "name": name, "kind": f"duckdb-{kind}", "dialect": "duckdb",
+                "key": key, "file": rel, "line": line, "created_in": f"{rel}:{line}",
+                "sql_files": [rel], "dropped": False}
+        if kind == "table":
+            tables.setdefault(key, node)
+        else:
+            views[key] = node
+            refs[key] = targets
+    for key, targets in refs.items():
+        views[key]["referenced_tables"] = sorted(targets & tables.keys())
+        views[key]["referenced_views"] = sorted((targets - {key}) & views.keys())
+        for target in views[key]["referenced_tables"]:
+            tables[target].setdefault("referenced_by_views", []).append(key)
+    for rel, info in sorted(cg["ts_sym_info"].items()):
+        for ref in info.get("sql_refs", ()):
+            name = "duckdb." + ref.removeprefix("main.").removeprefix("duckdb.")
+            if name in views:
+                views[name].setdefault("service_files", []).append(rel)
+    return tables, views
+
+
+
 DRIZZLE_SQLITE_TABLE_RE = re.compile(
     r"export\s+const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*sqliteTable\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]"
 )
@@ -5134,27 +5676,25 @@ def _extract_turso_tables(
     mat_set: set[str],
     stacks: list[str],
     routes_items: list[dict],
+    ts_sym_info: dict,
 ) -> tuple[dict[str, dict], dict[str, list[dict]], int, list[str], set[str]]:
     """Extract SQLite/Turso/Drizzle tables (sqliteTable + src/db/migrations/*.sql) and link route callers."""
     has_turso_surface = (
         "nextjs-turso" in stacks
-        or any(f.startswith(("src/db/", "db/")) and "schema" in Path(f).name.lower() for f in mat_set)
-        or any(f.startswith(("src/db/migrations/", "drizzle/")) and f.endswith(".sql") for f in mat_set)
+        or any(SQLITE_SCHEMA_RE.match(f) or SQLITE_MIGRATION_RE.match(f) for f in mat_set)
     )
     if not has_turso_surface:
         return {}, {}, 0, [], set()
 
     tables: dict[str, dict] = {}
-    sym_to_tkey: dict[str, str] = {}
+    sym_to_tkey: dict[tuple[str, str], str] = {}
     tname_to_tkey: dict[str, str] = {}
     trunc_count = 0
     trunc_errors: list[str] = []
 
     schema_files = sorted(
         f for f in mat_set
-        if f.startswith(("src/db/", "db/"))
-        and f.endswith((".ts", ".tsx"))
-        and "schema" in Path(f).name.lower()
+        if SQLITE_SCHEMA_RE.match(f)
         and not _is_test_file(f)
         and not _match_cleanroom(f)
     )
@@ -5164,23 +5704,27 @@ def _extract_turso_tables(
         trunc_errors.append(f"turso schema discovery truncated {n_sc} file(s) (cap={TURSO_SCHEMA_MAX_FILES})")
     turso_skipped_large: set[str] = set()
     for rel in schema_files[:TURSO_SCHEMA_MAX_FILES]:
-        txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
-        if err == "too-large":
-            turso_skipped_large.add(rel)
-            trunc_errors.append(f"turso schema exceeded size cap: {rel}")
-            continue
-        if err or not txt:
-            continue
-        for m in DRIZZLE_SQLITE_TABLE_RE.finditer(txt):
-            sym, tname = m.group(1), m.group(2)
+        if rel in ts_sym_info:
+            declarations = ts_sym_info[rel].get("sqlite_tables", ())
+        else:
+            txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
+            if err == "too-large":
+                turso_skipped_large.add(rel)
+                trunc_errors.append(f"turso schema exceeded size cap: {rel}")
+                continue
+            if err or not txt:
+                continue
+            declarations = [(m[1], m[2], txt.count("\n", 0, m.start()) + 1)
+                            for m in DRIZZLE_SQLITE_TABLE_RE.finditer(_strip_ts_comments_preserve_strings(txt))]
+        for sym, tname, line_no in declarations:
             tkey = f"sqlite.{tname.lower()}"
-            line_no = txt.count("\n", 0, m.start()) + 1
             if tkey not in tables:
                 tables[tkey] = {
                     "key": tkey,
                     "name": tname.lower(),
                     "schema": "sqlite",
                     "dialect": "sqlite",
+                    "kind": "sqlite-table",
                     "symbol": sym,
                     "file": rel,
                     "line": line_no,
@@ -5194,13 +5738,12 @@ def _extract_turso_tables(
                     "triggers": [],
                     "sql_files": [],
                 }
-            sym_to_tkey[sym] = tkey
+            sym_to_tkey[rel, sym] = tkey
             tname_to_tkey[tname.lower()] = tkey
 
     mig_files = sorted(
         f for f in mat_set
-        if f.startswith(("src/db/migrations/", "drizzle/"))
-        and f.lower().endswith(".sql")
+        if SQLITE_MIGRATION_RE.match(f) and not _is_test_file(f)
         and not _match_cleanroom(f)
     )
     if len(mig_files) > TURSO_MIG_MAX_FILES:
@@ -5215,7 +5758,7 @@ def _extract_turso_tables(
             continue
         if err or not txt:
             continue
-        for m in SQLITE_CREATE_TABLE_RE.finditer(txt):
+        for m in SQLITE_CREATE_TABLE_RE.finditer(_clean_sql(txt)):
             tname = m.group(1).lower()
             tkey = f"sqlite.{tname}"
             line_no = txt.count("\n", 0, m.start()) + 1
@@ -5225,6 +5768,7 @@ def _extract_turso_tables(
                     "name": tname,
                     "schema": "sqlite",
                     "dialect": "sqlite",
+                    "kind": "sqlite-table",
                     "symbol": "",
                     "file": rel,
                     "line": line_no,
@@ -5245,44 +5789,65 @@ def _extract_turso_tables(
     if not tables:
         return {}, {}, trunc_count, trunc_errors, turso_skipped_large
 
-    callers_by_key = _turso_route_callers(root_res, mat_set, routes_items, sym_to_tkey, tname_to_tkey)
+    callers_by_key = _turso_route_callers(root_res, mat_set, routes_items, sym_to_tkey, tname_to_tkey, ts_sym_info)
     return tables, callers_by_key, trunc_count, trunc_errors, turso_skipped_large
 
 
 def _turso_route_callers(
     root_res: Path, mat_set: set[str], routes_items: list[dict],
-    sym_to_tkey: dict[str, str], tname_to_tkey: dict[str, str],
+    sym_to_tkey: dict[tuple[str, str], str], tname_to_tkey: dict[str, str], ts_sym_info: dict,
 ) -> dict[str, list[dict]]:
     callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    seen_rf: dict[str, set[str]] = collections.defaultdict(set)
+    unique_symbols = {}
+    for (_, sym), key in sym_to_tkey.items():
+        if unique_symbols.setdefault(sym, key) != key:
+            unique_symbols[sym] = None
     sql_ref_re = re.compile(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?\b", re.IGNORECASE)
     sym_import_re = re.compile(r"import\s*\{([^}]{1,2000})\}\s*from\s*['\"][^'\"]*db/[^'\"]*schema[^'\"]*['\"]")
     for it in routes_items:
         rf = it.get("file", "")
-        if not rf or rf not in mat_set:
-            continue
-        txt, err = _safe_read_text_rel(root_res, rf, max_bytes=256 * 1024)
-        if err or not txt:
+        if not rf or rf not in mat_set or it.get("kind") == "mcp-tool":
             continue
         hit_keys: set[str] = set()
-        for sm in sym_import_re.finditer(txt):
-            for tok in sm.group(1).split(","):
-                name = tok.strip().split(" as ", 1)[0].strip()
-                if name in sym_to_tkey:
-                    hit_keys.add(sym_to_tkey[name])
-        for qm in sql_ref_re.finditer(txt):
-            tn = qm.group(1).lower()
-            if tn in tname_to_tkey:
-                hit_keys.add(tname_to_tkey[tn])
-        if "tbl(" in txt:
-            for tm in re.finditer(r"\btbl\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)", txt):
-                tn = tm.group(1).lower()
+        info = ts_sym_info.get(rf)
+        if info is not None:
+            if it.get("kind") == "http-route":
+                branch = info.get("http_deps", {}).get(it["route"], {})
+                refs, deps = branch.get("sql", ()), branch.get("imports", {})
+            else:
+                refs, deps = info.get("sql_refs", ()), info.get("mod_dep_map", {})
+                for sym in info.get("unresolved_schema_symbols", ()):
+                    if key := unique_symbols.get(sym):
+                        hit_keys.add(key)
+            for ref in refs:
+                name = ref.removeprefix("sqlite.")
+                if name in tname_to_tkey:
+                    hit_keys.add(tname_to_tkey[name])
+            for module, symbols in deps.items():
+                hit_keys.update(sym_to_tkey[module, sym] for sym in symbols if (module, sym) in sym_to_tkey)
+        elif it.get("kind") != "http-route":
+            # Legacy regex-only installations have no TypeScript binding facts.
+            txt, err = _safe_read_text_rel(root_res, rf, max_bytes=256 * 1024)
+            if err or not txt:
+                continue
+            for sm in sym_import_re.finditer(txt):
+                for tok in sm.group(1).split(","):
+                    name = tok.strip().split(" as ", 1)[0].strip()
+                    if key := unique_symbols.get(name):
+                        hit_keys.add(key)
+            for qm in sql_ref_re.finditer(txt):
+                tn = qm.group(1).lower()
                 if tn in tname_to_tkey:
                     hit_keys.add(tname_to_tkey[tn])
-        for cm in re.finditer(r"\bconst\s+[A-Z][A-Z0-9_]*TABLE[A-Z0-9_]*\s*=\s*['\"]([a-z][a-z0-9_]*)['\"]", txt):
-            tn = cm.group(1).lower()
-            if tn in tname_to_tkey:
-                hit_keys.add(tname_to_tkey[tn])
+            if "tbl(" in txt:
+                for tm in re.finditer(r"\btbl\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)", txt):
+                    tn = tm.group(1).lower()
+                    if tn in tname_to_tkey:
+                        hit_keys.add(tname_to_tkey[tn])
+            for cm in re.finditer(r"\bconst\s+[A-Z][A-Z0-9_]*TABLE[A-Z0-9_]*\s*=\s*['\"]([a-z][a-z0-9_]*)['\"]", txt):
+                tn = cm.group(1).lower()
+                if tn in tname_to_tkey:
+                    hit_keys.add(tname_to_tkey[tn])
         if not hit_keys:
             continue
         summary = {
@@ -5295,9 +5860,7 @@ def _turso_route_callers(
             "has_unguarded_method": bool(it.get("has_unguarded_method")),
         }
         for tk in sorted(hit_keys):
-            if rf not in seen_rf[tk]:
-                seen_rf[tk].add(rf)
-                callers_by_key[tk].append(summary)
+            callers_by_key[tk].append(summary)
     return callers_by_key
 
 
@@ -5642,13 +6205,13 @@ def _extract_service_and_go_sql_refs(
         return {}, {}
     ref_index = _build_sql_ref_index(active_sql_tables, active_sql_funcs)
     known_table_names: set[str] = set()
-    sqlite_sym_to_key: dict[str, str] = {}
+    sqlite_sym_to_key: dict[tuple[str, str], str] = {}
     for tk, tv in active_sql_tables.items():
         tname = (tv.get("name") or tk.split(".")[-1]).lower()
         known_table_names.add(tname)
         sym = tv.get("symbol")
         if sym:
-            sqlite_sym_to_key[sym] = tk
+            sqlite_sym_to_key[tv["file"], sym] = tk
     known_rpc_names: set[str] = {_sql_rpc_base_name(rk) for rk in active_sql_funcs}
 
     file_tables: dict[str, set[str]] = collections.defaultdict(set)
@@ -5818,27 +6381,32 @@ def _extract_service_and_go_sql_refs(
                     def_rks, _ = _resolve_sql_rpc_ref(rref, active_sql_funcs, ref_index)
                     for rk in def_rks:
                         file_rpcs[rel].add(rk)
-        if sqlite_sym_to_key and ("/db/schema" in txt or "db/schema" in txt or "drizzle" in txt):
+        if sqlite_sym_to_key and ("db/" in txt or "drizzle" in txt or sym_map.get(rel, {}).get("mod_dep_map")):
             # Exclude schema-definition declarations (`export const x = sqliteTable(...)`) and pure import-only refs
             rel_sinfo = sym_map.get(rel)
-            if rel_sinfo and rel_sinfo.get("is_db_bootstrap"):
-                pass  # Generic DB driver init imports `* as schema` for drizzle(client, { schema }), not table queries
+            if rel_sinfo:
+                if not rel_sinfo.get("is_db_bootstrap"):
+                    for module, deps in rel_sinfo.get("mod_dep_map", {}).items():
+                        for sym in deps:
+                            key = sqlite_sym_to_key.get((module, sym))
+                            if key:
+                                file_tables[rel].add(key)
             else:
-                # Prefer AST mod_dep_map (handles `import { fooItems as items }` aliases and excludes unused imports!)
-                if rel_sinfo and rel_sinfo.get("mod_dep_map"):
-                    for _tgt_m, orig_deps in rel_sinfo["mod_dep_map"].items():
-                        for orig_sym in orig_deps:
-                            tk_hit = sqlite_sym_to_key.get(orig_sym)
-                            if tk_hit:
-                                file_tables[rel].add(tk_hit)
                 # Strip single- and multi-line import statements before regex fallback
                 non_imp_txt = re.sub(r"(?ms)^\s*import\b[^;]*?;", "", txt)
                 non_imp_txt = re.sub(r"(?m)^\s*import\b[^\n]*$", "", non_imp_txt)
-                for sym, tk in sqlite_sym_to_key.items():
+                counts = collections.Counter(sym for _, sym in sqlite_sym_to_key)
+                for (_, sym), tk in sqlite_sym_to_key.items():
+                    if counts[sym] != 1:
+                        continue
                     if sym in non_imp_txt and re.search(rf"\b{re.escape(sym)}\b", non_imp_txt):
                         if not re.search(rf"\b{re.escape(sym)}\s*=\s*(?:sqliteTable|pgTable|mysqlTable)\s*\(", non_imp_txt):
                             file_tables[rel].add(tk)
         rel_sinfo_ddl = sym_map.get(rel)
+        if rel_sinfo_ddl and not rel_sinfo_ddl.get("is_db_bootstrap"):
+            for ref in rel_sinfo_ddl.get("sql_refs", ()):
+                keys, _ = _resolve_sql_table_ref(ref.removeprefix("main."), active_sql_tables, ref_index)
+                file_tables[rel].update(k for k in keys if active_sql_tables[k].get("dialect") in ("sqlite", "duckdb"))
         if known_table_names and not (rel_sinfo_ddl and rel_sinfo_ddl.get("is_db_bootstrap")):
             has_inline_sql = any(kw in txt for kw in ("executeSQL", "SELECT ", "SELECT\n", "INSERT INTO ", "INSERT INTO\n", "UPDATE ", "DELETE FROM ", "tbl("))
             if has_inline_sql:
@@ -5906,8 +6474,8 @@ _EMBEDDED['_40_lineage'] = r'''def _propagate_transitive_sql_callers(
     imported_by: dict[str, list[str]],
     lang_map: dict[str, str],
     file_to_routes: dict[str, list[dict]],
-    direct_table_seen: dict[str, set[str]],
-    direct_rpc_seen: dict[str, set[str]],
+    direct_table_seen: dict[str, set[tuple[str, str]]],
+    direct_rpc_seen: dict[str, set[tuple[str, str]]],
     active_sql_tables: dict[str, dict] | None = None,
     active_sql_funcs: dict[str, dict] | None = None,
     files_set: set[str] | None = None,
@@ -5960,7 +6528,7 @@ _EMBEDDED['_40_lineage'] = r'''def _propagate_transitive_sql_callers(
 
     def _bfs_for_sources(
         sources_by_key: dict[str, set[str]],
-        direct_seen: dict[str, set[str]],
+        direct_seen: dict[str, set[tuple[str, str]]],
         is_rpc: bool = False,
     ) -> tuple[dict[str, list[dict]], dict[str, set[str]]]:
         trans_by_key: dict[str, list[dict]] = collections.defaultdict(list)
@@ -6035,7 +6603,7 @@ _EMBEDDED['_40_lineage'] = r'''def _propagate_transitive_sql_callers(
                 from_map = sinfo.get("sql_from_exp", {})
                 if tqual in from_map:
                     out_syms.update(from_map[tqual])
-                if tsch in ("public", "sqlite") and tname in from_map:
+                if tsch in ("public", "sqlite", "duckdb") and tname in from_map:
                     out_syms.update(from_map[tname])
                 elif not out_syms and tname in from_map:
                     if not any(k2.endswith("." + tname) and k2 != tqual for k2 in from_map):
@@ -6087,6 +6655,11 @@ _EMBEDDED['_40_lineage'] = r'''def _propagate_transitive_sql_callers(
             if not matched_syms:
                 return False, frozenset()
 
+            if cinfo.get("http_deps"):
+                paths = {url for url, branch in cinfo["http_deps"].items()
+                         if (used := branch["imports"].get(cur)) and
+                         (is_wild_active or "*" in used or active_syms.intersection(used))}
+                return bool(paths), frozenset(paths)
             next_syms: set[str] = set()
             if is_star_reexp:
                 # Exact symbol passthrough for `export * from cur` (NO wildcard blowup!)
@@ -6162,9 +6735,13 @@ _EMBEDDED['_40_lineage'] = r'''def _propagate_transitive_sql_callers(
                         rf = rt.get("file", cur)
                         rpath = rt.get("route", "")
                         rk_id = (rf, rpath)
-                        if rf in direct_seen.get(key, set()) or rk_id in emitted_route_keys:
+                        if rk_id in direct_seen.get(key, set()) or rk_id in emitted_route_keys:
                             continue
 
+                        if rt.get("kind") == "mcp-tool":
+                            continue
+                        if rt.get("source") == "node-http" and depth and rpath not in active_syms:
+                            continue
                         if is_go_cur and rt.get("handlers") and h_src:
                             if depth > 0:
                                 imm_pkg = Path(path[-2]).parent.name
@@ -6289,15 +6866,15 @@ _EMBEDDED['_40_lineage'] = r'''def _propagate_transitive_sql_callers(
 
 def _attach_turso_routes(routes_items: list[dict], turso_callers: dict) -> None:
     # Attach direct SQLite/Turso tables back onto matching route items so forward diff-impact sees them
-    rf_to_sqlite_tks: dict[str, set[str]] = collections.defaultdict(set)
+    rf_to_sqlite_tks: dict[tuple[str, str], set[str]] = collections.defaultdict(set)
     for tkey, clist in turso_callers.items():
         for rec_c in clist:
             rf = rec_c.get("file", "")
             if rf:
-                rf_to_sqlite_tks[rf].add(tkey)
+                rf_to_sqlite_tks[rf, rec_c["route"]].add(tkey)
     for it_r in routes_items:
         rf = it_r.get("file", "")
-        extra_tks = rf_to_sqlite_tks.get(rf)
+        extra_tks = rf_to_sqlite_tks.get((rf, it_r["route"]))
         if extra_tks:
             cur_t = list(it_r.get("tables") or [])
             for tk in sorted(extra_tks):
@@ -6310,17 +6887,18 @@ def _route_sql_links(routes_items: list[dict], active_sql_tables: dict, active_s
     """Compute direct route caller summaries, keeping ambiguous refs separate."""
     ref_index = _build_sql_ref_index(active_sql_tables, active_sql_funcs)
     rpc_callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    rpc_seen_files: dict[str, set[str]] = collections.defaultdict(set)
+    rpc_seen_files: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
     rpc_ambig_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    rpc_ambig_seen: dict[str, set[str]] = collections.defaultdict(set)
+    rpc_ambig_seen: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
     table_callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    table_seen_files: dict[str, set[str]] = collections.defaultdict(set)
+    table_seen_files: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
     table_ambig_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    table_ambig_seen: dict[str, set[str]] = collections.defaultdict(set)
+    table_ambig_seen: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
     file_to_route: dict[str, dict] = {}
     for it in routes_items:
         f = it.get("file", "")
         rpath = it.get("route", "")
+        surface = (f, rpath)
         if f:
             file_to_route[f] = it
         summary = {
@@ -6336,27 +6914,27 @@ def _route_sql_links(routes_items: list[dict], active_sql_tables: dict, active_s
         for rpc_name in it.get("rpcs", []):
             def_rks, amb_rks = _resolve_sql_rpc_ref(rpc_name, active_sql_funcs, ref_index)
             for rk in def_rks:
-                if f not in rpc_seen_files[rk]:
-                    rpc_seen_files[rk].add(f)
+                if surface not in rpc_seen_files[rk]:
+                    rpc_seen_files[rk].add(surface)
                     rpc_callers_by_key[rk].append(summary)
             for rk in amb_rks:
                 pending_rpc_ambig.append((rk, rpc_name))
         for rk, rpc_name in pending_rpc_ambig:
-            if f not in rpc_seen_files[rk] and f not in rpc_ambig_seen[rk]:
-                rpc_ambig_seen[rk].add(f)
+            if surface not in rpc_seen_files[rk] and surface not in rpc_ambig_seen[rk]:
+                rpc_ambig_seen[rk].add(surface)
                 rpc_ambig_by_key[rk].append({**summary, "raw_ref": rpc_name})
         pending_tbl_ambig: list[tuple[str, str]] = []
         for tbl_name in it.get("tables", []):
             def_tks, amb_tks = _resolve_sql_table_ref(tbl_name, active_sql_tables, ref_index)
             for tk in def_tks:
-                if f not in table_seen_files[tk]:
-                    table_seen_files[tk].add(f)
+                if surface not in table_seen_files[tk]:
+                    table_seen_files[tk].add(surface)
                     table_callers_by_key[tk].append(summary)
             for tk in amb_tks:
                 pending_tbl_ambig.append((tk, tbl_name))
         for tk, tbl_name in pending_tbl_ambig:
-            if f not in table_seen_files[tk] and f not in table_ambig_seen[tk]:
-                table_ambig_seen[tk].add(f)
+            if surface not in table_seen_files[tk] and surface not in table_ambig_seen[tk]:
+                table_ambig_seen[tk].add(surface)
                 table_ambig_by_key[tk].append({**summary, "raw_ref": tbl_name})
 
     # Build multi-route index per file (Go handler files often serve multiple OpenAPI routes!)
@@ -6511,6 +7089,7 @@ def _sql_lineage(
     }
     sql_tables_out: dict[str, dict] = {
         tkey: {
+            "kind": "sql-table",
             **rec,
             "route_callers": table_callers_by_key.get(tkey, []),
             **(
@@ -6563,7 +7142,7 @@ def _attach_client_lineage(routes_items: list[dict], client_api_refs: dict, cron
 
     exact_static_routes: set[str] = set()
     for it_s in routes_items:
-        if it_s.get("kind") != "api-route":
+        if it_s.get("kind") not in HTTP_ROUTE_KINDS:
             continue
         rp_s = str(it_s.get("route") or "").split("?")[0].split("#")[0].rstrip("/")
         if rp_s and "[" not in rp_s and "{" not in rp_s and ":" not in rp_s:
@@ -6573,7 +7152,7 @@ def _attach_client_lineage(routes_items: list[dict], client_api_refs: dict, cron
     cron_linked_routes_cnt = 0
     top_half_edge_cnt = 0
     for it in routes_items:
-        if it.get("kind") != "api-route":
+        if it.get("kind") not in HTTP_ROUTE_KINDS:
             continue
         rpath = str(it.get("route") or "")
         if not rpath:
@@ -6626,6 +7205,16 @@ def _attach_client_lineage(routes_items: list[dict], client_api_refs: dict, cron
             cron_linked_routes_cnt += 1
             top_half_edge_cnt += len(matched_crons)
 
+    # Standalone mobile repositories may have no local server. Keep concrete
+    # Swift call paths even when no local route can supply a canonical URL.
+    for client, refs in client_api_refs.items():
+        if not client.endswith(".swift"):
+            continue
+        matched = file_calls_routes.get(client, ())
+        external = {ref for ref in refs if "*" not in ref and
+                    not any(_route_matches_client_ref(route, ref) for route in matched)}
+        if external:
+            file_calls_routes[client].update(external)
     return file_calls_routes, ui_linked_routes_cnt, cron_linked_routes_cnt, top_half_edge_cnt
 
 
@@ -6685,7 +7274,7 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
         incomplete = True
         errors.extend(cg["discovery_errors"])
 
-    # Pull full route-auth-map v4 items for ALL Next.js / route / server-action repos
+    # Pull full route-auth-map items for ALL Next.js / route / server-action repos
     routes_items: list[dict] = []
     ram = _find_sibling_tool("route-auth-map")
     needs_ram = (
@@ -6796,6 +7385,8 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
             existing_rpaths = {r.get("route") for r in routes_items}
             routes_items.extend(gr for gr in go_routes if gr.get("route") not in existing_rpaths)
 
+    routes_items.extend(cg["surface_routes"])
+
     route_tested_by: dict[str, set[str]] = collections.defaultdict(set)
     for tfile, refs in cg["test_api_refs"].items():
         for ar in refs:
@@ -6803,8 +7394,12 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
 
     active_sql_funcs = {k: v for k, v in sorted(sql_dump.get("functions", {}).items()) if not v.get("dropped")}
     active_sql_tables = {k: v for k, v in sorted(sql_dump.get("tables", {}).items()) if not v.get("dropped")}
+    duck_tables, duck_views = _extract_duckdb_tables_and_views(root_res, set(materialized_files), cg)
+    # A DuckDB project can also name its SQL directory db/. Attribute a
+    # physical DDL source to one dialect only.
+    duck_sql = {node["file"] for node in duck_tables.values() if node["file"].endswith(".sql")}
     turso_tables, turso_callers, turso_trunc, turso_errors, turso_skipped_large = _extract_turso_tables(
-        root_res, files, set(materialized_files), stacks, routes_items
+        root_res, files, set(materialized_files) - duck_sql, stacks, routes_items, cg["ts_sym_info"]
     )
     if turso_trunc > 0 or turso_errors or turso_skipped_large:
         incomplete = True
@@ -6812,6 +7407,7 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
     for tkey, trec in turso_tables.items():
         if tkey not in active_sql_tables:
             active_sql_tables[tkey] = trec
+    active_sql_tables.update(duck_tables)
     _attach_turso_routes(routes_items, turso_callers)
     file_to_route, file_to_routes_multi, table_seen_files, rpc_seen_files, direct = _route_sql_links(
         routes_items, active_sql_tables, active_sql_funcs,
@@ -6832,6 +7428,13 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
         next_route_files,
         ts_sym_info=cg.get("ts_sym_info"),
     )
+    # Stream definitions and queries can share a file. The ordinary service
+    # scan omits schema bootstrap files, so use the AST's actual SQL reads here.
+    for rel, symbols in cg["ts_sym_info"].items():
+        for ref in symbols.get("sql_refs", ()):
+            key = "duckdb." + ref.removeprefix("main.").removeprefix("duckdb.")
+            if key in duck_tables:
+                svc_file_tables.setdefault(rel, set()).add(key)
     trans_tbl_callers, trans_rpc_callers, route_trans_tbl, route_trans_rpc = _propagate_transitive_sql_callers(
         root_res,
         svc_file_tables,
@@ -6881,7 +7484,7 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
         if _match_cleanroom(rel):
             continue
         kind = _classify_file_kind(rel)
-        if rel not in cg["lang"] and rel not in file_to_route and rel not in file_to_routes_multi and kind not in ("sql-migration", "workflow", "api-route"):
+        if rel not in cg["lang"] and rel not in file_to_route and rel not in file_to_routes_multi and kind not in HTTP_ROUTE_KINDS and kind not in ("sql-migration", "workflow"):
             continue
         tlist = set(cg["tested_by"].get(rel, []))
         rinfo = file_to_route.get(rel)
@@ -6909,6 +7512,7 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
         for vk, vrec in sorted((sql_dump.get("views") or {}).items())
         if isinstance(vrec, dict)
     }
+    sql_views_out.update(duck_views)
     sql_tables_out, sql_rpcs_out = _sql_lineage(
         active_sql_tables, active_sql_funcs, direct, trans_tbl_callers, trans_rpc_callers,
         svc_files_by_table, svc_files_by_rpc,
@@ -6931,7 +7535,10 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
             "skipped_large_files": len(set(cg.get("skipped_large_paths", [])) | turso_skipped_large),
             "skipped_large_paths": sorted(set(cg.get("skipped_large_paths", [])) | turso_skipped_large)[:25],
             "ts_parser": cg.get("ts_parser", "none"),
-            "api_routes": sum(1 for r in routes_items if r.get("kind") == "api-route"),
+            "api_routes": sum(1 for r in routes_items if r.get("kind") in HTTP_ROUTE_KINDS),
+            "pages_api_routes": sum(1 for r in routes_items if r.get("kind") == "pages-api-route"),
+            "http_routes": sum(1 for r in routes_items if r.get("kind") == "http-route"),
+            "mcp_tools": sum(1 for r in routes_items if r.get("kind") == "mcp-tool"),
             "server_actions": sum(1 for r in routes_items if r.get("kind") == "server-action"),
             "ui_linked_routes": ui_linked_routes_cnt,
             "cron_linked_routes": cron_linked_routes_cnt,
@@ -7021,7 +7628,7 @@ def _invalidates_graph(path: str) -> bool:
         or path.startswith((*DISCOVERY_ROOTS, "api/openapi/"))
         or fnmatch.fnmatchcase(name, "tsconfig*.json") or path.lower().endswith((".sql", ".d.ts"))
         or _is_generated_type_file(path)
-        or (path.startswith(("src/db/", "db/")) and "schema" in name.lower())
+        or SQLITE_SCHEMA_RE.match(path)
         or (path.endswith(".go") and not path.endswith("_test.go") and ("httpapi/" in path or name in ("router.go", "routes.go")))
         or (path.startswith("requirements") and path.endswith(".txt"))
         or any(_prune_dir(part) for part in path.split("/")[:-1])
@@ -7115,19 +7722,24 @@ def _overlay_reparse_set(
     if any(row.get("file") in delta for row in graph["nodes"]["sql_tables"].values()):
         return None
     candidates = files | deleted if deleted else files
-    if any(path in facts["use_server"] or NEXT_API_ROUTE_RE.match(path)
+    if any(path in facts["use_server"] or NEXT_API_ROUTE_RE.match(path) or PAGES_API_ROUTE_RE.match(path)
            or _module_shadow(path, candidates) for path in added | deleted):
         return None
     if graph.get("design_catalog") and any(p.startswith("pieces/") for p in added | deleted):
         return None
     membership_changes = added | deleted
     for r in graph["nodes"]["routes"]:
-        if r.get("source") in ("go-chi", "openapi"):
+        if r.get("source") in ("go-chi", "openapi") or r.get("kind") in ("http-route", "mcp-tool"):
             if r["file"] in delta or delta.intersection(r.get("handler_files") or ()):
                 return None
         elif r["file"] in membership_changes:
             return None
 
+    if (any(p.endswith((*ROUTE_CODE_EXTS, ".py")) for p in delta)
+            and any(t.get("dialect") == "duckdb" for t in (
+                *graph["nodes"]["sql_tables"].values(), *graph["nodes"].get("sql_views", {}).values()
+            ))):
+        return None
     reparse = added | modified
     for path in deleted:
         nd = nodes.get(path, {})
@@ -7177,10 +7789,11 @@ def _overlay_reparse_set(
 
 
 def _refresh_routes(
-    root: Path, graph: dict, touched: set[str], files: set[str], use_server: set[str],
+    root: Path, graph: dict, touched: set[str], files: set[str], use_server: set[str], ts_symbols: dict,
 ) -> set[str] | None:
     routes = graph["nodes"]["routes"]
-    next_routes = {r["file"]: r for r in routes if r.get("source") not in ("go-chi", "openapi")}
+    next_routes = {r["file"]: r for r in routes
+                   if r.get("source") not in ("go-chi", "openapi") and r.get("kind") not in ("http-route", "mcp-tool")}
     # An older CI graph can report a directive without a corresponding route.
     # The bounded analyzer can refresh existing routes only.
     if not use_server.issubset(next_routes):
@@ -7231,11 +7844,13 @@ def _refresh_routes(
     if sqlite:
         _load_section("_40_discovery")
         _load_section("_40_lineage")
-        syms = {t["symbol"]: k for k, t in sqlite.items() if t.get("symbol")}
+        syms = {(t["file"], t["symbol"]): k for k, t in sqlite.items() if t.get("symbol")}
         names = {t["name"]: k for k, t in sqlite.items()}
-        _attach_turso_routes(reply["items"], _turso_route_callers(root, files, reply["items"], syms, names))
+        symbols = {**graph["analysis"].get("ts_symbols", {}), **ts_symbols}
+        callers = _turso_route_callers(root, files, reply["items"], syms, names, symbols)
+        _attach_turso_routes(reply["items"], callers)
     for i, route in enumerate(routes):
-        if route["file"] in actual:
+        if route["file"] in actual and route["kind"] == actual[route["file"]]["kind"]:
             routes[i] = actual[route["file"]]
     return selected
 
@@ -7388,7 +8003,7 @@ def _patch_sql(
     if not candidates and not refreshed:
         return True
     _load_section("_40_services")
-    skip = {r["file"] for r in routes if r.get("source") not in ("go-chi", "openapi")}
+    skip = {r["file"] for r in routes if r.get("source") not in ("go-chi", "openapi") and r.get("kind") not in ("http-route", "mcp-tool")}
     services = _extract_service_and_go_sql_refs(
         root, candidates & files, cg["lang"], tables, rpcs, skip, ts_sym_info=cg["ts_sym_info"],
     )
@@ -7489,6 +8104,9 @@ def _apply_incremental_overlay(
         facts = graph["analysis"]
         prior = graph["nodes"]["files"] if stats["ts_parser"] == "typescript-ast" and not added and not deleted else None
         cg = _extract_code_graph(root, files, files, only=reparse, previous=facts, prior_nodes=prior)
+        # New server entry points and DDL can change the catalog globally.
+        if cg["surface_routes"] or cg["ddl_tables"] or cg["duckdb_sources"]:
+            return False
         if cg["truncated_files"] or cg["skipped_large_files"] or cg["discovery_errors"]:
             return False
         if cg["ts_parser"] != "none":
@@ -7503,7 +8121,7 @@ def _apply_incremental_overlay(
         if set(facts["use_server"]).intersection(touched) != directives:
             return False
 
-        refreshed = _refresh_routes(root, graph, touched, files, directives)
+        refreshed = _refresh_routes(root, graph, touched, files, directives, cg["ts_sym_info"])
         if refreshed is None:
             return False
         old_edges = {p: graph["nodes"]["files"].get(p, {}) for p in touched}
@@ -7589,7 +8207,7 @@ except ImportError:  # Python builds without _sqlite3 can still run every comman
     sqlite3 = None
 
 
-SQLITE_IDX_SCHEMA_VERSION = 1
+SQLITE_IDX_SCHEMA_VERSION = 2
 SQLITE_CACHE_MAX_FILES = 16
 SQLITE_CACHE_MAX_BYTES = 128 * 1024 * 1024
 SQLITE_CACHE_TTL_S = 14 * 86400
@@ -7683,6 +8301,9 @@ def _populate_index(db, key: str, fp: str, graph: dict, live_stamp: str) -> None
     nodes = graph["nodes"]
     db.executescript(_INDEX_SCHEMA)
     db.execute(f"PRAGMA user_version={SQLITE_IDX_SCHEMA_VERSION}")
+    if nodes.get("sql_views"):
+        db.execute("CREATE TABLE sql_views (key TEXT PRIMARY KEY, name TEXT, data TEXT NOT NULL) WITHOUT ROWID")
+        db.execute("CREATE INDEX view_name ON sql_views(name)")
     db.execute("BEGIN")
     # Keep the query header small. Unbounded file, route and object maps live in
     # individually addressable rows. Neither source bodies nor overlay facts are copied.
@@ -7691,6 +8312,7 @@ def _populate_index(db, key: str, fp: str, graph: dict, live_stamp: str) -> None
         "schema_version": str(SQLITE_IDX_SCHEMA_VERSION), "tool_version": VERSION,
         "cache_version": str(LIVE_CACHE_VERSION), "key": key, "fingerprint": fp,
         "ci_sha": graph.get("hydrated_sha", ""), "live_stamp": live_stamp,
+        "has_views": "1" if nodes.get("sql_views") else "0",
         "graph_json": _index_json(header),
         "health_json": _index_json(_compute_repo_health(graph)),
         "risk_rank_top200_json": _index_json(_compute_risk_rank(graph, top_n=200)),
@@ -7715,8 +8337,8 @@ def _populate_index(db, key: str, fp: str, graph: dict, live_stamp: str) -> None
         refs = {(_sql_rpc_base_name(r), "rpc", i) for r in route.get("rpcs", ())}
         refs.update((r.strip().lower().rsplit(".", 1)[-1], "table", i) for r in route.get("tables", ()))
         db.executemany("INSERT INTO route_sql_refs VALUES (?,?,?)", refs)
-    for kind in ("sql_tables", "sql_rpcs"):
-        for obj_key, obj in nodes[kind].items():
+    for kind in ("sql_tables", "sql_rpcs", "sql_views"):
+        for obj_key, obj in nodes.get(kind, {}).items():
             name = _sql_rpc_base_name(obj_key) if kind == "sql_rpcs" else obj_key.lower().rsplit(".", 1)[-1]
             db.execute(f"INSERT INTO {kind} VALUES (?,?,?)", (obj_key, name, _index_json(obj)))
             files = {obj.get("file"), *(obj.get("sql_files") or ())}
@@ -7792,7 +8414,7 @@ class _IndexedRecords(Mapping):
     """A lazy file or SQL-object map with query-local row reuse."""
 
     def __init__(self, db, table: str):
-        if table not in ("files", "sql_tables", "sql_rpcs"):
+        if table not in ("files", "sql_tables", "sql_rpcs", "sql_views"):
             raise ValueError("unexpected object table")
         self.db = db
         self.table = table
@@ -7907,6 +8529,8 @@ def _indexed_graph(db, key: str, fp: str, cmd: str, head_sha: str | None, live_s
         if graph["_risk"]["repo"] != graph["repo"] or not isinstance(graph["_risk"]["top"], list):
             raise ValueError("invalid rank")
     graph["nodes"] = {table: _IndexedRecords(db, table) for table in ("files", "sql_tables", "sql_rpcs")}
+    if meta["has_views"] == "1":
+        graph["nodes"]["sql_views"] = _IndexedRecords(db, "sql_views")
     graph["nodes"]["routes"] = _IndexedRoutes(db)
     return graph
 
@@ -8098,6 +8722,7 @@ _EMBEDDED['_70_lookup'] = r'''def _query_slice(graph: dict, target: str, hops: i
     matched_routes: list[dict] = []
     direct_rpcs: dict[str, dict] = {}
     direct_tables: dict[str, dict] = {}
+    direct_views: dict[str, dict] = {}
     if q_norm in files_map:
         matched_files = [q_norm]
     else:
@@ -8124,12 +8749,23 @@ _EMBEDDED['_70_lookup'] = r'''def _query_slice(graph: dict, target: str, hops: i
                         cf = rc.get("file")
                         if cf and cf not in matched_files:
                             matched_files.append(cf)
-        if not matched_files and not direct_rpcs and not direct_tables:
+                views = graph["nodes"].get("sql_views", {})
+                for vk in _match_sql_tables_query(views, q):
+                    direct_views[vk] = views[vk]
+                    for caller in views[vk].get("service_files", ()):
+                        if caller not in matched_files:
+                            matched_files.append(caller)
+        if not matched_files and not direct_rpcs and not direct_tables and not direct_views:
             if isinstance(files_map, _IndexedRecords):
                 matched_files = files_map.matching_paths(q_norm)
             else:
                 matched_files = sorted(f for f in files_map if q_norm in f)[:10]
 
+    # Preserve the exact URL/tool selection before expanding a file into all of its routes.
+    requested_routes = {
+        (r["file"], r["route"]) for r in matched_routes
+        if r.get("file") and r.get("route") in (q, "/" + q_norm.lstrip("/"))
+    }
     if not matched_routes:
         routes_by_file: dict[str, list[dict]] = collections.defaultdict(list)
         candidates = routes.for_files(matched_files) if isinstance(routes, _IndexedRoutes) else routes
@@ -8209,9 +8845,11 @@ _EMBEDDED['_70_lookup'] = r'''def _query_slice(graph: dict, target: str, hops: i
     if mf_set:
         for mf in matched_files:
             nd = files_map.get(mf, {})
-            # When slicing a specific Go route URL in a multi-handler router file, avoid leaking
-            # file-wide SQL from unrelated sibling handlers (the route's own transitive_tables/rpcs are authoritative).
-            if matched_routes and nd.get("lang") == "go" and q_norm != mf:
+            # A dispatcher can serve unrelated handlers. Its file-wide SQL is
+            # only useful for a file query, not for an individual route or tool.
+            if requested_routes and (nd.get("lang") == "go" or any(
+                r.get("file") == mf and r.get("kind") in ("http-route", "mcp-tool") for r in matched_routes
+            )):
                 continue
             for tk in nd.get("sql_tables", []):
                 if tk in sql_tables and tk not in tables_seen:
@@ -8226,7 +8864,9 @@ _EMBEDDED['_70_lookup'] = r'''def _query_slice(graph: dict, target: str, hops: i
             candidates = sql_tables.items()
         for tk, tv in candidates:
             if tv.get("dialect") == "sqlite" and tk not in tables_seen:
-                if any(rc.get("file") in mf_set for rc in tv.get("route_callers", [])):
+                if any(rc.get("file") in mf_set and (
+                    not requested_routes or (rc.get("file"), rc.get("route")) in requested_routes
+                ) for rc in tv.get("route_callers", [])):
                     tables_seen[tk] = tv
 
     ui_callers_s: set[str] = set()
@@ -8244,7 +8884,8 @@ _EMBEDDED['_70_lookup'] = r'''def _query_slice(graph: dict, target: str, hops: i
         calls_routes_s.update((files_map.get(mf) or {}).get("calls_routes") or [])
 
     return {
-        "ok": bool(matched_files or matched_routes or rpcs_seen or tables_seen),
+        "ok": bool(matched_files or matched_routes or rpcs_seen or tables_seen or direct_views),
+        **({"views": direct_views} if direct_views else {}),
         "incomplete": bool(graph.get("incomplete")),
         "repo": graph["repo"],
         "query": target,
@@ -8279,6 +8920,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     sql_tables = graph["nodes"]["sql_tables"]
 
     matched_tables: dict[str, dict] = {}
+    matched_views: dict[str, dict] = {}
     matched_rpcs: dict[str, dict] = {}
     has_sig_q = "(" in q_low
     has_schema_q = (not is_file_q) and ("." in (q_low.split("(", 1)[0] if has_sig_q else q_low))
@@ -8289,6 +8931,9 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         if not has_sig_q:
             for tk in _match_sql_tables_query(sql_tables, q, ref_index):
                 matched_tables[tk] = sql_tables[tk]
+            views = graph["nodes"].get("sql_views", {})
+            for vk in _match_sql_tables_query(views, q):
+                matched_views[vk] = views[vk]
         for rk, rv in _match_sql_rpcs(sql_rpcs, q, ref_index):
             matched_rpcs[rk] = rv
 
@@ -8297,8 +8942,8 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     impacted_routes: list[dict] = []
     impacted_actions: list[dict] = []
     ambiguous_routes: list[dict] = []
-    seen_rf: set[str] = set()
-    seen_ambig_rf: set[str] = set()
+    seen_rf: set[tuple[str, str]] = set()
+    seen_ambig_rf: set[tuple[str, str]] = set()
     candidates = routes.blast(q_low, q_rel.lower(), q_short) if isinstance(routes, _IndexedRoutes) else routes
     for it in candidates:
         r_rpcs_raw = {x.lower() for x in it.get("rpcs", [])}
@@ -8347,33 +8992,34 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         )
         rec = {
             "route": it.get("route"),
+            **({"kind": it["kind"]} if it.get("kind") in SURFACE_ROUTE_KINDS else {}),
             "file": it.get("file"),
             "methods": it.get("methods", []),
             "auth_class": it.get("auth_class"),
             "uses_service_role": bool(it.get("uses_service_role")),
             "has_unguarded_method": bool(it.get("has_unguarded_method")),
         }
-        if hit and it.get("file") not in seen_rf:
-            seen_rf.add(it.get("file", ""))
+        if hit and (rec["file"], rec["route"]) not in seen_rf:
+            seen_rf.add((rec["file"], rec["route"]))
             if it.get("kind") == "server-action":
                 impacted_actions.append(rec)
             else:
                 impacted_routes.append(rec)
-        elif ambig_hit and it.get("file") not in seen_ambig_rf:
-            seen_ambig_rf.add(it.get("file", ""))
+        elif ambig_hit and (rec["file"], rec["route"]) not in seen_ambig_rf:
+            seen_ambig_rf.add((rec["file"], rec["route"]))
             ambiguous_routes.append(rec)
 
     service_files_set: set[str] = set()
     transitive_routes: list[dict] = []
     via_rpc_routes: list[dict] = []
     seen_trans_rf: set[tuple[str, str]] = set()
-    for obj in list(matched_tables.values()) + list(matched_rpcs.values()):
+    for obj in list(matched_tables.values()) + list(matched_rpcs.values()) + list(matched_views.values()):
         for sf in obj.get("service_files", []):
             service_files_set.add(sf)
         for rc in obj.get("route_callers", []):
             rf = rc.get("file", "")
-            if rf and rf not in seen_rf:
-                seen_rf.add(rf)
+            if rf and (rf, rc.get("route")) not in seen_rf:
+                seen_rf.add((rf, rc.get("route")))
                 rec = {
                     "route": rc.get("route"),
                     "file": rf,
@@ -8389,7 +9035,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         for trc in obj.get("transitive_route_callers", []):
             rf = trc.get("file", "")
             rurl = trc.get("route", "")
-            if rf in seen_rf or (rf, rurl) in seen_trans_rf:
+            if (rf, rurl) in seen_rf or (rf, rurl) in seen_trans_rf:
                 continue
             seen_trans_rf.add((rf, rurl))
             rec = {
@@ -8409,7 +9055,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         for vrc in obj.get("rpc_route_callers", []):
             rf = vrc.get("file", "")
             rurl = vrc.get("route", "")
-            if rf in seen_rf or (rf, rurl) in seen_trans_rf:
+            if (rf, rurl) in seen_rf or (rf, rurl) in seen_trans_rf:
                 continue
             seen_trans_rf.add((rf, rurl))
             rec = {
@@ -8429,7 +9075,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
                 impacted_routes.append(rec)
 
     seed_files: set[str] = (
-        set(seen_rf)
+        {f for f, _ in seen_rf}
         | service_files_set
         | {t["file"] for t in transitive_routes if t.get("file")}
         | {t["file"] for t in via_rpc_routes if t.get("file")}
@@ -8455,7 +9101,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         docs.update(nd.get("governing_docs", []))
 
     mig_set: set[str] = set()
-    for v in list(matched_tables.values()) + list(matched_rpcs.values()):
+    for v in list(matched_tables.values()) + list(matched_rpcs.values()) + list(matched_views.values()):
         if v.get("file"):
             mig_set.add(v["file"])
         for sf in v.get("sql_files") or []:
@@ -8478,9 +9124,10 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     if isinstance(routes, _IndexedRoutes):
         routes = routes.for_files(f for f, _ in route_keys if f)
     linked = [r for r in routes if (r.get("file"), r.get("route")) in route_keys]
-    found = bool(matched_tables or matched_rpcs or impacted_routes or impacted_actions or (q_rel in files_map))
+    found = bool(matched_tables or matched_views or matched_rpcs or impacted_routes or impacted_actions or (q_rel in files_map))
     return {
         "ok": found,
+        **({"views": matched_views} if matched_views else {}),
         "incomplete": bool(graph.get("incomplete")),
         "repo": graph["repo"],
         "query": query,
@@ -8802,6 +9449,7 @@ def _query_diff_impact(
         seen_rt.add(key)
         rec = {
             "route": rt.get("route"),
+            **({"kind": rt["kind"]} if rt.get("kind") in SURFACE_ROUTE_KINDS else {}),
             "file": rt.get("file"),
             "methods": rt.get("methods", []),
             "auth_class": rt.get("auth_class"),
@@ -8810,7 +9458,7 @@ def _query_diff_impact(
         }
         if rec["uses_service_role"]:
             risk_flags.add("service_role_route")
-        if rec["auth_class"] == "public-or-unclassified":
+        if rec["auth_class"] == "public-or-unclassified" and rt.get("kind") != "mcp-tool":
             risk_flags.add("unclassified_route")
         if rec["has_unguarded_method"]:
             risk_flags.add("unguarded_method_route")
@@ -9101,7 +9749,7 @@ _EMBEDDED['_70_health'] = r'''def _compute_repo_health(graph: dict) -> dict:
         ac = str(rt.get("auth_class") or "public-or-unclassified")
         auth_dist[ac] = auth_dist.get(ac, 0) + 1
         rf = str(rt.get("file") or "")
-        if ac == "public-or-unclassified":
+        if ac == "public-or-unclassified" and rt.get("kind") != "mcp-tool":
             unclassified_routes.append({"route": rt.get("route"), "file": rf, "methods": rt.get("methods", [])})
         if rt.get("has_unguarded_method"):
             partial_unguarded_routes.append({
@@ -9109,7 +9757,7 @@ _EMBEDDED['_70_health'] = r'''def _compute_repo_health(graph: dict) -> dict:
                 "file": rf,
                 "unguarded_methods": rt.get("unguarded_methods", []),
             })
-        if rt.get("kind") == "api-route" and rf and not (files.get(rf, {}).get("tested_by") or []):
+        if rt.get("kind") in HTTP_ROUTE_KINDS and rf and not (files.get(rf, {}).get("tested_by") or []):
             untested_routes.append(rf)
 
     total_routes = len(routes)
@@ -9123,7 +9771,7 @@ _EMBEDDED['_70_health'] = r'''def _compute_repo_health(graph: dict) -> dict:
         if h.get("file") and not (files.get(h["file"], {}).get("tested_by") or [])
     ]
 
-    api_route_count = sum(1 for rt in routes if rt.get("kind") == "api-route")
+    api_route_count = sum(1 for rt in routes if rt.get("kind") in HTTP_ROUTE_KINDS)
     tested_files = sum(1 for fv in files.values() if fv.get("tested_by"))
     gov_files = sum(1 for fv in files.values() if fv.get("governing_docs"))
     gov_pct = round(gov_files * 100.0 / len(files), 1) if files else 100.0
@@ -9226,12 +9874,12 @@ _EMBEDDED['_70_health'] = r'''def _compute_repo_health(graph: dict) -> dict:
         },
         "top_half": {
             "total_routes": api_route_count,
-            "ui_linked_routes": sum(1 for rt in routes if rt.get("kind") == "api-route" and rt.get("ui_callers")),
-            "cron_linked_routes": sum(1 for rt in routes if rt.get("kind") == "api-route" and rt.get("cron_callers")),
-            "linked_routes": sum(1 for rt in routes if rt.get("kind") == "api-route" and (rt.get("ui_callers") or rt.get("cron_callers"))),
+            "ui_linked_routes": sum(1 for rt in routes if rt.get("kind") in HTTP_ROUTE_KINDS and rt.get("ui_callers")),
+            "cron_linked_routes": sum(1 for rt in routes if rt.get("kind") in HTTP_ROUTE_KINDS and rt.get("cron_callers")),
+            "linked_routes": sum(1 for rt in routes if rt.get("kind") in HTTP_ROUTE_KINDS and (rt.get("ui_callers") or rt.get("cron_callers"))),
             "linked_pct": round(
                 100.0
-                * sum(1 for rt in routes if rt.get("kind") == "api-route" and (rt.get("ui_callers") or rt.get("cron_callers")))
+                * sum(1 for rt in routes if rt.get("kind") in HTTP_ROUTE_KINDS and (rt.get("ui_callers") or rt.get("cron_callers")))
                 / api_route_count,
                 1,
             )
@@ -9606,6 +10254,7 @@ def _build_pack(
     """Build a single deterministic, token-budgeted context packet with protected labels & full top-to-bottom lineage."""
     nodes_g = graph.get("nodes") or {}
     g_tables = nodes_g.get("sql_tables") or {}
+    g_views = nodes_g.get("sql_views") or {}
     g_rpcs = nodes_g.get("sql_rpcs") or {}
     g_routes = nodes_g.get("routes") or []
     routes_by_url: dict[str, list[dict]] = collections.defaultdict(list)
@@ -9619,6 +10268,7 @@ def _build_pack(
     all_routes: list[dict] = []
     seen_rt_k: set[tuple[str, str]] = set()
     all_tables: dict[str, dict] = {}
+    all_views: set[str] = set()
     all_rpcs: dict[str, dict] = {}
     all_ui: set[str] = set()
     all_crons: dict[tuple[str, str, str], dict] = {}
@@ -9720,6 +10370,8 @@ def _build_pack(
             all_crons[(str(cc.get("path", "")), str(cc.get("source", "")), str(cc.get("schedule", "")))] = cc
         for tk, tv in {**(sl.get("tables") or {}), **(br.get("tables") or {})}.items():
             _absorb_table(tk, tv if isinstance(tv, dict) else None)
+        all_views.update(sl.get("views") or {})
+        all_views.update(br.get("views") or {})
         for rk, rv in {**(sl.get("rpcs") or {}), **(br.get("rpcs") or {})}.items():
             _absorb_rpc(rk, rv if isinstance(rv, dict) else None)
         all_docs.update(sl.get("governing_docs") or [])
@@ -9727,6 +10379,18 @@ def _build_pack(
         all_tests.update(sl.get("tests") or [])
         all_tests.update(br.get("tests") or [])
         sections.append({"target": t, "slice": sl, "blast_radius": br})
+
+    # Views can read other views. Keep the same depth bound as RPC lineage.
+    pending_views = collections.deque((vk, 0) for vk in sorted(all_views))
+    while pending_views:
+        vk, depth = pending_views.popleft()
+        view = g_views.get(vk, {})
+        for tk in view.get("referenced_tables", ()):
+            _absorb_table(tk)
+        for other in view.get("referenced_views", ()):
+            if depth < 6 and other not in all_views and other in g_views:
+                all_views.add(other)
+                pending_views.append((other, depth + 1))
 
     # Forward SQL-to-SQL closure: expand impacted RPCs -> callee RPCs -> referenced tables
     seen_pr: set[str] = set(all_rpcs.keys())
@@ -9767,6 +10431,7 @@ def _build_pack(
         "cron_callers": sorted_crons[:20],
         "routes": all_routes[:40],
         "tables": sorted(all_tables.keys())[:40],
+        **({"views": sorted(all_views)[:40]} if all_views else {}),
         "rpcs": sorted(all_rpcs.keys())[:40],
         "governing_docs": sorted(all_docs)[:20],
         "affected_test_count": total_tests_cnt,
@@ -9800,6 +10465,9 @@ def _build_pack(
             sr = " `service_role`" if r.get("uses_service_role") else ""
             ug = " `UNGUARDED`" if r.get("has_unguarded_method") else ""
             lines.append(f"- `{r.get('route')}` [{r.get('auth_class')}]{sr}{ug} — `{r.get('file')}`")
+    if all_views:
+        lines.append("\n## SQL Views")
+        lines.extend(f"- `{vk}`" for vk in sorted(all_views)[:15])
     if all_tables:
         lines.append("\n## SQL Tables")
         for tk in sorted(all_tables)[:15]:
@@ -10681,7 +11349,7 @@ def _compute_runtime_overlay(
     zero_hit_routes: list[str] = []
     unobserved_routes: list[str] = []
     for rt in routes:
-        if rt.get("kind") and rt.get("kind") != "api-route":
+        if rt.get("kind") and rt.get("kind") not in HTTP_ROUTE_KINDS:
             continue
         rpath = (rt.get("route") or "").rstrip("/") or "/"
         if not rpath:
