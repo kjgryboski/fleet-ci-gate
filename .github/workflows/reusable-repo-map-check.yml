@@ -114,11 +114,11 @@ jobs:
             di_rc=0
             MERGE_BASE="$(git merge-base "$BASE_REF" HEAD)" || di_rc=$?
             if [ "$di_rc" -eq 0 ]; then
-              git diff --no-renames --name-only -z "$MERGE_BASE" HEAD > "$changed_files" || di_rc=$?
+              git diff --no-renames --name-only -z "$MERGE_BASE" HEAD -- > "$changed_files" || di_rc=$?
             elif [ "$di_rc" -eq 1 ]; then
               # Shallow checkouts can have both tips without their common ancestor.
               di_rc=0
-              git diff --no-renames --name-only -z "$BASE_REF..HEAD" > "$changed_files" || di_rc=$?
+              git diff --no-renames --name-only -z "$BASE_REF..HEAD" -- > "$changed_files" || di_rc=$?
             fi
             if [ "$di_rc" -eq 0 ]; then
               docker run --rm --user "$(id -u):$(id -g)" \

@@ -96,7 +96,7 @@ PRUNE_DIRS = frozenset({
     ".venv",
     "venv",
 })
-ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+)(?:[-_].*)?$", re.I)
+ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12})(?:[-_].*)?$", re.I)
 HTTP_METHODS_LOWER = ("get", "post", "put", "patch", "delete", "head", "options")
 
 
@@ -238,12 +238,12 @@ def check_cleanroom(root: Path | None = None, raw_root: str | None = None) -> No
             _check_git_cleanroom(root)
 
 
-def _validate_rel_spec(raw: str, *, allow_dot_files: bool = True) -> str | None:
+def _validate_rel_spec(raw: str, *, allow_dot_files: bool = True, allow_edge_whitespace: bool = False) -> str | None:
     """Validate a repo-relative path BEFORE any normalization.
 
     Returns normalized POSIX relative path, or None if invalid/traversal/absolute.
     """
-    if not raw or "\x00" in raw or raw != raw.strip():
+    if not raw or "\x00" in raw or (not allow_edge_whitespace and raw != raw.strip()):
         return None
     s = raw.replace("\\", "/")
     if s.startswith("/") or re.match(r"^[A-Za-z]:", s):
@@ -272,12 +272,13 @@ def _check_contained_path(
     require_regular: bool = False,
     allow_missing: bool = False,
     check_name_cleanroom: bool = True,
+    allow_edge_whitespace: bool = False,
 ) -> tuple[Path | None, str | None]:
     """Validate EVERY path component inside root_res against symlinks, traversal, and clean-room.
 
     Returns (full_path, error_reason).
     """
-    norm = _validate_rel_spec(rel)
+    norm = _validate_rel_spec(rel, allow_edge_whitespace=allow_edge_whitespace)
     if norm is None:
         return None, "invalid-relpath"
     if check_name_cleanroom:
@@ -365,10 +366,11 @@ def _strip_toml_comment(val: str) -> str:
 
 
 def _safe_read_text_rel(
-    root_res: Path, rel: str, max_bytes: int | None = None, *, prefix_bytes: int | None = None
+    root_res: Path, rel: str, max_bytes: int | None = None, *,
+    prefix_bytes: int | None = None, allow_edge_whitespace: bool = False,
 ) -> tuple[str | None, str | None]:
     """Read a contained regular file via O_NOFOLLOW | O_NONBLOCK. Returns (text, error)."""
-    fp, err = _check_contained_path(root_res, rel, require_regular=True)
+    fp, err = _check_contained_path(root_res, rel, require_regular=True, allow_edge_whitespace=allow_edge_whitespace)
     if err or fp is None:
         return None, err
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -7165,15 +7167,32 @@ def _build_staged_snapshot_graph(root_res: Path, snap_dir: Path) -> tuple[dict |
     return g_snap, None
 
 
+FILES_FROM_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _checked_changed_path(root_res: Path, rel: str, label: str, *, nul_delimited: bool = False) -> str:
+    if _match_cleanroom(rel):
+        _refuse(f"{label} matched clean-room token")
+    rel = re.sub(r"^(?:\./)+", "", rel.replace("\\", "/"))
+    norm = _validate_rel_spec(rel, allow_edge_whitespace=nul_delimited)
+    if norm is None:
+        _refuse(f"invalid path in {label}")
+    # Deleted files need not exist. Check existing symlink targets for the boundary.
+    _check_contained_path(root_res, norm, allow_missing=True, allow_edge_whitespace=nul_delimited)
+    return norm
+
+
 def _read_changed_files(root_res: Path, source: str) -> list[str]:
     """Accept git diff -z output (including embedded newlines) or one path per line."""
     if source == "-":
         try:
-            raw = sys.stdin.buffer.read()
+            raw = sys.stdin.buffer.read(FILES_FROM_MAX_BYTES + 1)
         except OSError as exc:
             _refuse(f"--files-from stdin read failed: {exc}")
+        if len(raw) > FILES_FROM_MAX_BYTES:
+            _refuse(f"--files-from stdin exceeds {FILES_FROM_MAX_BYTES} byte cap")
     else:
-        raw, err = _safe_read_external_bytes(Path(source), "--files-from")
+        raw, err = _safe_read_external_bytes(Path(source), "--files-from", FILES_FROM_MAX_BYTES)
         if raw is None:
             _refuse(err or "invalid --files-from path")
     delim = b"\x00" if b"\x00" in raw else b"\n"
@@ -7184,15 +7203,9 @@ def _read_changed_files(root_res: Path, source: str) -> list[str]:
     for i, entry in enumerate(records, 1):
         if delim == b"\n":
             entry = entry.removesuffix(b"\r")
-        rel = os.fsdecode(entry).replace("\\", "/")
-        if _match_cleanroom(rel):
-            _refuse(f"--files-from entry {i} matched clean-room token")
-        norm = _validate_rel_spec(re.sub(r"^(?:\./)+", "", rel))
-        if norm is None:
-            _refuse(f"invalid --files-from path at entry {i}")
-        # Deleted files need not exist. Check existing symlink targets for the boundary.
-        _check_contained_path(root_res, norm, allow_missing=True)
-        changed.append(norm)
+        changed.append(_checked_changed_path(
+            root_res, os.fsdecode(entry), f"--files-from entry {i}", nul_delimited=delim == b"\x00"
+        ))
     return changed
 
 
@@ -7286,7 +7299,7 @@ def _query_diff_impact(
             if hf and hf != rf:
                 route_by_file[hf].append(rt)
 
-    norm_changed = [re.sub(r"^(?:\./)+", "", f.strip().replace("\\", "/")) for f in changed_files if f.strip()]
+    norm_changed = [re.sub(r"^(?:\./)+", "", f.replace("\\", "/")) for f in changed_files if f]
     changed_details: list[dict] = []
     importers_1: set[str] = set()
     importers_2: set[str] = set()
@@ -7434,8 +7447,9 @@ def _query_diff_impact(
 
     via_rpc_routes: list[dict] = []
     routes_truncated = max_routes is not None and len(impacted_routes) > max_routes
-    impacted_routes = impacted_routes[:max_routes]
-    impacted_actions = impacted_actions[:40]
+    if max_routes is not None:
+        impacted_routes = impacted_routes[:max_routes]
+        impacted_actions = impacted_actions[:40]
     for records in (impacted_routes, impacted_actions):
         for rec in records:
             hops = sorted(via_rpcs.get((rec["file"], rec["route"]), ()))
@@ -7900,13 +7914,42 @@ PROTECTED_LABEL_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def _has_local_test_config(root_res: Path, parent: Path) -> bool:
+    """Only regular runner configs make an otherwise passive package a test root."""
+    dfd = _open_dir_fd_no_symlink(root_res / parent)
+    if dfd is None:
+        return False
+    try:
+        for name in os.listdir(dfd):
+            if name.startswith(("vitest.config.", "playwright.config.")):
+                _, err = _check_contained_path(root_res, (parent / name).as_posix(), require_regular=True)
+                if not err:
+                    return True
+    except OSError:
+        return False
+    finally:
+        os.close(dfd)
+    return False
+
+
+def _imports_node_test(root_res: Path | None, rel: str) -> bool:
+    if root_res is None:
+        return False
+    prefix, _ = _safe_read_text_rel(root_res, rel, prefix_bytes=8192, allow_edge_whitespace=True)
+    if not prefix or "node:test" not in prefix:
+        return False
+    return bool(re.search(
+        r"""\b(?:from\s*|import\s*(?:\(\s*)?|require\s*\(\s*)['"]node:test['"]""",
+        _strip_ts_comments_preserve_strings(prefix),
+    ))
+
+
 def _group_tests_by_runner(
     tests: list[str], stacks: list[str], root_res: Path | None = None
 ) -> tuple[dict[str, list[str]], str | None]:
     """Keep repo-relative paths in JSON and run each group from its own module root."""
     groups: dict[str, dict[Path, list[str]]] = collections.defaultdict(lambda: collections.defaultdict(list))
     manifest_cache: dict[str, str | None] = {}
-    has_vitest_stack = any(s in stacks for s in ("nextjs-supabase", "nextjs-turso", "nextjs"))
 
     def _nearest_manifest(test: Path, name: str) -> tuple[Path, str]:
         if root_res is not None:
@@ -7924,7 +7967,10 @@ def _group_tests_by_runner(
                         if isinstance(pkg, dict):
                             scripts = pkg.get("scripts")
                             value = scripts.get("test") if isinstance(scripts, dict) else None
-                            script = value.strip() if isinstance(value, str) else ""
+                            if isinstance(value, str) and value.strip():
+                                script = value.strip()
+                            elif _has_local_test_config(root_res, parent):
+                                script = ""
                         manifest_cache[rel] = script
                 script = manifest_cache[rel]
                 if script is not None:
@@ -7947,22 +7993,21 @@ def _group_tests_by_runner(
             runner = "cargo_test"
         elif t.endswith(".swift"):
             runner = "swift_test"
-        elif t.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")):
+        elif t.endswith((".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")):
             cwd, script = _nearest_manifest(path, "package.json")
-            prefix = None
-            if root_res is not None and t.endswith((".js", ".mjs", ".cjs")):
-                prefix, _ = _safe_read_text_rel(root_res, t, prefix_bytes=8192)
-            if "node:test" in (prefix or "") or script == "node --test":
-                runner = "node_test"
-            elif script and not re.search(r"\bvitest\b", script):
-                # Let npm invoke the workspace's custom script. Never splice its text into a shell.
-                runner = "npm_test"
-            elif "/e2e/" in f"/{t.lower()}" or ".e2e." in t.lower():
+            e2e = "/e2e/" in f"/{t.lower()}" or ".e2e." in t.lower()
+            node_script = bool(re.match(r"^node\s+--test(?:\s|$)", script))
+            custom = bool(script and not node_script and not re.search(r"\bvitest\b", script))
+            # A custom workspace script may build prerequisites even for node:test files.
+            imports_node = (e2e or not custom) and _imports_node_test(root_res, t)
+            if e2e and not imports_node:
                 runner = "playwright"
-            elif script or has_vitest_stack or t.endswith((".ts", ".tsx")):
-                runner = "vitest"
-            else:
+            elif custom:
+                runner = "npm_test"
+            elif imports_node or node_script:
                 runner = "node_test"
+            else:
+                runner = "vitest"
         else:
             continue
         groups[runner][cwd].append(t)
@@ -7971,14 +8016,22 @@ def _group_tests_by_runner(
         s = path.as_posix()
         return "./" + s if s.startswith("-") else s
 
-    by_runner: dict[str, list[str]] = {}
+    by_runner = {
+        runner: sorted(t for paths in workspaces.values() for t in paths)
+        for runner, workspaces in groups.items()
+    }
+    # Limit the command across workspaces, never the JSON groups. Swift stays JSON-only on Linux.
     cmds: list[str] = []
-    for runner in ("vitest", "node_test", "npm_test", "go_test", "unittest", "cargo_test", "swift_test", "playwright"):
-        if runner not in groups:
+    for runner in ("vitest", "node_test", "npm_test", "go_test", "unittest", "cargo_test", "playwright"):
+        if runner not in groups or (runner == "playwright" and cmds):
             continue
-        by_runner[runner] = sorted(t for paths in groups[runner].values() for t in paths)
+        remaining = {"go_test": 10, "playwright": 8}.get(runner, 16)
         for cwd, paths in sorted(groups[runner].items()):
-            rels = [_arg(Path(t).relative_to(cwd)) for t in paths]
+            if not remaining:
+                break
+            if runner in ("vitest", "node_test", "unittest", "playwright"):
+                rels = [_arg(Path(t).relative_to(cwd)) for t in paths[:remaining]]
+                remaining -= len(rels)
             if runner == "vitest":
                 cmd = shlex.join(["npx", "vitest", "run", *rels])
             elif runner == "node_test":
@@ -7986,14 +8039,15 @@ def _group_tests_by_runner(
             elif runner == "npm_test":
                 cmd = "npm test"
             elif runner == "go_test":
-                packages = sorted({Path(t).parent.as_posix() for t in rels})
+                packages = sorted({Path(t).relative_to(cwd).parent.as_posix() for t in paths})[:remaining]
+                remaining -= len(packages)
                 cmd = shlex.join(["go", "test", *("." if p == "." else "./" + p for p in packages)])
             elif runner == "unittest":
                 direct = []
                 for t in rels:
-                    parent = Path(t).parent.as_posix()
+                    parent = _arg(Path(t).parent)
                     if "-" in parent:
-                        cmds.append(shlex.join(["python3", "-m", "unittest", "discover", "-s", parent, "-p", Path(t).name]))
+                        cmds.append(shlex.join(["python3", "-m", "unittest", "discover", "-s", parent, "-p=" + Path(t).name]))
                     else:
                         direct.append(t)
                 if not direct:
@@ -8001,8 +8055,6 @@ def _group_tests_by_runner(
                 cmd = shlex.join(["python3", "-m", "unittest", *direct])
             elif runner == "cargo_test":
                 cmd = "cargo test"
-            elif runner == "swift_test":
-                cmd = "swift test"
             else:
                 cmd = shlex.join(["npx", "playwright", "test", *rels])
             if cwd != Path("."):
@@ -9808,6 +9860,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         _check_path_cleanroom(args.base, "base")
     if cmd in ("diff-impact", "tests-for", "pack") and getattr(args, "files", None):
         _check_path_cleanroom(args.files, "files")
+    if getattr(args, "files_from", None) not in (None, "-"):
+        _check_path_cleanroom(args.files_from, "files_from")
     if cmd == "diff-impact" and getattr(args, "step_summary", None) is not None:
         raw_ss = os.environ.get("GITHUB_STEP_SUMMARY", "").strip() if args.step_summary == "__ENV__" else str(args.step_summary)
         if raw_ss:
@@ -9847,7 +9901,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     if getattr(args, "files_from", None) is not None:
         diff_files = _read_changed_files(root_res, args.files_from)
     elif getattr(args, "files", None):
-        diff_files = [x.strip() for x in args.files.split(",") if x.strip()]
+        diff_files = [_checked_changed_path(root_res, x.strip(), "--files") for x in args.files.split(",") if x.strip()]
     elif (
         cmd == "diff-impact"
         or (cmd in ("brief", "pack") and args.diff)

@@ -4861,6 +4861,60 @@ class MapsV241Tests(unittest.TestCase):
                 self._cli(cmd, "--files-from", "-", "--json", stdin=raw.replace(b"\0", b"\n"), rc=2)
                 self._cli(cmd, "--files-from", str(self.tmp / f"list-{token}"), "--json", rc=2)
 
+    def test_nul_paths_preserve_edge_spaces_without_relaxing_other_validation(self):
+        names = [" leading.test.ts", "trailing.txt ", " both ", " "]
+        self._write(names[0], "import test from 'node:test';\n")
+        raw = b"".join(os.fsencode("./" + name) + b"\0" for name in names)
+        for cmd in ("diff-impact", "tests-for", "pack"):
+            result = json.loads(self._cli(cmd, "--files-from", "-", "--no-cache", "--json", stdin=raw))
+            self.assertEqual(result["affected_tests"], names[:1])
+            hz = result.get("hz_command") or result["hz_test_command"]
+            self.assertEqual(shlex.split(shlex.split(hz)[-1]), ["node", "--test", names[0]])
+            if cmd == "tests-for":
+                self.assertEqual(result["targets"], names)
+            else:
+                diff = result.get("diff_impact", result)
+                self.assertEqual([entry["file"] for entry in diff["changed_files"]], names)
+                self.assertEqual(diff["changed_count"], len(names))
+        self.assertIsNone(self.mod._validate_rel_spec(" leading"))
+        self.assertIsNone(self.mod._validate_rel_spec("a\0b", allow_edge_whitespace=True))
+        self._cli("diff-impact", "--files-from", "-", stdin=b"leading.txt \n", rc=2)
+        for bad in (b"", b"/abs", b"./D:/bad", b"C:\\bad", b" a/../b", b"empty//part ", b"./", b"a/"):
+            with self.subTest(bad=bad):
+                self._cli("diff-impact", "--files-from", "-", stdin=b"ok\0" + bad + b"\0", rc=2)
+
+    def test_files_from_size_limit_applies_to_file_and_stdin(self):
+        from unittest.mock import patch
+        paths = self.tmp / "list.z"
+        limit = 16 * 1024 * 1024
+        self.assertEqual(self.mod.FILES_FROM_MAX_BYTES, limit)
+        oversized = b"x" * (limit + 1)
+        paths.write_bytes(oversized)
+        self._cli("diff-impact", "--files-from", str(paths), "--json", rc=2)
+        self._cli("diff-impact", "--files-from", "-", "--json", stdin=oversized, rc=2)
+        paths.write_bytes(b"item.ts\0")
+        with patch.object(self.mod, "FILES_FROM_MAX_BYTES", 8):
+            self.assertEqual(self.mod._read_changed_files(self.root, str(paths)), ["item.ts"])
+
+    def test_file_list_cleanroom_precedence_and_per_entry_symlinks(self):
+        token = next(iter(self.mod.CLEANROOM_TOKENS))
+        missing = self.tmp / "missing"
+        self.root = missing
+        for cmd in ("diff-impact", "tests-for", "pack"):
+            self._cli(cmd, "--files-from", str(self.tmp / token / "list"), "--json", rc=2)
+        self._cli("diff-impact", "--files-from", "-", stdin=b"ok.ts", rc=1)
+        self.root = self.tmp / "repo"
+        self._git("init", "-q", "-b", "main")
+        self._write("ok.ts")
+        self._commit()
+        # Untracked links are invisible to the index walk, so each explicit entry must be checked.
+        (self.root / "alias").symlink_to(f"absent/{token}", target_is_directory=True)
+        (self.root / " link ").symlink_to(f"absent/{token}/file")
+        for cmd in ("diff-impact", "tests-for", "pack"):
+            self._cli(cmd, "--files", "ok.ts, ./alias/item.ts", "--no-worktree-status", "--json", rc=2)
+            self._cli(cmd, "--files-from", "-", "--no-worktree-status", "--json", stdin=b"ok.ts\0 link \0", rc=2)
+        self._cli("diff-impact", "--files", "ok.ts,../escape", "--json", rc=2)
+
     def test_files_from_refuses_symlinks_nonregular_and_unreadable_inputs(self):
         token = next(iter(self.mod.CLEANROOM_TOKENS))
         (self.tmp / "list").write_bytes(b"src/file.ts\0")
@@ -5040,6 +5094,137 @@ class MapsV241Tests(unittest.TestCase):
         self.assertIn("**Routes:** `87`", md)
         self.assertLessEqual(len(md), 800)
 
+    def test_pack_keeps_actions_beyond_the_diff_preview(self):
+        actions = [
+            {"file": f"actions/{i:02}.ts", "route": f"action-{i}", "kind": "server-action"}
+            for i in range(45)
+        ]
+        actions[-1].update(route="/payments", via_rpc="public.final()")
+        graph = {
+            "repo": "actions",
+            "nodes": {"files": {}, "routes": actions, "sql_tables": {}, "sql_rpcs": {}},
+        }
+        changed = [a["file"] for a in actions]
+        self.assertEqual(len(self.mod._query_diff_impact(graph, changed)["impacted_actions"]), 40)
+        pack, _ = self.mod._build_pack(graph, [], diff_files=changed)
+        included = pack["diff_impact"]["impacted_actions"]
+        self.assertEqual(len(included), len(actions))
+        self.assertEqual(included[-1]["via_rpc"], "public.final()")
+        self.assertIn("money", pack["protected_labels"])
+
+    def test_workspace_runner_precedence_and_passive_package_boundaries(self):
+        self._write("package.json", '{"scripts":{"test":"pnpm run ci"},"devDependencies":{"vitest":"3"}}')
+        self._write("web/tool/package.json", '{"scripts":{"test":"pnpm run build:raw && node scripts/run-tests.mjs"}}')
+        self._write("web/tool/tests/package.json", '{"type":"module"}')
+        self._write("web/tool/node/package.json", '{"scripts":{"test":"node --test"}}')
+        self._write("web/tool/local/package.json", '{"scripts":{"test":"  "}}')
+        self._write("web/tool/local/vitest.config.mts")
+        self._write("web/tool/browser/package.json", '{}')
+        self._write("web/tool/browser/playwright.config.ts")
+        self._write("packages/lib/package.json", '{"name":"@app/shared"}')
+        self._write("packages/lib/src/package.json", '{"scripts":{"test":" "}}')
+        files = {
+            "web/tool/tests/sample.test.mjs": "import {test} from 'node:test';",
+            "web/tool/e2e/login.spec.ts": "import {test} from '@playwright/test';",
+            "web/tool/node/screen.e2e.ts": "// import 'node:test';",
+            "web/tool/node/sample.test.ts": "",
+            "web/tool/local/lib.test.ts": "",
+            "web/tool/browser/e2e/check.spec.ts": "",
+            "packages/lib/src/item.test.js": "import {it} from 'vitest';",
+            "src/main.test.mjs": "import {it} from 'vitest';",
+        }
+        for rel, text in files.items():
+            self._write(rel, text)
+        grouped, hz = self.mod._group_tests_by_runner(list(files), ["node"], self.root)
+        self.assertEqual(grouped["npm_test"], ["web/tool/tests/sample.test.mjs"])
+        self.assertEqual(grouped["node_test"], ["web/tool/node/sample.test.ts"])
+        self.assertEqual(grouped["playwright"], [
+            "web/tool/browser/e2e/check.spec.ts", "web/tool/e2e/login.spec.ts", "web/tool/node/screen.e2e.ts",
+        ])
+        shell = shlex.split(hz)[-1]
+        self.assertIn("(cd web/tool && npm test)", shell)
+        self.assertIn("(cd web/tool/local && npx vitest run lib.test.ts)", shell)
+        self.assertIn("npx vitest run packages/lib/src/item.test.js src/main.test.mjs", shell)
+        self.assertNotIn("cd packages/lib", shell)
+        self.assertNotIn("playwright", shell)
+        _, e2e = self.mod._group_tests_by_runner(grouped["playwright"], [], self.root)
+        self.assertIn("(cd web/tool/browser && npx playwright test e2e/check.spec.ts)", shlex.split(e2e)[-1])
+
+    def test_node_imports_across_js_and_ts_extensions_override_vitest_and_e2e(self):
+        self._write("apps/console/package.json", '{"scripts":{"test":"vitest run"}}')
+        imports = {
+            "a.test.js": "import test from 'node:test'",
+            "b.test.mjs": 'import { it } from "node:test"',
+            "c.test.cjs": "const { test } = require('node:test')",
+            "apps/console/a.test.ts": 'import { test } from "node:test"',
+            "apps/console/b.test.tsx": "import 'node:test'",
+            "e2e/c.test.mts": "const { test } = await import('node:test')",
+            "d.e2e.test.cts": 'const test = require("node:test")',
+        }
+        for rel, text in imports.items():
+            self._write(rel, text + "\n" + " " * 9000)
+        self._write("late.test.ts", " " * 8192 + 'import "node:test";')
+        self._write("ordinary.test.js", "/* require('node:test') */ import { it } from 'vitest';")
+        tests = [*imports, "late.test.ts", "ordinary.test.js"]
+        result = json.loads(self._cli("tests-for", "--files", ",".join(tests), "--no-cache", "--json"))
+        self.assertEqual(result["by_runner"], {
+            "node_test": sorted(imports), "vitest": ["late.test.ts", "ordinary.test.js"],
+        })
+        self.assertIn("(cd apps/console && node --test a.test.ts b.test.tsx)", shlex.split(result["hz_command"])[-1])
+
+    def test_command_caps_are_per_runner_across_workspaces_and_json_is_complete(self):
+        self._write("a/package.json", '{"scripts":{"test":"vitest run"}}')
+        self._write("b/package.json", '{"scripts":{"test":"vitest run"}}')
+        self._write("js/package.json", '{"scripts":{"test":"node --test"}}')
+        self._write("api/go.mod", "module example.org/api\n")
+        self._write("worker/go.mod", "module example.org/worker\n")
+        groups = {
+            "vitest": [f"a/spec{i:03}.test.ts" for i in range(8)] + [f"b/spec{i:03}.test.ts" for i in range(853)],
+            "node_test": [f"js/test{i:02}.test.cjs" for i in range(20)],
+            "go_test": sorted([f"api/pkg{i}/unit_test.go" for i in range(6)] + ["api/pkg0/other_test.go"]
+                              + [f"worker/pkg{i}/unit_test.go" for i in range(8)]),
+            "unittest": [f"tests/test_{i:02}.py" for i in range(20)],
+            "playwright": [f"e2e/page{i:02}.spec.ts" for i in range(12)],
+            "swift_test": ["ClientTests.swift"],
+        }
+        tests = [test for paths in groups.values() for test in paths]
+        graph = {
+            "repo": "hub", "stacks": ["nextjs"],
+            "nodes": {"files": {"hub.ts": {"tested_by": tests}}, "routes": [], "sql_tables": {}, "sql_rpcs": {}},
+        }
+        selected = self.mod._query_tests_for(graph, diff_files=["hub.ts"], root_res=self.root)
+        pack, md = self.mod._build_pack(graph, [], diff_files=["hub.ts"], root_res=self.root)
+        for result in (selected, pack):
+            self.assertEqual(result["by_runner"], groups)
+            self.assertEqual(result["affected_test_count"], len(tests))
+        self.assertEqual(selected["hz_command"], pack["hz_command"])
+        shell = shlex.split(pack["hz_command"])[-1]
+        self.assertEqual(shell.count(".test.ts"), 16)
+        self.assertEqual(shell.count(".test.cjs"), 16)
+        self.assertEqual(shell.count(".py"), 16)
+        self.assertEqual(shell.count("./pkg"), 10)
+        self.assertNotIn("playwright", shell)
+        self.assertNotIn("swift test", shell)
+        self.assertIn("## Affected Tests", md)
+        self.assertNotIn("truncated to pack token budget", md)
+        _, hz = self.mod._group_tests_by_runner(groups["playwright"] + groups["swift_test"], [])
+        self.assertEqual(shlex.split(hz)[-1], "npx playwright test " + " ".join(groups["playwright"][:8]))
+        self.assertEqual(self.mod._group_tests_by_runner(groups["swift_test"], []),
+                         ({"swift_test": groups["swift_test"]}, None))
+
+    def test_unittest_discover_protects_leading_hyphens(self):
+        paths = ["-suite/test_file.py", "test-tools/-pattern.py"]
+        _, hz = self.mod._group_tests_by_runner(paths, [])
+        commands = [shlex.split(c) for c in shlex.split(hz)[-1].split(" && ")]
+        prefix = ["python3", "-m", "unittest", "discover", "-s"]
+        self.assertEqual(commands, [
+            [*prefix, "./-suite", "-p=test_file.py"],
+            [*prefix, "test-tools", "-p=-pattern.py"],
+        ])
+        self._write(paths[0], "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n")
+        run = subprocess.run(commands[0], cwd=self.root, capture_output=True, text=True, check=True)
+        self.assertIn("Ran 1 test", run.stderr)
+
     def test_mixed_runners_use_nearest_module_and_one_quoted_command_across_queries(self):
         self._git("init", "-q", "-b", "main")
         self._write("package.json", '{"dependencies":{"next":"15"},"scripts":{"test":"vitest run"}}')
@@ -5120,12 +5305,16 @@ class MapsV241Tests(unittest.TestCase):
             "evidence/READINESS-1234567-final/src/app/api/old/route.ts", "delivery-12/next.config.ts",
             "web/Delivery-7_old/package.json", "internal/delivery-123-signed/test_cache.py",
             "web/Delivery-7_old/app/api/copied/route.ts", "src/app/api/readiness-20261028/route.ts",
+            "site-84b69d16/site/repo/next.config.mjs", "snap/site-7d090cad/cache.ts",
+            "site-abcdef0-final/package.json", "web/SITE-0123456789AF_copy/app/api/old/route.ts",
         ]
         kept = [
             "src/app/api/release-readiness/route.ts", "src/app/api/readiness/route.ts",
             "src/app/api/delivery/route.ts", "readiness-12345/short.py", "readiness-123456789/long.py",
             "readiness-123456x/normal.ts", "delivery-stats/index.ts", "delivery-12b/main.ts",
             "release-readiness-20261028/app.ts", "docs/delivery-12",
+            "site-123456/short.ts", "site-abcdef0123456/long.ts", "site-abcdefg/main.ts",
+            "website-84b69d16/index.ts", "docs/site-84b69d16", "site/ordinary.ts",
         ]
         for rel in archived + kept:
             self._write(rel, '{"dependencies":{"next":"15"}}' if rel.endswith("package.json") else "")
@@ -5150,17 +5339,30 @@ class MapsV241Tests(unittest.TestCase):
         self.assertEqual(self.mod._detect_stacks(self.root, archived + ["next.config.js"]), ["nextjs"])
 
     def test_reusable_workflow_host_diff_and_exit_policy(self):
-        import yaml
+        from textwrap import dedent
+
+        def block(text, *keys):
+            # Follow the workflow's indented blocks, including the literal Bash script.
+            for key in keys:
+                lines = text.splitlines()
+                start = lines.index(key) + 1
+                end = next((i for i in range(start, len(lines)) if lines[i].strip()
+                            and not lines[i].startswith("  ")), len(lines))
+                text = dedent("\n".join(lines[start:end]))
+            return text
+
         workflow = TOOL_PATH.parents[2] / ".github/workflows/reusable-repo-map-check.yml"
-        data = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
-        self.assertEqual(data["on"]["workflow_call"]["inputs"]["enforce_mode"]["default"], "observe")
-        steps = data["jobs"]["repo-map-pr-check"]["steps"]
-        step, = [s for s in steps if "diff-impact" in s.get("name", "")]
-        self.assertEqual(step["shell"], "bash")
-        script = step["run"]
+        source = workflow.read_text(encoding="utf-8")
+        mode = block(source, "on:", "workflow_call:", "inputs:", "enforce_mode:")
+        self.assertIn("default: 'observe'", mode.splitlines())
+        steps = block(source, "jobs:", "repo-map-pr-check:", "steps:")
+        name, = [line for line in steps.splitlines() if line.startswith("- name:") and "diff-impact" in line]
+        step = block(steps, name)
+        self.assertIn("shell: bash", step.splitlines())
+        script = block(step, "run: |")
         subprocess.run(["bash", "-n", "-c", script], check=True)
-        self.assertIn('git diff --no-renames --name-only -z "$MERGE_BASE" HEAD', script)
-        self.assertIn('git diff --no-renames --name-only -z "$BASE_REF..HEAD"', script)
+        self.assertIn('git diff --no-renames --name-only -z "$MERGE_BASE" HEAD -- > "$changed_files"', script)
+        self.assertIn('git diff --no-renames --name-only -z "$BASE_REF..HEAD" -- > "$changed_files"', script)
         self.assertIn('"$GITHUB_WORKSPACE:/workspace:ro"', script)
         self.assertIn("diff-impact --files-from /out/changed-files.z --no-worktree-status --no-cache", script)
         self.assertNotIn("diff-impact --base", script)
@@ -5174,6 +5376,9 @@ class MapsV241Tests(unittest.TestCase):
         self._git("switch", "-q", "main")
         shallow = self.tmp / "shallow"
         self._git("clone", "-q", "--depth=1", "--no-single-branch", self.root.as_uri(), str(shallow))
+        # Ambiguous path names must never be interpreted as revisions or pathspecs.
+        self._write("HEAD")
+        (shallow / f"{tip}..HEAD").touch()
         docker = self.tmp / "docker"
         docker.write_text(
             '#!/bin/bash\ncase "$*" in\n'
