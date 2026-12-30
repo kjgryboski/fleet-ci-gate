@@ -321,6 +321,181 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
 }
 
 
+// Use the already-parsed source for OpenAPI calls. A wrapper can establish
+// a path even when its HTTP method is unknown. Never infer GET for a wrapper.
+function collectClientCalls(sf, bare, rows, e2e) {
+  const queryVar = /^(?:qs|query|queryString|search|suffix|params)$/;
+  const http = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/;
+  const root = /^\/(?:v1|\.well-known|healthz|readyz|metrics|doctor)(?:\/|$)/;
+  const nameOf = n => n && (ts.isIdentifier(n) || ts.isStringLiteralLike(n)) ? n.text : "";
+  const member = n => ts.isPropertyAccessExpression(n) ? n.name.text : nameOf(n);
+  const literal = n => n && ts.isStringLiteralLike(n) ? n.text : null;
+  const helpers = new Map(), resolved = new WeakSet(), expansions = [];
+  function template(node, scope, depth) {
+    let path = node.head.text;
+    const spans = node.templateSpans;
+    for (const [i, sp] of spans.entries()) {
+      const id = nameOf(bare(sp.expression));
+      const trailing = i === spans.length - 1 && !sp.literal.text;
+      // A bound path prefix can itself contain a template. Only substitute it
+      // in URL position, never interpret an arbitrary ID as another route.
+      if (scope && id && (path === "" || path === "*")) {
+        const bound = value(scope.get(id), scope, depth + 1);
+        if (bound && root.test(bound.replace(/^\*/, ""))) {
+          path = bound + sp.literal.text;
+          continue;
+        }
+      }
+      if (trailing && i && !spans[i-1].literal.text && /^(?:sub|suffix|path)$/.test(id))
+        return {path, parameter:id};
+      if (trailing && !path.endsWith("/") && queryVar.test(id)) break;
+      if (scope && /^(?:sub|suffix|path)$/.test(id)) {
+        const segment = value(scope.get(id), scope, depth + 1);
+        if (!segment) return {path:null};
+        path += segment + sp.literal.text;
+        continue;
+      }
+      path += "*" + sp.literal.text;
+    }
+    return {path};
+  }
+  function register(name, fn) {
+    if (!name || !fn || !ts.isFunctionLike(fn) || !fn.body) return;
+    const body = bare(ts.isBlock(fn.body) ? fn.body.statements.find(ts.isReturnStatement)?.expression : fn.body);
+    if (!body || !ts.isTemplateExpression(body)) return;
+    const {path, parameter} = template(body);
+    if (!parameter || !root.test(path)) return;
+    const index = fn.parameters.findIndex(p => nameOf(p.name) === parameter);
+    if (index !== -1) helpers.set(name, {path, index});
+  }
+  for (const st of sf.statements) {
+    if (ts.isFunctionDeclaration(st)) register(nameOf(st.name), st);
+    if (ts.isVariableStatement(st)) for (const d of st.declarationList.declarations)
+      register(nameOf(d.name), bare(d.initializer));
+  }
+  function value(node, scope, depth = 0) {
+    node = bare(node);
+    if (!node || depth > 5) return null;
+    if (ts.isStringLiteralLike(node)) return node.text;
+    if (ts.isIdentifier(node)) return value(scope.get(node.text), scope, depth + 1);
+    if (ts.isTemplateExpression(node)) {
+      const {path, parameter} = template(node, scope, depth);
+      return parameter && parameter !== "suffix" ? null : path;
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const left = value(node.left, scope, depth + 1) ?? "*";
+      if (queryVar.test(nameOf(node.right)) && !left.endsWith("/")) return left;
+      const right = value(node.right, scope, depth + 1);
+      if (right == null && /^(?:sub|path)$/.test(nameOf(node.right))) return null;
+      return left + (right ?? "*");
+    }
+    if (ts.isCallExpression(node) && helpers.has(nameOf(node.expression))) {
+      const {path, index} = helpers.get(node.expression.text);
+      const sub = value(node.arguments[index], scope, depth + 1);
+      if (sub && sub.startsWith("/")) {
+        resolved.add(node);
+        return path + sub;
+      }
+    }
+    if (ts.isNewExpression(node) && nameOf(node.expression) === "URL")
+      return value(node.arguments?.[0], scope, depth + 1);
+    return null;
+  }
+  function candidates(node, scope, depth = 0) {
+    node = bare(node);
+    if (!node || depth > 6) return [];
+    if (ts.isIdentifier(node)) return candidates(scope.get(node.text), scope, depth + 1);
+    if (ts.isConditionalExpression(node))
+      return [...candidates(node.whenTrue, scope, depth + 1), ...candidates(node.whenFalse, scope, depth + 1)];
+    if (ts.isNewExpression(node) && nameOf(node.expression) === "URL")
+      return candidates(node.arguments?.[0], scope, depth + 1);
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "toString")
+      return candidates(node.expression.expression, scope, depth + 1);
+    return [value(node, scope)];
+  }
+  function requestMethod(node) {
+    const expr = node.expression;
+    if (!ts.isPropertyAccessExpression(expr)) return null;
+    const method = expr.name.text;
+    if (http.test(method)) return method;
+    // Playwright request clients make real calls. Do not count page.route
+    // matchers, route.fulfill fixtures or assertions as outbound requests.
+    if (member(expr.expression) === "request" && http.test(method.toUpperCase())) return method.toUpperCase();
+    return null;
+  }
+  function methodOf(node, scope, urlIndex) {
+    const name = member(node.expression);
+    const verb = requestMethod(node);
+    if (verb) return verb;
+    // A request wrapper may take auth context before the URL. Only an
+    // explicit method in the following options supplies its HTTP verb.
+    let method = name === "fetch" ? "GET" : null;
+    let options = bare(node.arguments[urlIndex + 1]);
+    if (!options) return method;
+    if (ts.isIdentifier(options)) options = bare(scope.get(options.text));
+    if (!options || !ts.isObjectLiteralExpression(options)) return null;
+    for (const prop of options.properties) {
+      if (ts.isSpreadAssignment(prop) || (prop.name && ts.isComputedPropertyName(prop.name))) method = null;
+      if (nameOf(prop.name) === "method") {
+        const verb = value(prop.initializer || prop.name, scope);
+        method = verb && /^[a-z]+$/i.test(verb) ? verb.toUpperCase() : null;
+      }
+    }
+    return method;
+  }
+  function add(path, method, site, seen = new Set()) {
+    if (!path) return;
+    path = path.split(/[?#]/, 1)[0].replace(/^\*+(?=\/)/, "").replace(/\/+$/, "")
+      .replace(/\{[^/{}]+\}/g, "*").replace(/:[$\w]+/g, "*");
+    if (!root.test(path) || /\s/.test(path) || seen.has(path)) return;
+    seen.add(path);
+    rows.push({path, method, line:sf.getLineAndCharacterOfPosition(site.getStart(sf)).line + 1});
+  }
+  function walk(node, scope, inLiteralLoop = false) {
+    if (isTypeOnlyNode(node)) return;
+    if (!inLiteralLoop && ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)
+        && ts.isArrayLiteralExpression(node.expression)) {
+      const name = nameOf(node.initializer.declarations[0]?.name);
+      const values = node.expression.elements;
+      if (/^(?:sub|path|suffix)$/.test(name) && values.length && values.length <= 16
+          && values.every(v => literal(v) !== null)) {
+        // Expand one bounded literal suffix loop, never a Cartesian product.
+        for (const v of values) walk(node.statement, new Map(scope).set(name, v), true);
+        return;
+      }
+    }
+    if (ts.isSourceFile(node) || ts.isBlock(node) || ts.isFunctionLike(node)) {
+      scope = new Map(scope);
+      for (const param of node.parameters || []) scope.delete(nameOf(param.name));
+    }
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name))
+      scope.set(node.name.text, node.initializer);
+    if (ts.isNewExpression(node) && nameOf(node.expression) === "EventSource") {
+      for (const path of candidates(node.arguments?.[0], scope)) add(path, "GET", node);
+    }
+    if (ts.isCallExpression(node) && node.arguments.length) {
+      const name = member(node.expression);
+      const typed = requestMethod(node) || name === "fetch";
+      if (!e2e && helpers.has(nameOf(node.expression))) {
+        expansions.push([node, scope]);
+      } else if ((!e2e || typed) && !["require", "import", "match", "startsWith", "endsWith", "includes",
+                 "log", "warn", "debug", "info", "error", "route", "expect", "assert", "test"].includes(name)
+                 && node.expression.kind !== ts.SyntaxKind.ImportKeyword) {
+        const seen = new Set();
+        for (let i = 0; i < (typed ? 1 : node.arguments.length); i++) {
+          for (const path of candidates(node.arguments[i], scope)) {
+            if (path) add(path, methodOf(node, scope, i), node, seen);
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, child => walk(child, scope, inLiteralLoop));
+  }
+  walk(sf, new Map());
+  for (const [call, scope] of expansions) if (!resolved.has(call)) add(value(call, scope), null, call);
+}
+
+
 const out = {};
 for (const item of input.files) {
   const { rel, src } = item;
@@ -333,12 +508,40 @@ for (const item of input.files) {
   const specs = [];
   const typeSpecs = [];
   const extPkgs = [];
+  const externalSymbols = new Map();
+  const publicReexports = new Map();
   const exps = [];
+  const exportCap = item.package_entry ? Infinity : 512;
+  const exported = new Set();
+  const addExport = name => {
+    if (name && exps.length < exportCap && !exported.has(name)) {
+      exps.push(name);
+      exported.add(name);
+    }
+  };
   const apiRefs = [];
   const pushU = (arr, v, cap) => { if (v && !arr.includes(v) && arr.length < cap) arr.push(v); };
   const recordExt = (mod) => {
     if (mod && (mod.startsWith("@kj/") || mod.startsWith("@kjgryboski/"))) pushU(extPkgs, mod, 32);
   };
+  // Keep type-only contracts without turning type imports into runtime edges.
+  function recordContract(mod, bindings, defaultImport, reexport = false) {
+    const external = mod.startsWith("@kj/");
+    if (!external && !(reexport && item.package_entry && mod.startsWith("."))) return;
+    const entries = external ? externalSymbols : publicReexports;
+    if (!entries.has(mod)) entries.set(mod, new Set());
+    const names = entries.get(mod);
+    if (defaultImport) names.add("default");
+    if (bindings?.elements) {
+      for (const el of bindings.elements) {
+        const symbol = external && el.propertyName ? el.propertyName : el.name;
+        names.add(el.dotDotDotToken || !symbol.text ? "*" : symbol.text);
+      }
+    } else if (!defaultImport || bindings) {
+      names.add(!external && bindings?.name ? bindings.name.text : "*");
+    }
+    if (!names.size) names.add("*");
+  }
 
   function hasModifier(node, syntaxKind) {
     return Boolean(node.modifiers && node.modifiers.some((m) => m.kind === syntaxKind));
@@ -385,6 +588,7 @@ for (const item of input.files) {
       const mod = st.moduleSpecifier.text;
       recordExt(mod);
       const ic = st.importClause;
+      recordContract(mod, ic?.namedBindings, ic?.name);
       const isTypeOnly = Boolean(
         ic && (
           ic.isTypeOnly ||
@@ -422,6 +626,7 @@ for (const item of input.files) {
       const mod = hasMod ? st.moduleSpecifier.text : null;
       if (mod) {
         recordExt(mod);
+        recordContract(mod, st.exportClause, false, true);
         const isTypeOnly = Boolean(
           st.isTypeOnly ||
           (st.exportClause && ts.isNamedExports(st.exportClause) &&
@@ -450,7 +655,7 @@ for (const item of input.files) {
       }
       if (st.exportClause && ts.isNamedExports(st.exportClause)) {
         for (const el of st.exportClause.elements) {
-          pushU(exps, el.name.text, 64);
+          addExport(el.name.text);
           if (wantSyms && !mod && !st.isTypeOnly && !el.isTypeOnly) {
             const localName = el.propertyName ? el.propertyName.text : el.name.text;
             const dKey = identToDeclKey.get(localName);
@@ -464,14 +669,13 @@ for (const item of input.files) {
           }
         }
       } else if (st.exportClause && ts.isNamespaceExport(st.exportClause)) {
-        pushU(exps, st.exportClause.name.text, 64);
+        addExport(st.exportClause.name.text);
       }
     } else if (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isEnumDeclaration(st)) {
       const isExp = hasExport(st);
       const isDef = hasModifier(st, ts.SyntaxKind.DefaultKeyword);
       if (isExp) {
-        if (st.name) pushU(exps, st.name.text, 64);
-        if (!st.name || isDef) pushU(exps, "default", 64);
+        addExport(isDef ? "default" : st.name?.text);
       }
       if (wantSyms) {
         const dKey = st.name ? st.name.text : `__def_${++declAnonCounter}`;
@@ -484,12 +688,15 @@ for (const item of input.files) {
         }
       }
     } else if ((ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) && hasExport(st)) {
-      if (st.name) pushU(exps, st.name.text, 64);
-      if (!st.name || hasModifier(st, ts.SyntaxKind.DefaultKeyword)) pushU(exps, "default", 64);
+      addExport(hasModifier(st, ts.SyntaxKind.DefaultKeyword) ? "default" : st.name?.text);
     } else if (ts.isVariableStatement(st)) {
       const isExp = hasExport(st);
       for (const vd of st.declarationList.declarations) {
-        if (isExp && ts.isIdentifier(vd.name)) pushU(exps, vd.name.text, 64);
+        if (isExp) {
+          const names = new Set();
+          collectBindingIdents(vd.name, names);
+          for (const name of names) addExport(name);
+        }
         if (wantSyms) {
           const idents = new Set();
           collectBindingIdents(vd.name, idents);
@@ -524,7 +731,7 @@ for (const item of input.files) {
         }
       }
     } else if (ts.isExportAssignment(st)) {
-      pushU(exps, "default", 64);
+      addExport("default");
       if (wantSyms) {
         const d = ensureDecl(`__expdef_${++declAnonCounter}`, false);
         d.nodes.push(st.expression);
@@ -707,10 +914,26 @@ for (const item of input.files) {
   // Only the trusted TypeScript parser can certify tokens the graph does not
   // observe. Retain exact bytes for identifiers, strings, calls and delimiters.
   const projectionSpans = [];
+  const destructured = new WeakMap();
   const recordSpans = !rel.endsWith(".astro") && !sf.parseDiagnostics.length && /^[\x00-\x7f]*$/.test(src);
   const arithmeticLeaf = n => ts.isIdentifier(n) || ts.isNumericLiteral(n);
   function walkGlobal(node, parent, instances) {
     instances = factoryScope(node, instances);
+    if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer) {
+      let init = bare(node.initializer);
+      if (ts.isAwaitExpression(init)) init = bare(init.expression);
+      if (ts.isCallExpression(init)) destructured.set(init, node.name);
+    }
+    if (ts.isImportTypeNode(node)) {
+      const mod = node.argument.literal?.text;
+      if (mod?.startsWith("@kj/")) {
+        let name = node.qualifier;
+        while (name && ts.isQualifiedName(name)) name = name.left;
+        if (!externalSymbols.has(mod)) externalSymbols.set(mod, new Set());
+        externalSymbols.get(mod).add(name?.text || "*");
+        pushU(typeSpecs, mod, 128);
+      }
+    }
     if (isClientCand && ts.isCallExpression(node)) noteFactoryCall(node, instances);
     if (recordSpans && projectionSpans.length < 128 && (ts.isNumericLiteral(node) ||
         node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword)) {
@@ -739,6 +962,8 @@ for (const item of input.files) {
             (ts.isIdentifier(node.expression) && node.expression.text === "require")) {
           pushU(specs, txt, 128);
           addImpSym(txt, "*");
+          recordExt(txt);
+          recordContract(txt, destructured.get(node));
         }
       }
       if (wantSyms && ts.isIdentifier(node.expression) && DB_BOOTSTRAP_CALLEES.has(node.expression.text)) {
@@ -789,6 +1014,14 @@ for (const item of input.files) {
     client_api_refs: clientApiRefs,
     factory_calls: factoryCalls,
   };
+  for (const [name, entries] of [["external_pkg_symbols", externalSymbols], ["public_reexports", publicReexports]]) {
+    if (entries.size) rec[name] = Object.fromEntries([...entries].map(([mod, names]) => [mod, [...names].sort()]));
+  }
+  if (item.openapi_client) {
+    rec.client_route_calls = [];
+    collectClientCalls(sf, bare, rec.client_route_calls, item.is_test);
+    if (!item.is_test) for (const call of rec.client_route_calls) pushU(clientApiRefs, call.path, 512);
+  }
 
   if (wantSyms && item.is_client_candidate) collectSurfaces(sf, src, rec, localToImp, moduleTableConsts);
 
@@ -1405,7 +1638,8 @@ def _resolve_ts_spec(src_rel: str, spec: str, files_set: set[str], aliases_or_ct
                     candidates.append(os.path.normpath(tgt).replace("\\", "/"))
     if not candidates:
         return None
-    exts = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.mjs")
+    exts = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+            "/index.ts", "/index.tsx", "/index.js", "/index.mjs")
     for base in candidates:
         b = base.lstrip("./")
         # Strip explicit .js/.mjs ESM suffix pointing to .ts/.tsx source
@@ -1418,6 +1652,118 @@ def _resolve_ts_spec(src_rel: str, spec: str, files_set: set[str], aliases_or_ct
                 if cand in files_set and cand != src_rel:
                     return cand
     return None
+
+
+def _package_entrypoints(root: Path, files: set[str]) -> tuple[str, dict[str, str]]:
+    """Map the root package's public subpaths to tracked source, including dist aliases."""
+    if "package.json" not in files:
+        return "", {}
+    package = _safe_read_json_rel(root, "package.json")
+    name = package.get("name") if isinstance(package, dict) else None
+    if not isinstance(name, str) or not re.fullmatch(r"@kj/[\w.-]+", name):
+        return "", {}
+    if _match_cleanroom(name):
+        _refuse("package name matched clean-room token")
+
+    def targets(value, depth=0):
+        if depth > 12:
+            return
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, (dict, list)):
+            for child in value.values() if isinstance(value, dict) else value:
+                yield from targets(child, depth + 1)
+
+    def resolve(value):
+        for target in targets(value):
+            rel = target.removeprefix("./")
+            if not _validate_rel_spec(rel) or "*" in rel:
+                continue
+            if _match_cleanroom(rel):
+                _refuse("package export matched clean-room token")
+            # Build outputs need not exist in a source checkout. Use the target
+            # basename, since e.g. ./web-push/node is built from web-push-node.ts.
+            base = re.sub(r"(?:\.d)?\.[cm]?[jt]sx?$", "", rel)
+            candidates = [rel, base]
+            if base.startswith(("dist/", "build/", "lib/")):
+                candidates.insert(0, "src/" + base.split("/", 1)[1])
+            for candidate in candidates:
+                resolved = _resolve_ts_spec("package.json", "./" + candidate, files, [])
+                if resolved and resolved.endswith(ROUTE_CODE_EXTS) and not resolved.endswith(TS_DECLARATION_EXTS):
+                    return resolved
+        return ""
+
+    exports = package.get("exports", [package.get("source"), package.get("module"), package.get("main"), "./src/index"])
+    if not isinstance(exports, dict) or not any(key.startswith(".") for key in exports):
+        exports = {".": exports}
+    entries = {key: resolve(value) for key, value in exports.items()
+               if (key == "." or key.startswith("./")) and value is not None and "*" not in key}
+    return name, entries
+
+
+def _package_contract(name, entries, exports, reexports, files, ctx) -> dict:
+    """Read one re-export hop from the original rows, independent of file order."""
+    if not name:
+        return {}
+    public, sources = {}, {}
+    for subpath, entry in sorted(entries.items()):
+        if not entry:
+            public[subpath] = None  # distinction between unresolved and a known empty export list
+            continue
+        names = set(exports.get(entry, []))
+        origins = {entry: ["*"]}
+        for spec, symbols in reexports.get(entry, {}).items():
+            target = _resolve_ts_spec(entry, spec, files, ctx)
+            if not target:
+                continue
+            additional = set(symbols)
+            if "*" in additional:
+                additional.remove("*")
+                additional.update(s for s in exports.get(target, []) if s != "default")
+            names.update(additional)
+            origins[target] = sorted(set(origins.get(target, ())) | additional)
+        public[subpath] = sorted(names)
+        sources[subpath] = origins
+    return {"package_name": name, "package_exports": public, "package_export_sources": sources}
+
+
+_CONTRACT_DECL = re.compile(
+    r"""(?:^|(?<=[;\n]))\s*(import|export)\s+(?:type\s+)?"""
+    r"""(?:(?:([\w$]+)\s*,?\s*)?(\{[^{};]*\}|\*(?:\s+as\s+[\w$]+)?)?\s*from\s*)?"""
+    r"""['"]([^'"\n]+)['"]""", re.M,
+)
+
+
+def _fallback_contracts(text: str, entry: bool) -> tuple[dict, dict, list[str]]:
+    """Static ESM clauses for standalone installations without the TypeScript runtime."""
+    external = collections.defaultdict(set)
+    reexports = collections.defaultdict(set)
+    names = [m[1] for m in TS_EXPORT_FALLBACK_RE.finditer(text)]
+    if re.search(r"\bexport\s+default\b", text):
+        names.append("default")
+    for match in _CONTRACT_DECL.finditer(text):
+        kind, default, clause, mod = match.groups()
+        original, exported = set(), set()
+        if default:
+            original.add("default")
+        if clause and clause.startswith("{"):
+            for part in clause[1:-1].split(","):
+                pair = re.sub(r"^type\s+", "", part.strip()).split()
+                if pair:
+                    original.add(pair[0])
+                    exported.add(pair[-1])
+        elif clause:
+            original.add("*")
+            exported.add(clause.split()[-1])
+        if mod.startswith("@kj/"):
+            external[mod].update(original or {"*"})
+        elif entry and kind == "export" and mod.startswith("."):
+            reexports[mod].update(exported)
+    for clause in re.finditer(r"\bexport\s+(?:type\s+)?\{([^{};]*)\}", text):
+        names.extend(part.split()[-1] for part in clause[1].split(",") if part.strip())
+    for m in re.finditer(r"""\b(?:import|require)\s*\(\s*['"](@kj/[^'"]+)['"]\s*\)(?:\.([\w$]+))?""", text):
+        external[m[1]].add(m[2] if m[2] and m[2] not in ("then", "catch", "finally") else "*")
+    return ({k: sorted(v) for k, v in external.items()}, reexports, list(dict.fromkeys(names)))
 
 
 TS_IMPORT_FALLBACK_RE = re.compile(
@@ -1434,6 +1780,51 @@ GO_EXPORT_RE = re.compile(r'(?m)^(?:func\s+(?:\([^)]*\)\s*)?|(?:type|var|const)\
 RUST_USE_CRATE_RE = re.compile(r'(?m)^\s*(?:pub\s+)?use\s+crate::([A-Za-z0-9_:]+)')
 RUST_MOD_RE = re.compile(r'(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;')
 RUST_PUB_RE = re.compile(r'(?m)^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type)\s+([A-Za-z0-9_]+)')
+
+
+_OPENAPI_PREFIX = re.compile(r"/(?:v1|\.well-known|healthz|readyz|metrics|doctor)(?=[/?#\s$\"'`]|$)")
+
+
+def _client_call_key(row: dict):
+    return row["file"], row["line"], row["path"], row["method"] or ""
+
+
+def _fallback_client_calls(rel: str, text: str):
+    """Resolve literal calls and two-argument path factories when Node is unavailable."""
+    if not _OPENAPI_PREFIX.search(text):
+        return
+    factories = {}
+    for fn in re.finditer(
+        r"\b(?:function\s+|(?:const|let)\s+)([\w$]+)\s*(?:=\s*)?"
+        r"\([^,()]*,\s*(sub|path|suffix)(?:\s*:\s*[\w.]+)?\s*\)\s*"
+        r"(?::\s*string\s*)?(?:=>\s*)?(?:\{\s*return\s+)?"
+        r"`([^`\n]*\})\$\{\2\}`", text,
+    ):
+        if _OPENAPI_PREFIX.search(fn[3]):
+            factories[fn[1]] = fn[3]
+    if factories:
+        def expand(match):
+            prefix = factories.get(match[1])
+            return "`" + prefix + match[3] + "`" if prefix else match[0]
+
+        # Replacing only one-line calls preserves source line numbers.
+        text = re.sub(r"""\b([\w$]+)\([^\n,()]*,[ \t]*(['"`])(/[^'"`\n]*)\2[ \t]*\)""", expand, text)
+    literal = r"""(?P<quote>['"`])(?P<path>[^'"`\n]*)(?P=quote)"""
+    for match in re.finditer(r"(?:\.(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)|\b(fetch))\s*\(\s*" + literal, text):
+        path = re.sub(r"(?<!/)\$\{(?:qs|query|queryString|search|suffix|params)\}$", "", match["path"])
+        path = re.split(r"[?#]", path)[0].rstrip("/")
+        path = re.sub(r"\$?\{[^{}]*\}", "*", path).removeprefix("*")
+        if not _OPENAPI_PREFIX.match(path) or re.search(r"\s", path):
+            continue
+        method = match[1]
+        if match[2]:
+            rest = text[match.end():match.end() + 2048]
+            method = "GET" if re.match(r"\s*\)", rest) else None
+            options = re.match(r"\s*,\s*\{([^}]*)\}", rest)
+            if options:
+                verb = re.search(r"""\bmethod['"]?\s*:\s*['"]([a-zA-Z]+)['"]""", options[1])
+                method = verb[1].upper() if verb else None
+        yield {"path": path, "method": method, "file": rel, "line": text.count("\n", 0, match.start()) + 1}
 
 
 def _is_generated_type_file(rel: str) -> bool:
@@ -2052,6 +2443,12 @@ def _extract_code_graph(
     runtime_edges: dict[str, set[str]] = collections.defaultdict(set)
     type_edges: dict[str, set[str]] = collections.defaultdict(set)
     ext_pkg_imports: dict[str, list[str]] = {}
+    ext_pkg_symbols: dict[str, dict] = {}
+    package_name, entries = _package_entrypoints(root_res, mat_set)
+    entry_files = set(entries.values())
+    public_reexports = {}
+    openapi = any(_openapi_file(f) for f in mat_set)
+    client_calls = []
     exports_map: dict[str, list[str]] = {}
     lang_map: dict[str, str] = {}
     test_api_refs: dict[str, set[str]] = collections.defaultdict(set)
@@ -2063,7 +2460,7 @@ def _extract_code_graph(
     ts_sym_info: dict[str, dict] = {}
     truncated_files = 0
 
-    # Filter code files safely (skip cleanroom, d.ts, vendor, huge files >512KB)
+    # Declaration files contribute package contracts only, never runtime edges.
     ts_files: list[str] = []
     go_files: list[str] = []
     py_files: list[str] = []
@@ -2072,11 +2469,11 @@ def _extract_code_graph(
     for rel in sorted(mat_set if only is None else only):
         if _match_cleanroom(rel):
             continue
-        if rel.endswith(".d.ts") or rel.startswith(("vendor/", "public/", ".next/", "dist/", "build/")):
+        if rel.startswith(("vendor/", "public/", ".next/", "dist/", "build/")):
             continue
         if rel.endswith((*ROUTE_CODE_EXTS, ".astro")):
             ts_files.append(rel)
-            lang_map[rel] = "ts" if rel.endswith((".ts", ".tsx", ".astro")) else "js"
+            lang_map[rel] = "ts" if rel.endswith((".ts", ".tsx", ".mts", ".cts", ".astro")) else "js"
         elif rel.endswith(".go"):
             go_files.append(rel)
             lang_map[rel] = "go"
@@ -2098,8 +2495,7 @@ def _extract_code_graph(
     swift_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
 
     truncated_files = (
-        max(0, len(ts_files) - TS_MAX_FILES)
-        + max(0, len(go_files) - GO_MAX_FILES)
+        max(0, len(go_files) - GO_MAX_FILES)
         + max(0, len(py_files) - PY_MAX_FILES)
         + max(0, len(rs_files) - RS_MAX_FILES)
         + max(0, len(swift_files) - SWIFT_MAX_FILES)
@@ -2128,8 +2524,20 @@ def _extract_code_graph(
             discovery_errors.append(f"workspace package.json exceeded size cap: {', '.join(ts_ctx['skipped_large_pkgs'][:5])}")
         ts_payload_files: list[dict] = []
         ts_sources: dict[str, str] = {}
-        for rel in ts_files[:TS_MAX_FILES]:
+        ts_count = 0
+        for rel in ts_files:
+            declaration = rel.endswith(TS_DECLARATION_EXTS)
+            if ts_count >= TS_MAX_FILES and not declaration:
+                truncated_files += 1
+                continue
             txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
+            if declaration and (not txt or "@kj/" not in txt):
+                lang_map.pop(rel, None)
+                continue
+            ts_count += 1
+            if ts_count > TS_MAX_FILES:
+                truncated_files += 1
+                continue
             if err == "too-large":
                 skipped_large_paths.add(rel)
                 continue
@@ -2143,7 +2551,7 @@ def _extract_code_graph(
             # A token-value-only change can reuse the verified AST projection.
             # Changes to module membership always rerun resolution.
             signature = previous.get("ts_projection", {}).get(rel)
-            if prior_nodes is not None and signature and _same_ts_projection(txt, signature):
+            if prior_nodes is not None and signature and not openapi and _same_ts_projection(txt, signature):
                 ts_parser = "typescript-ast"
                 ts_projection[rel] = signature
                 old = prior_nodes[rel]
@@ -2151,7 +2559,8 @@ def _extract_code_graph(
                     edges[rel].update(old["imports"])
                     type_edges[rel].update(old.get("type_imports", ()))
                     runtime_edges[rel].update(edges[rel] - type_edges[rel])
-                for key, field in (("exports", exports_map), ("external_pkg_imports", ext_pkg_imports)):
+                for key, field in (("exports", exports_map), ("external_pkg_imports", ext_pkg_imports),
+                                   ("external_pkg_symbols", ext_pkg_symbols)):
                     if key in old:
                         field[rel] = old[key]
                 for key, field in (("test_api_refs", test_api_refs), ("client_api_refs", client_api_refs),
@@ -2171,7 +2580,11 @@ def _extract_code_graph(
                 and not rel_low.endswith((".d.ts", ".generated.ts", ".generated.js", ".generated.mjs", ".generated.cjs"))
                 and "api-route-manifest" not in rel_low
             )
-            ts_payload_files.append({"rel": rel, "src": txt, "is_test": is_t_rel, "is_client_candidate": is_client_cand})
+            ts_payload_files.append({"rel": rel, "src": txt, "is_test": is_t_rel, "is_client_candidate": is_client_cand,
+                                     "package_entry": rel in entry_files,
+                                     "openapi_client": openapi and (is_client_cand or rel.startswith("e2e/"))
+                                                       and not _is_generated_type_file(rel)
+                                                       and bool(_OPENAPI_PREFIX.search(txt))})
 
         ts_parsed: dict[str, dict] = {}
         rt = _resolve_ts_runtime_trusted(root_res)
@@ -2241,6 +2654,10 @@ def _extract_code_graph(
                 specs = rec.get("specs", [])
                 type_specs = rec.get("type_specs", [])
                 epkgs = rec.get("ext_pkgs", [])
+                symbols = rec.get("external_pkg_symbols")
+                if rec.get("public_reexports"):
+                    public_reexports[rel] = rec["public_reexports"]
+                client_calls.extend({"file": rel, **call} for call in rec.get("client_route_calls", []))
                 exps = rec.get("exports", [])
                 api_refs = rec.get("api_refs", [])
                 c_api_refs = rec.get("client_api_refs", [])
@@ -2251,7 +2668,11 @@ def _extract_code_graph(
                 txt_no_type = ts_inline_type_imp_fb_re.sub("", ts_type_imp_fb_re.sub("", txt_clean))
                 specs = [m.group(1) or m.group(2) for m in TS_IMPORT_FALLBACK_RE.finditer(txt_no_type)]
                 epkgs = sorted({x for x in (specs + type_specs) if x and (x.startswith("@kj/") or x.startswith("@kjgryboski/"))})
-                exps = list(dict.fromkeys(m.group(1) for m in TS_EXPORT_FALLBACK_RE.finditer(txt_clean)))[:32]
+                symbols, reexports, exps = _fallback_contracts(txt_clean, rel in entry_files)
+                if reexports:
+                    public_reexports[rel] = reexports
+                if rel not in entry_files:
+                    exps = exps[:512]
                 is_t_fb = _is_test_file(rel)
                 rel_low_fb = rel.lower()
                 is_c_fb = (
@@ -2271,6 +2692,15 @@ def _extract_code_graph(
                             raw_refs.append(norm_r)
                 api_refs = raw_refs[:32] if is_t_fb else []
                 c_api_refs = raw_refs[:64] if is_c_fb else []
+                if openapi and is_c_fb and not _is_generated_type_file(rel):
+                    client_calls.extend(_fallback_client_calls(rel, txt_clean))
+            if symbols:
+                ext_pkg_symbols[rel] = symbols
+                epkgs = [*epkgs, *symbols]
+            if rel.endswith(TS_DECLARATION_EXTS):
+                if symbols:
+                    ext_pkg_imports[rel] = sorted(symbols)
+                continue
             if exps:
                 exports_map[rel] = exps
             if epkgs:
@@ -2675,6 +3105,9 @@ def _extract_code_graph(
         "runtime_imported_by": {k: sorted(set(v)) for k, v in sorted(runtime_imported_by.items())},
         "type_imports": {k: sorted(v) for k, v in sorted(type_edges.items()) if v},
         "external_pkg_imports": ext_pkg_imports,
+        "external_pkg_symbols": ext_pkg_symbols,
+        "package_contract": _package_contract(package_name, entries, exports_map, public_reexports, files_set, ts_ctx),
+        "client_route_calls": sorted(client_calls, key=_client_call_key) if openapi else None,
         "imported_by": {k: sorted(set(v)) for k, v in sorted(imported_by.items())},
         "exports": exports_map,
         "tested_by": {k: sorted(set(v)) for k, v in sorted(tested_by.items())},

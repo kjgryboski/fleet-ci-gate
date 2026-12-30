@@ -205,7 +205,7 @@ class MapCliTests(unittest.TestCase):
         self.assertEqual(set(cap["commands"]), {
             "graph", "slice", "blast-radius", "diff-impact", "brief", "health", "hydrate",
             "fleet-graph", "fleet-impact", "overlay", "capabilities",
-            "tests-for", "pack", "risk-rank",
+            "tests-for", "pack", "risk-rank", "invariants",
         })
         self.assertEqual(cap["map_actions"], ["--stdout", "--write", "--check"])
         self.assertEqual(set(cap["exit_codes"]), {"0", "1", "2", "3"})

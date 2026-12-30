@@ -3,6 +3,13 @@
 | Signal | Value |
 |---|---|
 | Changed files | `1` |
+| Review tier | `protected_two_family` |
+| Requires two families | yes |
+| Minimum non-author families | 2 |
+| Protected labels | `migration` |
+| Review reasons | `invariant_error`, `migration_change` |
+| Standing policy | `SA-L232`, `SA-L235`, `SA-L236`, `SA-L238`, `SA-L270` |
+| Invariant errors | 1 |
 | Risk flags | `migration_change`, `rls_disabled_table` |
 | Impacted API routes | `1` |
 | Impacted SQL tables / RPCs | `1` tables / `1` RPCs |

@@ -5,7 +5,7 @@ Features:
   - Hard clean-room guard (exit 2) for `ledgercheck`, `lcui`, `fliff-kalshi-tracker` across
     env (TSGO_LSP_*, GIT_*, FLYWHEEL_BEAD, PWD), CWD, raw/resolved root, sanitized git metadata,
     every migration symlink target, and search roots — cheap checks run before any git probe.
-  - Descriptor-anchored private per-UID cache (v8) with `O_NOFOLLOW|O_NONBLOCK`, owner/object
+  - Descriptor-anchored private per-UID cache with `O_NOFOLLOW|O_NONBLOCK`, owner/object
     checks, permission-aware fingerprinting, graceful read-only fallback, and refusal to cache
     incomplete scans (`disc_errors`, `fp_errors`, `read_errors`).
   - Single-pass PostgreSQL-aware lexer (nested /* */ comments, "..." & $ idents, E'...' escapes,
@@ -35,7 +35,7 @@ import sys
 import time
 from pathlib import Path
 
-CACHE_VERSION = 11
+CACHE_VERSION = 12
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 GIT_ENV_STRIP = (
     "GIT_DIR",
@@ -104,14 +104,29 @@ FUNC_PERM_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 TARGET_FUNC_RE = re.compile(rf"^\s*{QUAL_RE}(?:\s*\((?P<args>.*)\))?\s*$", re.IGNORECASE | re.DOTALL)
+DEFAULT_FUNC_PERM_RE = re.compile(
+    rf"\bALTER\s+DEFAULT\s+PRIVILEGES(?:\s+FOR\s+(?:ROLE|USER)\s+{IDENT_RE}(?:\s*,\s*{IDENT_RE})*)?"
+    rf"(?:\s+IN\s+SCHEMA\s+(?P<schemas>{IDENT_RE}(?:\s*,\s*{IDENT_RE})*))?"
+    r"\s+(?P<verb>REVOKE|GRANT)\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+"
+    r"(?:FUNCTIONS|ROUTINES)\s+(?:FROM|TO)\b", re.IGNORECASE,
+)
 
 TABLE_CREATE_RE = re.compile(
-    rf"\bCREATE\s+(?:UNLOGGED\s+|TEMP(?:ORARY)?\s+)?TABLE\s+(?P<ine>IF\s+NOT\s+EXISTS\s+)?{QUAL_RE}\s*\(",
+    rf"\bCREATE\s+(?:UNLOGGED\s+|(?P<temp>(?:(?:LOCAL|GLOBAL)\s+)?TEMP(?:ORARY)?)\s+)?"
+    rf"TABLE\s+(?P<ine>IF\s+NOT\s+EXISTS\s+)?{QUAL_RE}{END_BOUND}",
     re.IGNORECASE,
 )
+TABLE_TARGET_RE = re.compile(rf"^\s*{QUAL_RE}\s*$")
+TABLE_LIST = rf"{IDENT_RE}(?:\s*\.\s*{IDENT_RE})?(?:\s*,\s*{IDENT_RE}(?:\s*\.\s*{IDENT_RE})?)*"
 TABLE_DROP_RE = re.compile(
-    rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?{QUAL_RE}{END_BOUND}",
+    rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?P<targets>{TABLE_LIST})(?:\s+(?:CASCADE|RESTRICT))?\s*(?:;|$)",
     re.IGNORECASE,
+)
+TABLE_PRIV = r"(?:ALL(?:\s+PRIVILEGES)?|SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|MAINTAIN)"
+TABLE_PERM_RE = re.compile(
+    rf"\b(?P<verb>GRANT|REVOKE)\s+(?P<privs>{TABLE_PRIV}(?:\s*,\s*{TABLE_PRIV})*)\s+ON\s+"
+    rf"(?:(?:TABLE\s+)?(?P<targets>{TABLE_LIST})|ALL\s+TABLES\s+IN\s+SCHEMA\s+(?P<all_schema>{IDENT_RE}))"
+    r"\s+(?:TO|FROM)\b", re.IGNORECASE,
 )
 TABLE_ALTER_RE = re.compile(
     rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?{QUAL_RE}\s+(?P<rest>[^;]+);",
@@ -366,6 +381,10 @@ ANCHORED_ALTER_COL_TYPE_RE = re.compile(
     rf"^\s*ALTER\s+(?:COLUMN\s+)?(?P<col>{IDENT_RE})\s+(?:SET\s+DATA\s+)?TYPE\s+(?P<rest>.+)$",
     re.IGNORECASE | re.DOTALL,
 )
+ANCHORED_NULLABILITY_RE = re.compile(
+    rf"^\s*ALTER\s+(?:COLUMN\s+)?(?P<col>{IDENT_RE})\s+(SET|DROP)\s+NOT\s+NULL\b", re.IGNORECASE,
+)
+TENANT_COLS = frozenset({"tenant_id", "facility_id", "workspace_id"})
 ANCHORED_RENAME_TABLE_RE = re.compile(rf"^\s*RENAME\s+TO\s+(?P<new>{IDENT_RE}){END_BOUND}", re.IGNORECASE)
 ANCHORED_SET_SCHEMA_RE = re.compile(rf"^\s*SET\s+SCHEMA\s+(?P<schema>{IDENT_RE}){END_BOUND}", re.IGNORECASE)
 ANCHORED_RLS_RE = re.compile(r"^\s*(ENABLE|DISABLE|FORCE|NO\s+FORCE)\s+ROW\s+LEVEL\s+SECURITY\b", re.IGNORECASE)
@@ -388,6 +407,9 @@ TYPE_NORM_MAP = {
     "timestamptz": "timestamp with time zone",
     "timestamp": "timestamp without time zone",
     "float8": "double precision",
+    "float": "double precision",
+    "double": "double precision",
+    "char": "character",
     "float4": "real",
     "varchar": "character varying",
 }
@@ -1134,7 +1156,16 @@ def _peek_next_word(text: str, pos: int) -> tuple[str, int, int]:
     return "", j, j
 
 
-def _mark_conditional_if_branches(masked: list[str], start: int, end: int) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+class _DoControls:
+    """Locations within the original migration. Resolve guards only at replay time."""
+    def __init__(self):
+        self.guards: dict[int, tuple[int, int, bool]] = {}
+        self.loops: dict[int, tuple[int, int]] = {}
+
+
+def _mark_conditional_if_branches(
+    masked: list[str], start: int, end: int, controls: _DoControls,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     """Unified quote-aware PL/pgSQL block-stack scanner over unwrapped DO block `[start, end)`.
 
     Tracks IF/ELSIF/ELSEIF/ELSE/END IF, CASE/.../END [CASE], LOOP/.../END LOOP, and
@@ -1218,6 +1249,8 @@ def _mark_conditional_if_branches(masked: list[str], start: int, end: int) -> tu
                     frame["awaiting_then"] = False
                     frame["branch_start"] = abs_e
                     frame["cond_false"] = frame["parent_false"] or bool(STATIC_FALSE_RE.match(cond_expr))
+                    if not frame.get("elsif"):
+                        controls.guards[abs_e] = (frame["cond_start"], abs_s, True)
             elif word in ("ELSIF", "ELSEIF"):
                 if stack and stack[-1]["kind"] == "IF" and stack[-1]["branch_start"] is not None:
                     frame = stack[-1]
@@ -1228,6 +1261,7 @@ def _mark_conditional_if_branches(masked: list[str], start: int, end: int) -> tu
                     else:
                         cond_spans.append((bs, abs_s))
                     frame["cond_start"] = abs_e
+                    frame["elsif"] = True
                     frame["awaiting_then"] = True
                     frame["branch_start"] = None
                     frame["cond_false"] = frame["parent_false"]
@@ -1242,6 +1276,9 @@ def _mark_conditional_if_branches(masked: list[str], start: int, end: int) -> tu
                         cond_spans.append((bs, abs_s))
                     frame["cond_false"] = frame["parent_false"]
                     frame["branch_start"] = abs_e
+                    if bs in controls.guards:
+                        cstart, cend, _ = controls.guards[bs]
+                        controls.guards[abs_e] = (cstart, cend, False)
             elif word == "END":
                 nxt_w, _, nxt_e = _peek_next_word(text, tok_e)
                 if nxt_w in NON_BLOCK_END_NEXT:
@@ -1286,6 +1323,7 @@ def _mark_conditional_if_branches(masked: list[str], start: int, end: int) -> tu
                         # Runtime-dependent `FOR`/`FOREACH`/`WHILE`/`LOOP ... END LOOP;` bodies are conditional.
                         if not frame.get("parent_false") and not _in_false_stack(stack):
                             cond_spans.append((frame["start"], abs_s))
+                            controls.loops[frame["start"]] = (start, abs_s)
                 elif stack:
                     if stack[-1]["kind"] == "CASE":
                         stack.pop()
@@ -1315,10 +1353,13 @@ def _extract_search_path(full_slice: str, masked_slice: str) -> str | None:
     m_sp_end = SEARCH_PATH_STOP_RE.search(sp_after)
     sp_end = m_sp_kw.end() + (m_sp_end.start() if m_sp_end else len(sp_after))
     raw_sp = full_slice[m_sp_kw.end() : sp_end]
-    return compact_ws(raw_sp, 80) or None
+    value = compact_ws(raw_sp, 80)
+    return "" if value.lower() in ("''", "e''") else value or None
 
 
-def strip_comments_and_mask_bodies(sql: str) -> tuple[str, str, list[tuple[int, int, str, bool]], list[tuple[int, int]]]:
+def strip_comments_and_mask_bodies(
+    sql: str, controls: _DoControls | None = None,
+) -> tuple[str, str, list[tuple[int, int, str, bool]], list[tuple[int, int]]]:
     """Single-pass PostgreSQL-aware lexer (zero whole-buffer rebuilds).
 
     Returns:
@@ -1449,7 +1490,7 @@ def strip_comments_and_mask_bodies(sql: str) -> tuple[str, str, list[tuple[int, 
     cond_spans: list[tuple[int, int]] = []
     false_spans: list[tuple[int, int]] = []
     for ds, de in do_ranges:
-        cs, fs = _mark_conditional_if_branches(masked, ds, de)
+        cs, fs = _mark_conditional_if_branches(masked, ds, de, controls or _DoControls())
         cond_spans.extend(cs)
         false_spans.extend(fs)
 
@@ -1556,6 +1597,182 @@ def parse_line_num(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
 
+_TEXT_ATOM = re.compile(r"\s*(?:'((?:''|[^'])*)'|([a-zA-Z_]\w*))\s*(\|\||$)")
+_FORMAT_TOKEN = re.compile(r"%(?:%|(?:([1-9]\d{0,3})\$)?([ILs]))")
+_EXEC_FORMAT = re.compile(r"\bEXECUTE\s+(?:pg_catalog\.)?format\s*\(", re.I)
+
+
+def _static_text(expr: str, bindings: dict[str, str]) -> str | None:
+    """Only string literals and a bound loop variable, optionally joined by ||."""
+    pos = 0
+    parts = []
+    while pos < len(expr):
+        atom = _TEXT_ATOM.match(expr, pos)
+        if not atom:
+            return None
+        literal, var, more = atom.groups()
+        value = literal.replace("''", "'") if literal is not None else bindings.get(var.lower())
+        if value is None:
+            return None
+        parts.append(value)
+        if not more:
+            return "".join(parts)
+        pos = atom.end()
+    return None
+
+
+def _static_format(args: str, bindings: dict[str, str]) -> str | None:
+    values = [_static_text(expr, bindings) for expr in split_top_level_commas(args)]
+    if not values or any(v is None for v in values):
+        return None
+    template = values[0]
+    parts = []
+    pos, index, size = 0, 1, 0
+    while (start := template.find("%", pos)) != -1:
+        token = _FORMAT_TOKEN.match(template, start)
+        if token is None:
+            return None
+        parts.append(template[pos:start])
+        pos = token.end()
+        number, kind = token.groups()
+        if not kind:
+            parts.append("%")
+            continue
+        if number:
+            index = int(number)
+        if index >= len(values):
+            return None
+        value = values[index]
+        index += 1
+        if kind == "I":
+            value = '"' + value.replace('"', '""') + '"'
+        elif kind == "L":
+            value = "'" + value.replace("'", "''") + "'"
+        size += len(value)
+        if size > 65536:
+            return None
+        parts.append(value)
+    return "".join(parts) + template[pos:]
+
+
+def _static_loop(full: str, masked: str, block: int, start: int, end: int) -> tuple[str, list[str]] | None:
+    """Recognize whole, finite loops. Never replay a prefix of a dynamic array."""
+    before = masked[block:start]
+    header = before[before.rfind(";") + 1:]
+    match = re.search(
+        r"\b(?:FOREACH\s+(\w+)\s+IN\s+ARRAY\s+(.+?)|FOR\s+(\w+)\s+IN\s+SELECT\s+"
+        r"(?:pg_catalog\.)?unnest\s*\((.+?)\))\s+LOOP$", header, re.I | re.S,
+    )
+    if not match or re.search(r"\b(?:EXIT|CONTINUE|RETURN)\b", masked[start:end], re.I):
+        return None
+    var = (match[1] or match[3]).lower()
+    if re.search(rf"\b{re.escape(var)}\s*:=|\b(?:FOREACH|FOR)\s+\w+\s+IN\b", masked[start:end], re.I):
+        return None
+    i, j = match.span(2 if match[1] else 4)
+    expr = full[start - len(header) + i:start - len(header) + j].strip()
+    if re.fullmatch(r"\w+", expr):
+        declarations = list(re.finditer(
+            rf"\b{re.escape(expr)}\s+(?:CONSTANT\s+)?(?:text|varchar|name)\s*\[\s*\]\s*"
+            r"(?::=|=|DEFAULT)\s*(ARRAY\s*\[[^;]*\][^;]*);", before, re.I,
+        ))
+        if len(declarations) != 1 or re.search(rf"\b{re.escape(expr)}\s*(?:\[.*?\]\s*)?:=", before, re.I):
+            return None
+        i, j = declarations[0].span(1)
+        expr = full[block + i:block + j]
+    array = re.fullmatch(r"ARRAY\s*\[(.*?)\]\s*(?:::\s*(?:text|varchar|name)\s*\[\s*\])?\s*", expr, re.I | re.S)
+    if not array:
+        return None
+    items = split_top_level_commas(array[1])
+    if len(items) > 256:
+        return None
+    values = [_static_text(item, {}) for item in items]
+    if any(v is None for v in values):
+        return None
+    return var, values
+
+
+def _table_guard(expr: str, bindings: dict[str, str], tables: dict) -> bool | None:
+    """Resolve exact presence tests against the schema as of the IF statement."""
+    expr = expr.strip()
+    reg = re.fullmatch(r"(?:pg_catalog\.)?to_regclass\s*\((.+)\)\s+IS\s+(NOT\s+)?NULL", expr, re.I | re.S)
+    if reg:
+        arg = reg[1].strip()
+        fmt = re.fullmatch(r"(?:pg_catalog\.)?format\s*\((.+)\)", arg, re.I | re.S)
+        target = _static_format(fmt[1], bindings) if fmt else _static_text(arg, bindings)
+        table = TABLE_TARGET_RE.fullmatch(target or "")
+        if not table:
+            return None
+        schema, name = norm_ident(table["schema"]) or "public", norm_ident(table["name"])
+        positive = bool(reg[2])
+    else:
+        exists = re.fullmatch(
+            r"(NOT\s+)?EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+information_schema\.tables\s+WHERE\s+(.+)\)",
+            expr, re.I | re.S,
+        )
+        if not exists:
+            return None
+        fields = {}
+        for term in re.split(r"\s+AND\s+", exists[2].strip(), flags=re.I):
+            eq = re.fullmatch(r"(table_schema|table_name)\s*=\s*(.+)", term, re.I | re.S)
+            if not eq or eq[1].lower() in fields:
+                return None
+            fields[eq[1].lower()] = _static_text(eq[2], bindings)
+        schema, name = fields.get("table_schema", "public"), fields.get("table_name")
+        if not schema or not name:
+            return None
+        positive = not exists[1]
+    rec = tables.get(tbl_key(schema, name), {})
+    return (bool(rec.get("created_in")) and not rec.get("dropped")) == positive
+
+
+def _ordered_events(events, full, masked, controls, spans, tables):
+    """Replay each bounded loop in iteration order. Unknown outer conditions still apply."""
+    loops = {}
+    for start, (block, end) in controls.loops.items():
+        loop = _static_loop(full, masked, block, start, end)
+        if loop:
+            loops[start] = (end, *loop)
+
+    def iterations():
+        i = 0
+        while i < len(events):
+            pos = events[i][0]
+            start = next((a for a, loop in loops.items() if a <= pos < loop[0]), None)
+            if start is None:
+                yield events[i], {}, None, None
+                i += 1
+                continue
+            end, var, values = loops[start]
+            j = i + 1
+            while j < len(events) and events[j][0] < end:
+                j += 1
+            for iteration, value in enumerate(values):
+                for k in range(i, j):
+                    yield events[k], {var: value}, start, iteration
+            i = j
+
+    evaluated = {}
+    ordered_spans = sorted(spans)
+    for (pos, kind, event), bindings, loop, iteration in iterations():
+        conditional = False
+        for start, end in ordered_spans:
+            if start == loop or not start <= pos < end:
+                continue
+            if start not in controls.guards:
+                conditional = True
+                continue
+            a, b, expected = controls.guards[start]
+            key = (a, iteration if loop is not None and a > loop else None)
+            if key not in evaluated:
+                evaluated[key] = _table_guard(full[a:b], bindings, tables)
+            if evaluated[key] is None:
+                conditional = True
+            elif evaluated[key] != expected:
+                break
+        else:
+            yield pos, kind, event, bindings, conditional
+
+
 def extract_balanced_type(rest: str) -> str:
     """Extract SQL column type preserving parenthesized modifiers like numeric(12,2)."""
     rest = rest.strip()
@@ -1577,17 +1794,42 @@ def extract_balanced_type(rest: str) -> str:
     return compact_ws(rest[:out_end], 80)
 
 
+def _column_not_null(rest: str) -> bool:
+    if not re.search(r"\b(?:NOT\s+NULL|PRIMARY\s+KEY)\b", rest, re.I):
+        return False
+    # Quoted defaults and CHECK (x IS NOT NULL) are not column constraints.
+    flat = strip_comments_and_mask_bodies(rest)[1]
+    while "(" in flat:
+        start = flat.index("(")
+        end = find_matching_paren(flat, start)
+        if end == -1:
+            return False
+        flat = flat[:start] + " " + flat[end + 1:]
+    return bool(re.search(r"\b(?:NOT\s+NULL|PRIMARY\s+KEY)\b", flat, re.I))
+
+
 def parse_create_table_columns(body: str) -> list[dict]:
     cols = []
+    primary = set()
+    table_pk = re.compile(rf"^\s*(?:CONSTRAINT\s+{IDENT_RE}\s+)?PRIMARY\s+KEY\s*"
+                          rf"\(\s*(?P<cols>{IDENT_RE}(?:\s*,\s*{IDENT_RE})*)\s*\)", re.I)
     col_head_re = re.compile(rf"^\s*(?P<col>{IDENT_RE})\s+(?P<rest>.+)$", re.DOTALL)
     for item in split_top_level_commas(body):
+        key = table_pk.match(item)
+        if key:
+            primary.update(norm_ident(col) for col in split_top_level_commas(key.group("cols")))
+            continue
         m = col_head_re.match(item)
         if not m:
             continue
         first = norm_ident(m.group("col"))
         if not first or first.lower() in SQL_CONSTRAINT_STARTS:
             continue
-        cols.append({"name": first, "type": extract_balanced_type(m.group("rest"))})
+        cols.append({"name": first, "type": extract_balanced_type(m.group("rest")),
+                     "not_null": _column_not_null(m.group("rest"))})
+    for col in cols:
+        if col["name"] in primary:
+            col["not_null"] = True
     return cols
 
 
@@ -1668,8 +1910,50 @@ def tbl_key(schema: str, name: str) -> str:
     return f"{schema}.{name}"
 
 
-def _is_in_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
-    return any(s <= pos < e for s, e in spans)
+def _policy_clauses(full: str, masked: str) -> tuple[str, dict]:
+    """Read balanced expressions and keep FOR / TO parsing outside predicates."""
+    attrs = {}
+    clause = re.compile(r"\b(USING|WITH\s+CHECK)\s*\(", re.I)
+    first = len(masked)
+    pos = 0
+    while m := clause.search(masked, pos):
+        first = min(first, m.start())
+        close = find_matching_paren(masked, m.end() - 1)
+        if close == -1:
+            break
+        key = "using" if m[1].upper() == "USING" else "with_check"
+        attrs[key] = full[m.end():close].strip()
+        pos = close + 1
+    return masked[:first], attrs
+
+
+def _acl_roles(masked: str, start: int) -> list[str]:
+    roles = re.match(rf"\s*({IDENT_RE}(?:\s*,\s*{IDENT_RE})*)", masked[start:])
+    return [norm_ident(x) for x in split_top_level_commas(roles[1])] if roles else []
+
+
+def _apply_acl(rec: dict, verb: str, roles: list[str], privs: str = "EXECUTE") -> None:
+    """Track explicit grants separately from implicit or unknown PUBLIC access."""
+    acl = rec.setdefault("acl", {})
+    privileges = {v.strip().upper() for v in privs.split(",")}
+    all_privs = privs.upper().startswith("ALL")
+    if all_privs:
+        privileges = {"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN"}
+    for role in roles:
+        current = set(acl.get(role, []))
+        if verb == "GRANT":
+            current |= privileges
+        else:
+            current -= privileges
+        if current:
+            acl[role] = sorted(current)
+        else:
+            acl.pop(role, None)
+        if role == "public":
+            if "EXECUTE" in privileges:
+                rec["revoked_public"] = verb == "REVOKE"
+            elif all_privs and verb == "REVOKE":
+                rec["revoked_public"] = True
 
 
 def build_index(root: Path) -> tuple[dict, float]:
@@ -1679,12 +1963,21 @@ def build_index(root: Path) -> tuple[dict, float]:
 
     functions: dict[str, dict] = {}
     tables: dict[str, dict] = {}
+    function_defaults: dict[str, dict] = {}
+    temporary: set[str] = set()
     views: dict[str, dict] = {}
     read_errors: list[dict] = list(disc_errors)
     seen_err_files = {e["file"] for e in read_errors}
     for de in disc_errors:
         sys.stderr.write(f"sql-rpc-map: WARNING: migration discovery error {de['file']}: {de['error']}\n")
     seq_counter = 0
+
+    def initial_acl(schema: str) -> dict:
+        defaults = {**function_defaults.get("", {}), **function_defaults.get(schema, {})}
+        return {
+            "revoked_public": not defaults.get("public", True),
+            "acl": {role: ["EXECUTE"] for role, allowed in defaults.items() if allowed},
+        }
 
     def ensure_func(schema: str, name: str, sig: str) -> dict:
         key = fn_key(schema, name, sig)
@@ -1702,6 +1995,7 @@ def build_index(root: Path) -> tuple[dict, float]:
                 "definitions": [],
                 "alters": [],
                 "grants": [],
+                **initial_acl(schema),
                 "sql_files": [],
             }
             functions[key] = rec
@@ -1758,24 +2052,24 @@ def build_index(root: Path) -> tuple[dict, float]:
 
     def replay_chunk(
         rel: str,
-        full: str,
-        masked: str,
-        line_offset: int,
-        cond_spans: list[tuple[int, int]],
-        const_execs: list[tuple[int, int, str, bool]] | None = None,
+        sql: str,
         force_cond: bool = False,
         exec_depth: int = 0,
         fixed_line: int | None = None,
     ) -> None:
         nonlocal seq_counter
+        controls = _DoControls()
+        full, masked, const_execs, cond_spans = strip_comments_and_mask_bodies(sql, controls)
         events: list[tuple[int, str, object]] = []
         for regex, kind in (
             (FUNC_CREATE_RE, "fn_create"),
             (FUNC_DROP_RE, "fn_drop"),
             (FUNC_ALTER_RE, "fn_alter"),
             (FUNC_PERM_RE, "fn_perm"),
+            (DEFAULT_FUNC_PERM_RE, "fn_defaults"),
             (TABLE_CREATE_RE, "tbl_create"),
             (TABLE_DROP_RE, "tbl_drop"),
+            (TABLE_PERM_RE, "tbl_perm"),
             (TABLE_ALTER_RE, "tbl_alter"),
             (POLICY_DROP_RE, "pol_drop"),
             (POLICY_CREATE_RE, "pol_create"),
@@ -1785,35 +2079,57 @@ def build_index(root: Path) -> tuple[dict, float]:
             (TRIGGER_CREATE_RE, "trig_create"),
             (VIEW_DROP_RE, "view_drop"),
             (VIEW_CREATE_RE, "view_create"),
+            (_EXEC_FORMAT, "format_exec"),
         ):
             for m in regex.finditer(masked):
                 events.append((m.start(), kind, m))
         # Merge constant EXECUTE '...' snippets INTO the same source-position-ordered event stream!
-        for pos, exec_line, unesc_sql, exec_cond in const_execs or []:
-            events.append((pos, "const_exec", (exec_line, unesc_sql, exec_cond)))
+        for pos, _, unesc_sql, _ in const_execs:
+            events.append((pos, "const_exec", unesc_sql))
         events.sort(key=lambda e: e[0])
 
-        for pos, kind, m in events:
-            if kind == "const_exec":
+        for pos, kind, m, bindings, conditional in _ordered_events(events, full, masked, controls, cond_spans, tables):
+            line = fixed_line if fixed_line is not None else parse_line_num(masked, pos)
+            is_cond = force_cond or conditional
+            if kind in ("const_exec", "format_exec"):
                 if exec_depth >= 4:
                     continue
-                exec_line, unesc_sql, exec_cond = m
-                src_line = fixed_line if fixed_line is not None else (line_offset + parse_line_num(masked, pos) - 1)
+                if kind == "format_exec":
+                    close = find_matching_paren(masked, m.end() - 1)
+                    if close == -1 or not re.match(r"\s*(?:;|$)", masked[close + 1:]):
+                        continue
+                    unesc_sql = _static_format(full[m.end():close], bindings)
+                    if not unesc_sql or not DDL_KW_RE.search(unesc_sql):
+                        continue
+                else:
+                    unesc_sql = m
                 # Ensure semicolon terminator so semicolon-required DDL regexes match inside EXECUTE strings.
                 norm_sql = unesc_sql if unesc_sql.rstrip().endswith(";") else (unesc_sql + ";")
-                ef, em, sub_execs, sub_conds = strip_comments_and_mask_bodies(norm_sql)
-                replay_chunk(
-                    rel, ef, em, exec_line, sub_conds,
-                    const_execs=sub_execs, force_cond=(force_cond or exec_cond), exec_depth=exec_depth + 1,
-                    fixed_line=src_line,
-                )
+                replay_chunk(rel, norm_sql, is_cond, exec_depth + 1, line)
                 continue
 
             seq_counter += 1
-            line = fixed_line if fixed_line is not None else (line_offset + parse_line_num(masked, pos) - 1)
-            is_cond = force_cond or _is_in_spans(pos, cond_spans)
+            if kind in ("tbl_create", "tbl_alter", "pol_create", "pol_alter", "pol_drop",
+                        "trig_drop", "trig_alter", "trig_create"):
+                target = norm_ident(m["name"] if kind.startswith("tbl_") else m["table"])
+                if norm_ident(m["schema"]) == "pg_temp":
+                    continue
+                if kind == "tbl_create" and m["temp"]:
+                    if not is_cond:
+                        temporary.add(target)
+                    continue
+                if not m["schema"] and target in temporary:
+                    continue
 
-            if kind == "fn_create":
+            if kind == "fn_defaults":
+                if not is_cond:
+                    roles = _acl_roles(masked, m.end())
+                    for schema in split_top_level_commas(m["schemas"] or "") or [""]:
+                        defaults = function_defaults.setdefault(norm_ident(schema), {})
+                        for role in roles:
+                            defaults[role] = m["verb"].upper() == "GRANT"
+
+            elif kind == "fn_create":
                 schema = norm_ident(m.group("schema")) or "public"
                 name = norm_ident(m.group("name"))
                 open_p = m.end() - 1
@@ -1866,6 +2182,8 @@ def build_index(root: Path) -> tuple[dict, float]:
                         )
                     add_unique_file(rec, rel)
                     continue
+                if rec["dropped"]:
+                    rec.update(initial_acl(schema))
                 rec["dropped"] = False
                 rec["security_uncertain"] = False
                 rec["definitions"].append(
@@ -1906,6 +2224,8 @@ def build_index(root: Path) -> tuple[dict, float]:
                     else:
                         rec["dropped"] = True
                         rec["security_uncertain"] = False
+                        rec["acl"] = {}
+                        rec["revoked_public"] = False
                         rec["alters"].append({"file": rel, "line": line, "op": "DROP"})
                     add_unique_file(rec, rel)
 
@@ -2009,9 +2329,13 @@ def build_index(root: Path) -> tuple[dict, float]:
                                     matched_keys.append(k)
                 for k in matched_keys:
                     rec = functions[k]
+                    if rec["dropped"]:
+                        continue
                     if is_cond:
                         rec["has_conditional_ddl"] = True
                         rec["conditional_events"].append({"file": rel, "line": line, "op": m.group("verb").upper()})
+                    else:
+                        _apply_acl(rec, m["verb"].upper(), _acl_roles(masked, m.end()))
                     rec["grants"].append(
                         {"file": rel, "line": line, "seq": seq_counter, "verb": m.group("verb").upper(), "stmt": snippet, "conditional": is_cond}
                     )
@@ -2021,7 +2345,11 @@ def build_index(root: Path) -> tuple[dict, float]:
                 schema = norm_ident(m.group("schema")) or "public"
                 name = norm_ident(m.group("name"))
                 is_ine = bool(m.group("ine"))
-                open_p = m.end() - 1
+                open_p = m.end()
+                while open_p < len(masked) and masked[open_p].isspace():
+                    open_p += 1
+                if masked[open_p:open_p + 1] != "(":
+                    continue
                 close_p = find_matching_paren(masked, open_p)
                 if close_p == -1:
                     continue
@@ -2040,6 +2368,8 @@ def build_index(root: Path) -> tuple[dict, float]:
                     continue
                 if rec["dropped"]:
                     rec["columns"] = {}
+                    rec["acl"] = {}
+                    rec["revoked_public"] = False
                     rec["policies"] = {}
                     rec["triggers"] = {}
                     rec["foreign_keys"] = []
@@ -2053,7 +2383,7 @@ def build_index(root: Path) -> tuple[dict, float]:
                     rec["created_in"] = f"{rel}:{line}"
                 tbl_body_full = full[open_p + 1 : close_p]
                 for col in parse_create_table_columns(tbl_body_full):
-                    rec["columns"][col["name"]] = {"type": col["type"], "file": rel, "line": line}
+                    rec["columns"][col["name"]] = {"type": col["type"], "not_null": col["not_null"], "file": rel, "line": line}
                 tbl_body_masked = masked[open_p + 1 : close_p]
                 for fkm in FK_REF_RE.finditer(tbl_body_masked):
                     fk_pair = [norm_ident(fkm.group("schema")) or schema, norm_ident(fkm.group("table"))]
@@ -2061,13 +2391,30 @@ def build_index(root: Path) -> tuple[dict, float]:
                         rec["foreign_keys"].append(fk_pair)
                 add_unique_file(rec, rel)
 
-            elif kind == "tbl_drop":
-                schema = norm_ident(m.group("schema")) or "public"
-                name = norm_ident(m.group("name"))
-                tk = tbl_key(schema, name)
-                if tk in tables:
+            elif kind in ("tbl_drop", "tbl_perm"):
+                targets = []
+                if kind == "tbl_perm" and m["all_schema"]:
+                    targets = [k for k, t in tables.items() if t["schema"] == norm_ident(m["all_schema"])]
+                else:
+                    for raw in split_top_level_commas(m["targets"]):
+                        target = TABLE_TARGET_RE.fullmatch(raw)
+                        if not target:
+                            continue
+                        schema = norm_ident(target["schema"])
+                        name = norm_ident(target["name"])
+                        if schema == "pg_temp" or (not schema and name in temporary):
+                            if kind == "tbl_drop" and not is_cond:
+                                temporary.discard(name)
+                            continue
+                        targets.append(tbl_key(schema or "public", name))
+                for tk in targets:
+                    if tk not in tables or tables[tk]["dropped"]:
+                        continue
                     rec = tables[tk]
-                    if is_cond:
+                    if kind == "tbl_perm":
+                        if not is_cond:
+                            _apply_acl(rec, m["verb"].upper(), _acl_roles(masked, m.end()), m["privs"])
+                    elif is_cond:
                         rec["has_conditional_ddl"] = True
                         rec["rls_uncertain"] = True
                         rec["rls_forced_uncertain"] = True
@@ -2168,7 +2515,8 @@ def build_index(root: Path) -> tuple[dict, float]:
                                 continue
                             if col_ine and col in rec["columns"]:
                                 continue
-                            rec["columns"][col] = {"type": extract_balanced_type(ma.group("rest")), "file": rel, "line": line}
+                            rec["columns"][col] = {"type": extract_balanced_type(ma.group("rest")),
+                                                   "not_null": _column_not_null(ma["rest"]), "file": rel, "line": line}
                             touched = True
                         continue
                     md = ANCHORED_DROP_COL_RE.match(part)
@@ -2198,6 +2546,13 @@ def build_index(root: Path) -> tuple[dict, float]:
                             rec["columns"][new_c] = info
                             touched = True
                         continue
+                    nullability = ANCHORED_NULLABILITY_RE.match(part)
+                    if nullability:
+                        col = norm_ident(nullability["col"])
+                        if not is_cond and col in rec["columns"]:
+                            rec["columns"][col]["not_null"] = nullability[2].upper() == "SET"
+                            touched = True
+                        continue
                     mat = ANCHORED_ALTER_COL_TYPE_RE.match(part)
                     if mat:
                         col = norm_ident(mat.group("col"))
@@ -2206,7 +2561,7 @@ def build_index(root: Path) -> tuple[dict, float]:
                             rec["conditional_events"].append({"file": rel, "line": line, "op": f"ALTER COLUMN {col} TYPE"})
                             touched = True
                             continue
-                        rec["columns"][col] = {"type": extract_balanced_type(mat.group("rest")), "file": rel, "line": line}
+                        rec["columns"].setdefault(col, {}).update(type=extract_balanced_type(mat["rest"]), file=rel, line=line)
                         touched = True
                         continue
                 if touched:
@@ -2251,14 +2606,19 @@ def build_index(root: Path) -> tuple[dict, float]:
                         rec["policy_history"].append({"op": "RENAME", "old": pkey, "new": new_key, "file": rel, "line": line, "conditional": False})
                         add_unique_file(rec, rel)
                         continue
-                mc = POLICY_FOR_RE.search(tail_masked)
-                mt = POLICY_TO_RE.search(tail_masked)
-                roles_val = compact_ws(tail_full[mt.start(1) : mt.end(1)], 100) if mt else None
+                prefix, clauses = _policy_clauses(tail_full, tail_masked)
+                mc = POLICY_FOR_RE.search(prefix)
+                mt = POLICY_TO_RE.search(prefix)
+                roles_val = tail_full[mt.start(1):mt.end(1)].strip() if mt else None
                 if kind == "pol_create":
                     cmd = mc.group(1).upper() if mc else "ALL"
                     roles = roles_val or "PUBLIC"
                     if not (is_cond and pkey in rec["policies"]):
-                        rec["policies"][pkey] = {"name": pkey, "command": cmd, "roles": roles, "file": rel, "line": line, "conditional": is_cond}
+                        rec["policies"][pkey] = {
+                            "name": pkey, "command": cmd, "roles": roles, "file": rel, "line": line,
+                            "permissive": not bool(re.search(r"\bAS\s+RESTRICTIVE\b", prefix, re.I)),
+                            "conditional": is_cond, **clauses,
+                        }
                     rec["policy_history"].append({"op": "CREATE", "name": pkey, "command": cmd, "file": rel, "line": line, "conditional": is_cond})
                 else:
                     if is_cond:
@@ -2268,6 +2628,7 @@ def build_index(root: Path) -> tuple[dict, float]:
                     existing = rec["policies"].get(pkey) or {"name": pkey, "command": "ALL", "roles": "PUBLIC"}
                     if roles_val:
                         existing["roles"] = roles_val
+                    existing.update(clauses)
                     existing["file"] = rel
                     existing["line"] = line
                     rec["policies"][pkey] = existing
@@ -2355,8 +2716,8 @@ def build_index(root: Path) -> tuple[dict, float]:
                 seen_err_files.add(rel)
             sys.stderr.write(f"sql-rpc-map: WARNING: unreadable migration {rel}: {e}\n")
             continue
-        full, masked, const_execs, cond_spans = strip_comments_and_mask_bodies(raw)
-        replay_chunk(rel, full, masked, 1, cond_spans, const_execs=const_execs, force_cond=False)
+        temporary.clear()
+        replay_chunk(rel, raw)
 
     for fe in fp_errors:
         if fe["file"] not in seen_err_files:
@@ -2570,7 +2931,10 @@ def cmd_rpc(root: Path, target: str, prod_only: bool, show_history: bool, as_jso
         print(f"  Latest:   {latest['file']}:{latest['line']}")
         print(f"  Args:     ({latest['args']})")
         print(f"  Returns:  {latest['returns'] or '(unspecified)'}")
-        sp = f", search_path={latest['search_path']}" if latest.get("search_path") else ""
+        path = latest.get("search_path")
+        if path == "":
+            path = "''"
+        sp = f", search_path={path}" if path is not None else ""
         unc = " [UNCERTAIN]" if (primary.get("security_uncertain") or any(m.get("has_conditional_ddl") for m in matches)) else ""
         print(f"  Security: {latest['security']}{unc}{sp}")
         cond_ev = out.get("conditional_events") or []
@@ -2738,8 +3102,12 @@ def cmd_dump(root: Path, as_json: bool) -> int:
         fns_by_name.setdefault(sn[1], []).append(k)
 
     def _search_path_schemas(sp: str | None, fallback_schema: str) -> list[str]:
+        # An explicitly empty path permits schema-qualified application
+        # references only. Missing SET keeps the conservative lookup below.
+        if sp == "":
+            return []
         out_s: list[str] = []
-        if sp:
+        if sp is not None:
             for tok in re.split(r"[,\s]+", sp):
                 c = norm_ident(tok.strip())
                 if c and c not in ("pg_temp", "pg_catalog") and c not in out_s:
@@ -2754,6 +3122,8 @@ def cmd_dump(root: Path, as_json: bool) -> int:
         if sch:
             cand = tbl_key(sch, tname)
             return [cand] if cand in active_table_keys else []
+        if not sp_schemas:
+            return []
         for s in sp_schemas:
             cand = tbl_key(s, tname)
             if cand in active_table_keys:
@@ -2764,6 +3134,8 @@ def cmd_dump(root: Path, as_json: bool) -> int:
     def _resolve_fn_pair(sch: str, fname: str, sp_schemas: list[str], self_key: str) -> list[str]:
         if sch:
             return [k for k in fns_by_sn.get((sch, fname), []) if k != self_key]
+        if not sp_schemas:
+            return []
         for s in sp_schemas:
             hits = [k for k in fns_by_sn.get((s, fname), []) if k != self_key]
             if hits:
@@ -2816,6 +3188,12 @@ def cmd_dump(root: Path, as_json: bool) -> int:
             "arg_types": rec.get("arg_types", ""),
             "security": sec,
             "security_uncertain": bool(rec.get("security_uncertain", False)),
+            "search_path": (latest or {}).get("search_path"),
+            "returns_trigger": bool(re.match(r"^(?:pg_catalog\.)?(?:event_)?trigger\b",
+                                             (latest or {}).get("returns", ""), re.I)),
+            "revoked_public": rec["revoked_public"],
+            "granted_roles": sorted(rec["acl"]),
+            "anon_execute": not rec["revoked_public"] or "anon" in rec["acl"],
             "dropped": bool(rec.get("dropped", False)),
             "file": fpath,
             "line": fline,
@@ -2865,6 +3243,8 @@ def cmd_dump(root: Path, as_json: bool) -> int:
 
     tables_out = {}
     for k, rec in sorted(idx["tables"].items()):
+        if rec["dropped"]:
+            continue
         created_in = rec.get("created_in") or ""
         tfile, tline = "", 0
         if isinstance(created_in, str) and ":" in created_in:
@@ -2887,15 +3267,20 @@ def cmd_dump(root: Path, as_json: bool) -> int:
             "schema": rec.get("schema", "public"),
             "dropped": bool(rec.get("dropped", False)),
             "created_in": created_in,
+            "defined": bool(created_in),
+            "tenant_not_null_cols": sorted(c for c in TENANT_COLS if rec["columns"].get(c, {}).get("not_null")),
+            "revoked_public": bool(rec.get("revoked_public")) and "public" not in rec.get("acl", {}),
+            "granted_roles": sorted(rec.get("acl", {})),
             "file": tfile,
             "line": tline,
             "sql_files": list(rec.get("sql_files") or []),
-            "rls_enabled": bool(rec.get("rls_enabled", False)),
+            "rls_enabled": bool(rec["rls_enabled"]) if created_in else rec["rls_enabled"],
             "rls_forced": rls_forced,
             "force_rls": rls_forced,
             "rls_uncertain": bool(rec.get("rls_uncertain", False)),
             "rls_forced_uncertain": bool(rec.get("rls_forced_uncertain", False)),
-            "policies": list(rec.get("policies", {}).values()),
+            "policies": [{"permissive": True, "using": None, "with_check": None, **p}
+                         for p in rec["policies"].values()],
             "triggers": list(rec.get("triggers", {}).values()),
             **({"foreign_keys": fks} if fks else {}),
             **({"referenced_by_rpcs": ref_rpcs} if ref_rpcs else {}),
@@ -2912,7 +3297,7 @@ def cmd_dump(root: Path, as_json: bool) -> int:
         "read_errors": idx.get("read_errors", []),
         "migration_count": idx["migration_count"],
         "function_count": idx["function_count"],
-        "table_count": idx["table_count"],
+        "table_count": len(tables_out),
         "view_count": len(views_out),
         "functions": funcs_out,
         "tables": tables_out,

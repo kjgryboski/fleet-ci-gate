@@ -21,7 +21,7 @@ def _invalidates_graph(path: str) -> bool:
         _match_cleanroom(path) or _validate_rel_spec(path) != path
         or name in INCREMENTAL_INVALIDATOR_BASENAMES or path in INCREMENTAL_INVALIDATOR_EXACT
         or path.startswith((*DISCOVERY_ROOTS, "api/openapi/"))
-        or fnmatch.fnmatchcase(name, "tsconfig*.json") or path.lower().endswith((".sql", ".d.ts"))
+        or fnmatch.fnmatchcase(name, "tsconfig*.json") or path.lower().endswith((".sql", *TS_DECLARATION_EXTS))
         or _is_generated_type_file(path)
         or SQLITE_SCHEMA_RE.match(path)
         or (path.endswith(".go") and not path.endswith("_test.go") and ("httpapi/" in path or name in ("router.go", "routes.go")))
@@ -113,6 +113,10 @@ def _overlay_reparse_set(
     facts = graph["analysis"]
     delta = added | modified | deleted
     if not (added | modified) <= files:
+        return None
+    # A provider edit can change both the public export set and the origins
+    # of aliases. A partial source batch cannot reconstruct these globally.
+    if graph.get("package_name") and any(p.endswith(ROUTE_CODE_EXTS) for p in delta):
         return None
     if any(row.get("file") in delta for row in graph["nodes"]["sql_tables"].values()):
         return None
@@ -509,8 +513,12 @@ def _apply_incremental_overlay(
             _load_section("_10_walk_stacks")
             if _detect_stacks(root, sorted(files)) != graph["stacks"]:
                 return False
-            caps = (((*ROUTE_CODE_EXTS, ".astro"), TS_MAX_FILES), (".go", GO_MAX_FILES), (".py", PY_MAX_FILES))
-            if any(sum(f.endswith(exts) for f in files) > cap for exts, cap in caps):
+            # Declaration edits invalidate the overlay. Only indexed declarations count.
+            ts_count = sum(f.endswith((*ROUTE_CODE_EXTS, ".astro")) and
+                           (not f.endswith(TS_DECLARATION_EXTS) or f in graph["nodes"]["files"])
+                           for f in files)
+            if ts_count > TS_MAX_FILES or any(sum(f.endswith(ext) for f in files) > cap
+                                              for ext, cap in ((".go", GO_MAX_FILES), (".py", PY_MAX_FILES))):
                 return False
         reparse = _overlay_reparse_set(root, graph, files, added, modified, deleted)
         if reparse is None:
@@ -536,7 +544,7 @@ def _apply_incremental_overlay(
                 stats["ts_parser"] = cg["ts_parser"]
             if cg["ts_parser"] != stats["ts_parser"]:
                 return False
-        if deleted and not any(f.endswith((*ROUTE_CODE_EXTS, ".astro")) and not f.endswith(".d.ts") for f in files):
+        if deleted and not ts_count:
             stats["ts_parser"] = "none"
         touched = reparse | deleted
         directives = set(cg["use_server"])
@@ -565,6 +573,9 @@ def _apply_incremental_overlay(
                 facts[key].pop(path, None)
             facts[key].update(fresh[key])
         affected = _patch_code_nodes(graph, cg, files, touched)
+        if cg["client_route_calls"] is not None:
+            calls = [row for row in graph.get("client_route_calls", []) if row["file"] not in touched]
+            graph["client_route_calls"] = sorted(calls + cg["client_route_calls"], key=_client_call_key)
         if not _patch_sql(graph, root, files, cg, touched, refreshed, old_edges, old_symbols):
             return False
         if clients_changed or refreshed:

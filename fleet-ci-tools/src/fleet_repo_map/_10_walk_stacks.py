@@ -274,7 +274,7 @@ def _detect_stacks(root_res: Path, files: list[str]) -> list[str]:
 
     if "api/go.mod" in files or "go.mod" in files:
         stacks.append("go")
-    if "api/SCHEMA_SNAPSHOT.sql" in files or any(f.startswith("api/openapi/") for f in files):
+    if "api/SCHEMA_SNAPSHOT.sql" in files or any(f.startswith("api/openapi/") or _openapi_file(f) for f in files):
         stacks.append("openapi-postgres")
     if "Cargo.toml" in files:
         stacks.append("rust")
