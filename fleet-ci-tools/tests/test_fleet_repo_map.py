@@ -29,6 +29,10 @@ class TestFleetRepoMap(unittest.TestCase):
             timeout=20,
         )
 
+    def test_standalone_executable_matches_modules(self):
+        builder = TOOL_PATH.parents[1] / "scripts" / "build_fleet_repo_map.py"
+        subprocess.run([sys.executable, str(builder), "--check"], check=True)
+
     def test_version(self):
         r = self._run("--version")
         self.assertEqual(r.returncode, 0)

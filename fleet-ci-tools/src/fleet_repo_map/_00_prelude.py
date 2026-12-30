@@ -1,0 +1,522 @@
+"""Exit codes: 0=OK, 1=stale/missing map or broken manifest/index, 2=clean-room/invalid arg, 3=git operational error.
+
+Deterministic, polyglot, zero-daemon repository map generator & manifest link verifier.
+
+Uses `markdown-it-py` (CommonMark) for `docs/INDEX.md` local-link verification (fails closed if absent).
+
+Generates compact, zero-timestamp, zero-SHA Markdown repository maps (`<=250` lines default)
+from live repository structure and sibling static analyzers (`route-auth-map`, `sql-rpc-map`).
+
+Features:
+  - Hard clean-room guard (exit 2) for `ledgercheck`, `lcui`, `fliff-kalshi-tracker` across
+    --root, --target, CWD, GIT_*/TSGO_LSP_* env vars, symlinked ancestors/targets, sanitized
+    git metadata (incl. nested repo subdirs and all remotes; fail-closed when `.git` exists),
+    and propagated exit-2 refusals from sibling analyzers.
+  - Ancestor-symlink-safe, root-contained reads and atomic `dir_fd` + `O_NOFOLLOW` +
+    `O_CREAT|O_EXCL` + `os.replace` writes.
+  - Full-file mode and fenced-block mode (`<!-- fleet-repo-map:start -->` /
+    `<!-- fleet-repo-map:end -->`). Fails closed (exit 2) on missing, duplicate, or inverted markers.
+  - `--check` verifies LF-normalized freshness of target map AND validates
+    `.codex/context-manifest.json` required regular-file paths + local links in `docs/INDEX.md`
+    (ignoring code blocks and supporting optional link titles).
+  - Auto-detected adapters: Universal, Next.js + Supabase, Next.js + Turso/Drizzle,
+    Go + Next + Postgres + OpenAPI, Rust Workspace, Python / Swift / Design Library.
+  - `--no-cache` guarantees zero cache writes (skips `sql-rpc-map` unless it advertises `--no-cache`).
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import ast
+import difflib
+import fnmatch
+import gzip
+import hashlib
+import zlib
+import time
+import errno
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import datetime
+import tempfile
+import urllib.parse
+import uuid
+import zipfile
+from pathlib import Path
+
+TOOL_VERSION = "2.4.1"
+VERSION = TOOL_VERSION
+CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
+FENCE_START = "<!-- fleet-repo-map:start -->"
+FENCE_END = "<!-- fleet-repo-map:end -->"
+SUPABASE_KNOWN_CATALOGS = (
+    "docs/reference/route-rpc-catalog.md",
+    "docs/generated/table-acl-posture.json",
+    "docs/generated/container-catalog.md",
+    "docs/generated/permission-matrix.md",
+    "docs/generated/financial-sql-entry-catalog.json",
+)
+SQL_MIGRATION_ROOT_PREFIXES = (
+    "supabase/migrations/",
+    "packages/migrate/",
+    "db/migrations/",
+    "api/schema/",
+)
+GIT_ENV_STRIP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+PATH_ENV_HINT_KEYS = ("XDG_RUNTIME_DIR", "PWD", "FLEET_CI_TOOLS_NODE_MODULES", "TSGO_NATIVE_BIN", "FLEET_REPO_MAP_CACHE_DIR", "FLEET_REPO_MAP_STATE_DIR")
+PRUNE_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    ".next",
+    ".turbo",
+    ".cache",
+    "dist",
+    "build",
+    "target",
+    ".beads",
+    "coverage",
+    "vendor",
+    "playwright-report",
+    "test-results",
+    "__pycache__",
+    ".venv",
+    "venv",
+})
+ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12})(?:[-_].*)?$", re.I)
+HTTP_METHODS_LOWER = ("get", "post", "put", "patch", "delete", "head", "options")
+
+
+def _prune_dir(name: str) -> bool:
+    return name in PRUNE_DIRS or bool(ARCHIVE_SNAPSHOT_DIR_RE.fullmatch(name))
+
+
+def _in_archive_snapshot(rel: str) -> bool:
+    return any(ARCHIVE_SNAPSHOT_DIR_RE.fullmatch(seg) for seg in rel.split("/")[:-1])
+
+
+def _match_cleanroom(val: str) -> str | None:
+    low = (val or "").lower()
+    for tok in CLEANROOM_TOKENS:
+        if tok in low:
+            return tok
+    return None
+
+
+def _refuse(reason: str) -> None:
+    sys.stderr.write(f"fleet-repo-map: refused on clean-room boundary ({reason})\n")
+    raise SystemExit(2)
+
+
+def _check_path_cleanroom(raw_val: str, label: str, split_pathsep: bool = False) -> None:
+    parts = raw_val.split(os.pathsep) if split_pathsep else [raw_val]
+    for part in parts:
+        p = part.strip()
+        if not p:
+            continue
+        hit = _match_cleanroom(p)
+        if hit:
+            _refuse(f"{label} matched {hit!r}")
+        if "/" in p or "\\" in p or p.startswith(".") or os.path.lexists(p):
+            try:
+                rp = str(Path(p).resolve())
+            except (OSError, RuntimeError):
+                rp = os.path.realpath(p)
+            hit = _match_cleanroom(rp)
+            if hit:
+                _refuse(f"{label}_resolved matched {hit!r}")
+
+
+def _sanitized_git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for k in list(env.keys()):
+        if k in GIT_ENV_STRIP or k.startswith("GIT_"):
+            env.pop(k, None)
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _git_cmd(root: Path, args: list[str]) -> list[str]:
+    return ["git", "-c", "safe.directory=*", "-c", "core.fsmonitor=false", "-C", str(root), *args]
+
+
+def _check_git_cleanroom(root: Path) -> None:
+    if not root.is_dir():
+        return
+    has_git = os.path.lexists(root / ".git")
+    git_discovered = False
+    env = _sanitized_git_env()
+    try:
+        r = subprocess.run(
+            _git_cmd(root, ["rev-parse", "--git-common-dir", "--show-toplevel"]),
+            env=env,
+            capture_output=True,
+            text=True,
+            errors="surrogateescape",
+            timeout=5,
+        )
+        if r.returncode == 0:
+            git_discovered = True
+            for ln in r.stdout.splitlines():
+                _check_path_cleanroom(ln, "git:rev-parse")
+        elif has_git:
+            _refuse("git:rev-parse failed on git repository")
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        if has_git:
+            _refuse(f"git:rev-parse error ({type(exc).__name__})")
+    if not has_git and not git_discovered:
+        return
+    for args in (
+        ["config", "--get-regexp", r"^remote\..*\.url$"],
+        ["symbolic-ref", "--short", "-q", "HEAD"],
+    ):
+        try:
+            r = subprocess.run(
+                _git_cmd(root, args),
+                env=env,
+                capture_output=True,
+                text=True,
+                errors="surrogateescape",
+                timeout=5,
+            )
+            if r.returncode == 0:
+                for ln in r.stdout.splitlines():
+                    hit = _match_cleanroom(ln)
+                    if hit:
+                        _refuse(f"git:{args[0]} matched {hit!r}")
+            elif r.returncode not in (0, 1):
+                _refuse(f"git:{args[0]} unexpected exit {r.returncode}")
+        except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+            _refuse(f"git:{args[0]} error ({type(exc).__name__})")
+
+
+def check_cleanroom(root: Path | None = None, raw_root: str | None = None) -> None:
+    for k, v in os.environ.items():
+        if not v:
+            continue
+        if k.startswith(("GIT_", "TSGO_LSP_")) or k in PATH_ENV_HINT_KEYS or k == "FLYWHEEL_BEAD":
+            _check_path_cleanroom(v, f"env:{k}", split_pathsep=(k == "GIT_ALTERNATE_OBJECT_DIRECTORIES"))
+    if raw_root:
+        _check_path_cleanroom(raw_root, "raw_root")
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    cwd_path: Path | None = None
+    if cwd:
+        _check_path_cleanroom(cwd, "cwd")
+        cwd_path = Path(cwd)
+        _check_git_cleanroom(cwd_path)
+    if root is not None:
+        try:
+            rr = str(root.resolve())
+        except OSError:
+            rr = str(root)
+        hit = _match_cleanroom(rr)
+        if hit:
+            _refuse(f"resolved_root matched {hit!r}")
+        try:
+            same_as_cwd = cwd_path is not None and root.resolve() == cwd_path.resolve()
+        except OSError:
+            same_as_cwd = False
+        if not same_as_cwd:
+            _check_git_cleanroom(root)
+
+
+def _validate_rel_spec(raw: str, *, allow_dot_files: bool = True, allow_edge_whitespace: bool = False) -> str | None:
+    """Validate a repo-relative path BEFORE any normalization.
+
+    Returns normalized POSIX relative path, or None if invalid/traversal/absolute.
+    """
+    if not raw or "\x00" in raw or (not allow_edge_whitespace and raw != raw.strip()):
+        return None
+    s = raw.replace("\\", "/")
+    if s.startswith("/") or re.match(r"^[A-Za-z]:", s):
+        return None
+    if s.endswith("/"):
+        return None
+    parts = s.split("/")
+    out_parts: list[str] = []
+    for i, seg in enumerate(parts):
+        if seg == "" or seg == "..":
+            return None
+        if seg == ".":
+            continue
+        if not allow_dot_files and seg.startswith("."):
+            return None
+        out_parts.append(seg)
+    if not out_parts:
+        return None
+    return "/".join(out_parts)
+
+
+def _check_contained_path(
+    root_res: Path,
+    rel: str,
+    *,
+    require_regular: bool = False,
+    allow_missing: bool = False,
+    check_name_cleanroom: bool = True,
+    allow_edge_whitespace: bool = False,
+) -> tuple[Path | None, str | None]:
+    """Validate EVERY path component inside root_res against symlinks, traversal, and clean-room.
+
+    Returns (full_path, error_reason).
+    """
+    norm = _validate_rel_spec(rel, allow_edge_whitespace=allow_edge_whitespace)
+    if norm is None:
+        return None, "invalid-relpath"
+    if check_name_cleanroom:
+        hit = _match_cleanroom(norm)
+        if hit:
+            _refuse(f"path matched {hit!r}")
+    # Validate each component afresh. Avoid constructing all the Path parents
+    # again for every entry in a large git index.
+    base = os.fspath(root_res)
+    cur = base
+    parts = norm.split("/")
+    for i, seg in enumerate(parts):
+        is_last = (i == len(parts) - 1)
+        cur = os.path.join(cur, seg)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            return None, "missing"
+        except OSError as exc:
+            return None, f"lstat-error:{exc.errno}"
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                tgt = os.readlink(cur)
+                _check_path_cleanroom(tgt, f"symlink:{norm}")
+                _check_path_cleanroom(str(Path(cur).resolve()), f"symlink_resolved:{norm}")
+            except (OSError, RuntimeError):
+                pass
+            return None, "symlink"
+        if not is_last and not stat.S_ISDIR(st.st_mode):
+            return None, "parent-not-dir"
+        if is_last and require_regular and not stat.S_ISREG(st.st_mode):
+            return None, "not-regular-file"
+    full = Path(cur)
+    try:
+        resolved = os.path.realpath(cur, strict=True) if full.exists() else cur
+        if os.path.commonpath((base, resolved)) != base:
+            return None, "escapes-root"
+    except (OSError, ValueError):
+        return None, "escapes-root"
+    return full, None
+
+
+def _strip_yaml_comment(val: str) -> str:
+    """Strip inline YAML # comments while respecting quotes and backslash escapes."""
+    in_sq = in_dq = False
+    i = 0
+    while i < len(val):
+        ch = val[i]
+        if in_dq and ch == "\\" and i + 1 < len(val):
+            i += 2
+            continue
+        if in_sq and ch == "'" and i + 1 < len(val) and val[i + 1] == "'":
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            if i == 0 or val[i - 1].isspace():
+                return val[:i].strip()
+        i += 1
+    return val.strip()
+
+
+def _strip_toml_comment(val: str) -> str:
+    """Strip inline TOML # comments while respecting quotes and escapes."""
+    in_sq = in_dq = False
+    i = 0
+    while i < len(val):
+        ch = val[i]
+        if in_dq and ch == "\\" and i + 1 < len(val):
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            return val[:i].strip()
+        i += 1
+    return val.strip()
+
+
+def _safe_read_text_rel(
+    root_res: Path, rel: str, max_bytes: int | None = None, *,
+    prefix_bytes: int | None = None, allow_edge_whitespace: bool = False,
+) -> tuple[str | None, str | None]:
+    """Read a contained regular file via O_NOFOLLOW | O_NONBLOCK. Returns (text, error)."""
+    fp, err = _check_contained_path(root_res, rel, require_regular=True, allow_edge_whitespace=allow_edge_whitespace)
+    if err or fp is None:
+        return None, err
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(fp), flags)
+    except OSError as exc:
+        return None, f"open-error:{exc.errno}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "not-regular-file"
+        if max_bytes is not None and st.st_size > max_bytes:
+            return None, "too-large"
+        if prefix_bytes is not None:
+            return os.read(fd, prefix_bytes).decode("utf-8", errors="replace"), None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            total += len(buf)
+            if max_bytes is not None and total > max_bytes:
+                return None, "too-large"
+            chunks.append(buf)
+        return b"".join(chunks).decode("utf-8", errors="replace"), None
+    except OSError as exc:
+        return None, f"read-error:{exc.errno}"
+    finally:
+        os.close(fd)
+
+
+def _safe_read_text(path: Path, root_res: Path | None = None) -> str | None:
+    if root_res is not None:
+        try:
+            rel = path.relative_to(root_res).as_posix()
+        except ValueError:
+            return None
+        txt, _ = _safe_read_text_rel(root_res, rel)
+        return txt
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _safe_read_json_rel(root_res: Path, rel: str) -> object | None:
+    txt, err = _safe_read_text_rel(root_res, rel)
+    if err or txt is None:
+        return None
+    try:
+        return json.loads(txt)
+    except json.JSONDecodeError:
+        return None
+
+
+def _atomic_write_contained(root_res: Path, norm_rel: str, content: str) -> None:
+    """Create non-symlink parent dirs and atomically write content inside root_res."""
+    _, err = _check_contained_path(root_res, norm_rel, require_regular=True, allow_missing=True)
+    if err:
+        _refuse(f"target {norm_rel!r} failed containment ({err})")
+
+    parts = norm_rel.split("/")
+    dir_parts = parts[:-1]
+    fname = parts[-1]
+
+    # Walk/create directories anchored by dir_fd with O_NOFOLLOW
+    dfd = os.open(str(root_res), os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        for seg in dir_parts:
+            try:
+                os.mkdir(seg, 0o755, dir_fd=dfd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+            os.close(dfd)
+            dfd = next_fd
+        tmp_name = f".{fname}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        tfd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o644,
+            dir_fd=dfd,
+        )
+        try:
+            with os.fdopen(tfd, "wb") as fh:
+                tfd = -1
+                fh.write(content.encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            if tfd >= 0:
+                os.close(tfd)
+            try:
+                os.unlink(tmp_name, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+        try:
+            os.replace(tmp_name, fname, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dfd)
+
+
+def _find_sibling_tool(name: str) -> str | None:
+    here = Path(__file__).resolve().parent / name
+    if here.is_file() and os.access(here, os.X_OK):
+        return str(here)
+    return shutil.which(name)
+
+
+def _tool_supports_no_cache(path: str) -> bool:
+    try:
+        r = subprocess.run([path, "status", "--help"], capture_output=True, text=True, timeout=5)
+        return r.returncode == 0 and "--no-cache" in (r.stdout + r.stderr)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _repo_name(root: Path) -> str:
+    if os.path.lexists(root / ".git"):
+        try:
+            r = subprocess.run(
+                _git_cmd(root, ["config", "--get", "remote.origin.url"]),
+                env=_sanitized_git_env(),
+                capture_output=True,
+                text=True,
+                errors="surrogateescape",
+                timeout=3,
+            )
+            if r.returncode == 0:
+                url = r.stdout.strip()
+                m = re.search(r"[:/]([^/]+?)(?:\.git)?$", url)
+                if m and m.group(1):
+                    return m.group(1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    pj = _safe_read_json_rel(root.resolve(), "package.json")
+    if isinstance(pj, dict) and isinstance(pj.get("name"), str) and pj["name"].strip():
+        nm = pj["name"].strip()
+        return nm.split("/")[-1] if nm.startswith("@") and "/" in nm else nm
+    return root.resolve().name
