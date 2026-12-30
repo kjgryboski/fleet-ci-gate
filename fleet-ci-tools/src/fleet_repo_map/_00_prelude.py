@@ -78,7 +78,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-TOOL_VERSION = "2.5.0"
+TOOL_VERSION = "2.6.0"
 VERSION = TOOL_VERSION
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"

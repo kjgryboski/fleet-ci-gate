@@ -191,8 +191,11 @@ def _refresh_routes(
         return set()
     selected = touched.intersection(next_routes)
     nodes = graph["nodes"]["files"]
-    for path in touched:
-        selected.update(next_routes.keys() & set(nodes.get(path, {}).get("imported_by", ())))
+    # A changed primitive can affect its wrapper and that wrapper's consumers.
+    frontier = touched
+    for _ in range(2):
+        frontier = {f for path in frontier for f in nodes.get(path, {}).get("imported_by", ())}
+        selected.update(next_routes.keys() & frontier)
     # A route alias can depend on a route that delegates to a one-hop helper.
     stems = {p.rsplit(".", 1)[0] for p in touched | selected}
     while True:

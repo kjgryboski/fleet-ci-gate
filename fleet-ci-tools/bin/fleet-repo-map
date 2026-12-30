@@ -82,7 +82,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-TOOL_VERSION = "2.5.0"
+TOOL_VERSION = "2.6.0"
 VERSION = TOOL_VERSION
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -1388,7 +1388,7 @@ def _inspect_python_swift_design(root_res: Path, files: list[str], stacks: list[
 # `slice` and `blast-radius` Subcommands.
 # ===========================================================================
 GRAPH_SCHEMA_VERSION = 1
-LIVE_CACHE_VERSION = 7
+LIVE_CACHE_VERSION = 8
 
 def _safe_int_env(key: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(key, "").strip()
@@ -1542,6 +1542,8 @@ def _discovery_path(rel: str) -> bool:
     dirs = parts if is_dir else parts[:-1]
     if any(_prune_dir(seg) for seg in dirs):
         return False
+    if len(parts) == 1 and fnmatch.fnmatchcase(clean, "tsconfig*.json"):
+        return True
     if clean in DIRECT_DISCOVERY_EXACT or clean.startswith(DISCOVERY_ROOTS):
         return True
     if any(clean == prefix.rstrip("/") or (is_dir and prefix.startswith(clean + "/"))
@@ -1554,9 +1556,9 @@ def _discovery_path(rel: str) -> bool:
             or fnmatch.fnmatchcase(parts[-1], "..gitignore.*.replaced")
             or any(seg in {".vercel", ".supabase", ".playwright-mcp", ".claude"} for seg in dirs)):
         return False
-    if parts[0] not in ("src", "app", "lib", "web", "apps"):
+    if parts[0] not in ("src", "app", "lib", "pages", "web", "apps"):
         return False
-    if parts[0] in ("web", "apps") and len(parts) >= 3 and parts[2] not in ("src", "app", "lib", "vercel.json"):
+    if parts[0] in ("web", "apps") and len(parts) >= 3 and parts[2] not in ("src", "app", "lib", "pages", "vercel.json") and not fnmatch.fnmatchcase(parts[2], "tsconfig*.json"):
         return False
     return not any(seg in ROUTE_PRUNE for seg in dirs)
 
@@ -1747,10 +1749,12 @@ def _fingerprint_route_tree(root: Path, prefix: str, digest) -> bool:
                     continue
                 rel = f"{rel_dir}/{name}".replace("\\", "/")
                 if ent.is_dir(follow_symlinks=False):
-                    if name not in ROUTE_PRUNE:
+                    if name not in ROUTE_PRUNE and not ARCHIVE_SNAPSHOT_DIR_RE.fullmatch(name):
                         stack.append((os.path.join(directory, name), rel))
                     continue
-                if not name.endswith(ROUTE_CODE_EXTS) or name.endswith(ROUTE_TEST_SUFFIXES):
+                if not fnmatch.fnmatchcase(name, "tsconfig*.json") and (
+                    not name.endswith(ROUTE_CODE_EXTS) or name.endswith(ROUTE_TEST_SUFFIXES)
+                ):
                     continue
                 st = ent.stat(follow_symlinks=False)
                 if not stat.S_ISREG(st.st_mode) or not os.access(name, os.R_OK, dir_fd=dfd, follow_symlinks=False):
@@ -1767,7 +1771,7 @@ def _route_discovery_digest(root_res: Path) -> bytes | None:
     """Fingerprint every route source root, failing closed on links and read errors."""
     h = hashlib.sha256()
     try:
-        fp_route_roots: list[str] = ["src", "app", "lib"]
+        fp_route_roots: list[str] = ["src", "app", "lib", "pages"]
         for mroot in ("web", "apps"):
             mp = root_res / mroot
             try:
@@ -1792,11 +1796,12 @@ def _route_discovery_digest(root_res: Path) -> bytes | None:
                     return None
                 if stat.S_ISLNK(sst.st_mode):
                     return None
-                if sname in ROUTE_PRUNE or sname.startswith(".") or _match_cleanroom(sname):
+                if (sname in ROUTE_PRUNE or sname.startswith(".") or _match_cleanroom(sname)
+                        or ARCHIVE_SNAPSHOT_DIR_RE.fullmatch(sname)):
                     continue
                 if not stat.S_ISDIR(sst.st_mode):
                     continue
-                for leaf in ("src", "app", "lib"):
+                for leaf in ("src", "app", "lib", "pages"):
                     if os.path.lexists(sp_sub / leaf):
                         fp_route_roots.append(f"{mroot}/{sname}/{leaf}")
         for rname in fp_route_roots:
@@ -1949,7 +1954,7 @@ def _compute_live_fingerprint(
         # Direct fixed config/manifest/schema paths read outside git ls-files (ancestor-checked!).
         # Any symlinked/unreadable ancestor or target (e.g. ignored `tsconfig.json -> cleanroom`)
         # returns None so fresh execution runs `_check_contained_path` and exits 2!
-        dyn_direct = sorted(DIRECT_DISCOVERY_EXACT)
+        dyn_direct = sorted(DIRECT_DISCOVERY_EXACT | {f.name for f in root_res.glob("tsconfig*.json") if not _match_cleanroom(f.name)})
         # Include workspace (web|apps)/*/vercel.json and top-level .github/workflows/*.{yml,yaml}
         # with ancestor lstat + readability + ctime_ns checks so chmod 000 / timestamp-preserving swaps
         # never serve stale cron_callers from live cache.
@@ -1972,6 +1977,10 @@ def _compute_live_fingerprint(
             for sname in m_subs:
                 if sname.startswith(".") or _prune_dir(sname) or _match_cleanroom(sname):
                     continue
+                if (mp / sname).is_symlink():
+                    return None
+                dyn_direct.extend(f.relative_to(root_res).as_posix() for f in (mp / sname).glob("tsconfig*.json")
+                                  if not _match_cleanroom(f.name))
                 if os.path.lexists(mp / sname / "vercel.json"):
                     dyn_direct.append(f"{mroot}/{sname}/vercel.json")
         wf_dir = root_res / ".github" / "workflows"
@@ -7180,8 +7189,11 @@ def _refresh_routes(
         return set()
     selected = touched.intersection(next_routes)
     nodes = graph["nodes"]["files"]
-    for path in touched:
-        selected.update(next_routes.keys() & set(nodes.get(path, {}).get("imported_by", ())))
+    # A changed primitive can affect its wrapper and that wrapper's consumers.
+    frontier = touched
+    for _ in range(2):
+        frontier = {f for path in frontier for f in nodes.get(path, {}).get("imported_by", ())}
+        selected.update(next_routes.keys() & frontier)
     # A route alias can depend on a route that delegates to a one-hop helper.
     stems = {p.rsplit(".", 1)[0] for p in touched | selected}
     while True:

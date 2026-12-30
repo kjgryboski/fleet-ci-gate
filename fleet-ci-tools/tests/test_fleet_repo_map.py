@@ -36,7 +36,7 @@ class TestFleetRepoMap(unittest.TestCase):
     def test_version(self):
         r = self._run("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.5.0")
+        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.6.0")
 
     def test_cleanroom_exit_2(self):
         for tok in ("ledgercheck", "lcui", "fliff-kalshi-tracker"):
@@ -786,7 +786,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
     def test_version_exit_code(self) -> None:
         r = self._run("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("2.5.0", r.stdout)
+        self.assertIn("2.6.0", r.stdout)
 
     def test_git_ls_files_error_exits_3(self) -> None:
         import shutil, stat
@@ -3559,7 +3559,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
             sha_vc = "a" * 40
             sha_vd = "b" * 40
             g_vc = {
-                "schema_version": 1, "tool_version": "2.4.0", "repo": "vault-core", "git_head": sha_vc,
+                "schema_version": 1, "tool_version": "2.5.0", "repo": "vault-core", "git_head": sha_vc,
                 "incomplete": False, "stacks": ["typescript"], "stats": {"indexed_code_files": 1},
                 "nodes": {
                     "files": {"src/crypto.ts": {"kind": "lib", "lang": "ts", "exports": ["seal", "open"]}},
@@ -3567,7 +3567,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
                 },
             }
             g_vd = {
-                "schema_version": 1, "tool_version": "2.4.0", "repo": "vaultdash", "git_head": sha_vd,
+                "schema_version": 1, "tool_version": "2.5.0", "repo": "vaultdash", "git_head": sha_vd,
                 "incomplete": False, "stacks": ["nextjs"], "stats": {"indexed_code_files": 1},
                 "nodes": {
                     "files": {"src/lib/enc.ts": {"kind": "lib", "lang": "ts", "external_pkg_imports": ["@kj/vault-core/crypto"]}},
@@ -3588,7 +3588,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
             # 5. P2 #3: Sparse CI artifact rejected by `_validate_ci_graph_obj`!
             sha_sp = "c" * 40
             g_sp = {
-                "schema_version": 1, "tool_version": "2.4.0", "repo": "bookclub", "git_head": sha_sp,
+                "schema_version": 1, "tool_version": "2.5.0", "repo": "bookclub", "git_head": sha_sp,
                 "incomplete": False, "sparse": {"sparse_checkout": True}, "stacks": ["nextjs"],
                 "stats": {"indexed_code_files": 1},
                 "nodes": {"files": {}, "routes": [], "sql_rpcs": {}, "sql_tables": {}, "workflows": [], "context_manifest_routes": []},
@@ -3736,7 +3736,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
             sha_vc = "d" * 40
             sha_vd = "e" * 40
             g_vc = {
-                "schema_version": 1, "tool_version": "2.4.0", "repo": "vault-core", "git_head": sha_vc,
+                "schema_version": 1, "tool_version": "2.5.0", "repo": "vault-core", "git_head": sha_vc,
                 "incomplete": False, "stacks": ["typescript"], "stats": {"indexed_code_files": 1},
                 "nodes": {
                     "files": {"src/crypto/index.ts": {"kind": "lib", "lang": "ts", "exports": ["seal"]}},
@@ -3744,7 +3744,7 @@ class FleetRepoMapV21HardeningTests(unittest.TestCase):
                 },
             }
             g_vd = {
-                "schema_version": 1, "tool_version": "2.4.0", "repo": "vaultdash", "git_head": sha_vd,
+                "schema_version": 1, "tool_version": "2.5.0", "repo": "vaultdash", "git_head": sha_vd,
                 "incomplete": False, "stacks": ["nextjs"], "stats": {"indexed_code_files": 1},
                 "nodes": {
                     "files": {"src/lib/enc.ts": {"kind": "lib", "lang": "ts", "external_pkg_imports": ["@kj/vault-core/crypto"]}},
@@ -4350,26 +4350,26 @@ class MapsV23PrecisionLineageAndHealthTests(unittest.TestCase):
         self.assertNotIn("private.sync_closure_fn()", ov["dead_rpc_candidates"])
         self.assertIn("public.truly_dead_rpc()", ov["dead_rpc_candidates"])
 
-        # 4. 2.5.x strict CI graph compatibility + 2.4.x cross-repo prev-minor bridge (2.3.0 rejected)
+        # 4. 2.6.x strict CI graph compatibility + 2.5.x cross-repo prev-minor bridge (2.4.0 rejected)
         sha40 = "a" * 40
         base_obj = {
             "schema_version": mod.GRAPH_SCHEMA_VERSION,
-            "tool_version": "2.5.0",
+            "tool_version": "2.6.0",
             "incomplete": False,
             "repo": "demo",
             "git_head": sha40,
             "nodes": {},
         }
         self.assertEqual(mod._validate_ci_graph_obj(base_obj, "demo"), sha40)
-        self.assertEqual(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.5.1"}, "demo"), sha40)
-        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.4.2"}, "demo"))
+        self.assertEqual(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.6.1"}, "demo"), sha40)
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.5.2"}, "demo"))
         self.assertEqual(
-            mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.4.2"}, "demo", allow_prev_minor=True),
+            mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.5.2"}, "demo", allow_prev_minor=True),
             sha40,
         )
-        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.3.0"}, "demo", allow_prev_minor=True))
-        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.5.bad"}, "demo"))
-        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": " 2.5.0 "}, "demo"))
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.4.0"}, "demo", allow_prev_minor=True))
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.6.bad"}, "demo"))
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": " 2.6.0 "}, "demo"))
 
         # 5. Isolated view-only table in overlay + 1 file / 2 files pluralization in _build_fleet_graph
         view_graph = {
@@ -4612,14 +4612,14 @@ class MapsV24TopHalfAndSubcommandsTests(unittest.TestCase):
             }), encoding="utf-8")
             fake_loaded = {
                 "komplex-v2": ("111111111111", {
-                    "tool_version": "2.4.0",
+                    "tool_version": "2.5.0",
                     "stacks": ["go", "openapi-postgres"],
                     "stats": {"indexed_code_files": 100, "api_routes": 20, "ui_linked_routes": 5, "cron_linked_routes": 1, "skipped_large_files": 0, "sql_tables": 10, "sql_rpcs": 4, "cycles": 0},
                     "hubs": [],
                     "nodes": {"files": {}, "workflows": []},
                 }),
                 "design-library": ("222222222222", {
-                    "tool_version": "2.4.0",
+                    "tool_version": "2.5.0",
                     "stacks": ["design-library"],
                     "stats": {"indexed_code_files": 12, "api_routes": 0, "ui_linked_routes": 0, "cron_linked_routes": 0, "skipped_large_files": 0, "sql_tables": 0, "sql_rpcs": 0, "cycles": 0},
                     "hubs": [],
@@ -5017,18 +5017,18 @@ class MapsV241Tests(unittest.TestCase):
         ci.mkdir(parents=True, mode=0o700)
         self.env["FLEET_REPO_MAP_STATE_DIR"] = str(state)
         graph = json.loads(self._cli("graph", "--no-cache"))
-        self.assertEqual(graph["tool_version"], "2.5.0")
-        graph["tool_version"] = "2.5.1"
+        self.assertEqual(graph["tool_version"], "2.6.0")
+        graph["tool_version"] = "2.6.1"
         cached = ci / f"repo-{head[:12]}.json.gz"
         cached.write_bytes(gzip.compress(json.dumps(graph).encode()))
         cached.chmod(0o600)
         live = json.loads(self._cli("graph", "--live"))
         self.assertTrue(live["hydrated_from_ci"])
-        self.assertEqual(live["tool_version"], "2.5.1")
+        self.assertEqual(live["tool_version"], "2.6.1")
         fresh = json.loads(self._cli("tests-for", "--files-from", "-", "--no-worktree-status", "--json",
                                      stdin=b"test_one.py\0"))
         self.assertFalse(fresh["cache_hit"])
-        self.assertEqual(fresh["tool_version"], "2.5.0")
+        self.assertEqual(fresh["tool_version"], "2.6.0")
 
     def test_no_worktree_status_covers_diff_and_graph_cache_and_preserves_exit_3(self):
         base = self._history()
