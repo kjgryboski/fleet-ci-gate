@@ -23,7 +23,7 @@ def _invalidates_graph(path: str) -> bool:
         or path.startswith((*DISCOVERY_ROOTS, "api/openapi/"))
         or fnmatch.fnmatchcase(name, "tsconfig*.json") or path.lower().endswith((".sql", ".d.ts"))
         or _is_generated_type_file(path)
-        or (path.startswith(("src/db/", "db/")) and "schema" in name.lower())
+        or SQLITE_SCHEMA_RE.match(path)
         or (path.endswith(".go") and not path.endswith("_test.go") and ("httpapi/" in path or name in ("router.go", "routes.go")))
         or (path.startswith("requirements") and path.endswith(".txt"))
         or any(_prune_dir(part) for part in path.split("/")[:-1])
@@ -117,19 +117,24 @@ def _overlay_reparse_set(
     if any(row.get("file") in delta for row in graph["nodes"]["sql_tables"].values()):
         return None
     candidates = files | deleted if deleted else files
-    if any(path in facts["use_server"] or NEXT_API_ROUTE_RE.match(path)
+    if any(path in facts["use_server"] or NEXT_API_ROUTE_RE.match(path) or PAGES_API_ROUTE_RE.match(path)
            or _module_shadow(path, candidates) for path in added | deleted):
         return None
     if graph.get("design_catalog") and any(p.startswith("pieces/") for p in added | deleted):
         return None
     membership_changes = added | deleted
     for r in graph["nodes"]["routes"]:
-        if r.get("source") in ("go-chi", "openapi"):
+        if r.get("source") in ("go-chi", "openapi") or r.get("kind") in ("http-route", "mcp-tool"):
             if r["file"] in delta or delta.intersection(r.get("handler_files") or ()):
                 return None
         elif r["file"] in membership_changes:
             return None
 
+    if (any(p.endswith((*ROUTE_CODE_EXTS, ".py")) for p in delta)
+            and any(t.get("dialect") == "duckdb" for t in (
+                *graph["nodes"]["sql_tables"].values(), *graph["nodes"].get("sql_views", {}).values()
+            ))):
+        return None
     reparse = added | modified
     for path in deleted:
         nd = nodes.get(path, {})
@@ -179,10 +184,11 @@ def _overlay_reparse_set(
 
 
 def _refresh_routes(
-    root: Path, graph: dict, touched: set[str], files: set[str], use_server: set[str],
+    root: Path, graph: dict, touched: set[str], files: set[str], use_server: set[str], ts_symbols: dict,
 ) -> set[str] | None:
     routes = graph["nodes"]["routes"]
-    next_routes = {r["file"]: r for r in routes if r.get("source") not in ("go-chi", "openapi")}
+    next_routes = {r["file"]: r for r in routes
+                   if r.get("source") not in ("go-chi", "openapi") and r.get("kind") not in ("http-route", "mcp-tool")}
     # An older CI graph can report a directive without a corresponding route.
     # The bounded analyzer can refresh existing routes only.
     if not use_server.issubset(next_routes):
@@ -191,8 +197,11 @@ def _refresh_routes(
         return set()
     selected = touched.intersection(next_routes)
     nodes = graph["nodes"]["files"]
-    for path in touched:
-        selected.update(next_routes.keys() & set(nodes.get(path, {}).get("imported_by", ())))
+    # A changed primitive can affect its wrapper and that wrapper's consumers.
+    frontier = touched
+    for _ in range(2):
+        frontier = {f for path in frontier for f in nodes.get(path, {}).get("imported_by", ())}
+        selected.update(next_routes.keys() & frontier)
     # A route alias can depend on a route that delegates to a one-hop helper.
     stems = {p.rsplit(".", 1)[0] for p in touched | selected}
     while True:
@@ -230,12 +239,19 @@ def _refresh_routes(
     if sqlite:
         _load_section("_40_discovery")
         _load_section("_40_lineage")
-        syms = {t["symbol"]: k for k, t in sqlite.items() if t.get("symbol")}
+        syms = {(t["file"], t["symbol"]): k for k, t in sqlite.items() if t.get("symbol")}
         names = {t["name"]: k for k, t in sqlite.items()}
-        _attach_turso_routes(reply["items"], _turso_route_callers(root, files, reply["items"], syms, names))
+        symbols = {**graph["analysis"].get("ts_symbols", {}), **ts_symbols}
+        callers = _turso_route_callers(root, files, reply["items"], syms, names, symbols)
+        _attach_turso_routes(reply["items"], callers)
     for i, route in enumerate(routes):
-        if route["file"] in actual:
-            routes[i] = actual[route["file"]]
+        if route["file"] in actual and route["kind"] == actual[route["file"]]["kind"]:
+            replacement = actual[route["file"]]
+            # The path and kind are unchanged. URL and import evidence only
+            # needs recomputing when a test itself is reparsed.
+            if "tested_by" in route:
+                replacement["tested_by"] = route["tested_by"]
+            routes[i] = replacement
     return selected
 
 
@@ -272,9 +288,6 @@ def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str])
         if not _is_test_file(rel) and rank_input(previous) != rank_input(fresh):
             needs_rank = True
 
-    routes = {r["file"]: r["route"] for r in graph["nodes"]["routes"]}
-    if any(_is_test_file(p) for p in touched):
-        affected.update(routes)
     for target in affected:
         node = nodes.get(target)
         if node is None:
@@ -282,11 +295,25 @@ def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str])
         for field in ("imported_by", "tested_by"):
             reverse = set(node.get(field, ())) - touched
             reverse.update(cg[field].get(target, ()))
-            if field == "tested_by" and target in routes:
-                for test, refs in cg["test_api_refs"].items():
-                    if any(_route_matches_test_ref(routes[target], ref) for ref in refs):
-                        reverse.add(test)
             _set_links(node, field, reverse)
+
+    # Rebuild route projections from actual imports, never the previous file
+    # union. A changed URL can remove a test from one sibling but retain another.
+    routes = graph["nodes"]["routes"]
+    if routes and any(_is_test_file(path) for path in touched):
+        direct = collections.defaultdict(set)
+        for test, nd in nodes.items():
+            if _is_test_file(test):
+                for target in nd.get("imports", ()):
+                    direct[target].add(test)
+        facts = graph["analysis"]
+        _attach_route_tests(routes, direct, facts["test_api_refs"], facts["go_test_handlers"])
+        for file, items in _routes_per_file(routes).items():
+            if file in nodes:
+                tests = direct[file].union(*(rt.get("tested_by", ()) for rt in items))
+                if tests != set(nodes[file].get("tested_by", ())):
+                    _set_links(nodes[file], "tested_by", tests)
+                    affected.add(file)
 
     if needs_rank:
         ranking = _compute_hubs_and_cycles(
@@ -308,11 +335,14 @@ def _patch_client_links(graph: dict, before: set[str]) -> set[str]:
     nodes = graph["nodes"]
     calls, ui, cron, count = _attach_client_lineage(
         nodes["routes"], facts["client_api_refs"], facts["cron_callers"],
+        facts["ts_symbols"], facts["swift_info"],
     )
-    affected = before | calls.keys()
-    for f in affected:
-        if f in nodes["files"]:
-            _set_links(nodes["files"][f], "calls_routes", sorted(calls.get(f, ()))[:24])
+    affected = set()
+    for f in before | calls.keys():
+        new_calls = sorted(calls.get(f, ()))[:24]
+        if f in nodes["files"] and new_calls != nodes["files"][f].get("calls_routes", []):
+            _set_links(nodes["files"][f], "calls_routes", new_calls)
+            affected.add(f)
     graph["stats"].update(ui_linked_routes=ui, cron_linked_routes=cron, top_half_edges=count)
     return affected
 
@@ -387,9 +417,9 @@ def _patch_sql(
     if not candidates and not refreshed:
         return True
     _load_section("_40_services")
-    skip = {r["file"] for r in routes if r.get("source") not in ("go-chi", "openapi")}
     services = _extract_service_and_go_sql_refs(
-        root, candidates & files, cg["lang"], tables, rpcs, skip, ts_sym_info=cg["ts_sym_info"],
+        root, candidates & files, cg["lang"], tables, rpcs, _service_sql_skip_files(routes),
+        ts_sym_info=cg["ts_sym_info"],
     )
     changed = set(refreshed)
     for f in candidates:
@@ -479,7 +509,7 @@ def _apply_incremental_overlay(
             _load_section("_10_walk_stacks")
             if _detect_stacks(root, sorted(files)) != graph["stacks"]:
                 return False
-            caps = ((ROUTE_CODE_EXTS, TS_MAX_FILES), (".go", GO_MAX_FILES), (".py", PY_MAX_FILES))
+            caps = (((*ROUTE_CODE_EXTS, ".astro"), TS_MAX_FILES), (".go", GO_MAX_FILES), (".py", PY_MAX_FILES))
             if any(sum(f.endswith(exts) for f in files) > cap for exts, cap in caps):
                 return False
         reparse = _overlay_reparse_set(root, graph, files, added, modified, deleted)
@@ -488,6 +518,17 @@ def _apply_incremental_overlay(
         facts = graph["analysis"]
         prior = graph["nodes"]["files"] if stats["ts_parser"] == "typescript-ast" and not added and not deleted else None
         cg = _extract_code_graph(root, files, files, only=reparse, previous=facts, prior_nodes=prior)
+        # An exported Go declaration moving between files can redirect selectors
+        # in any dependent package. Preserve the fast path for private edits.
+        for rel in reparse | deleted:
+            if rel.endswith(".go") and not rel.endswith("_test.go"):
+                old = {n for n in facts["go_symbols"].get(rel, ()) if n[0].isupper()}
+                new = {n for n in cg["go_symbols"].get(rel, ()) if n[0].isupper()}
+                if old != new:
+                    return False
+        # New server entry points and DDL can change the catalog globally.
+        if cg["surface_routes"] or cg["ddl_tables"] or cg["duckdb_sources"]:
+            return False
         if cg["truncated_files"] or cg["skipped_large_files"] or cg["discovery_errors"]:
             return False
         if cg["ts_parser"] != "none":
@@ -495,22 +536,29 @@ def _apply_incremental_overlay(
                 stats["ts_parser"] = cg["ts_parser"]
             if cg["ts_parser"] != stats["ts_parser"]:
                 return False
-        if deleted and not any(f.endswith(ROUTE_CODE_EXTS) and not f.endswith(".d.ts") for f in files):
+        if deleted and not any(f.endswith((*ROUTE_CODE_EXTS, ".astro")) and not f.endswith(".d.ts") for f in files):
             stats["ts_parser"] = "none"
         touched = reparse | deleted
         directives = set(cg["use_server"])
         if set(facts["use_server"]).intersection(touched) != directives:
             return False
 
-        refreshed = _refresh_routes(root, graph, touched, files, directives)
+        refreshed = _refresh_routes(root, graph, touched, files, directives, cg["ts_sym_info"])
         if refreshed is None:
             return False
         old_edges = {p: graph["nodes"]["files"].get(p, {}) for p in touched}
         old_symbols = {p: facts.get("ts_symbols", {}).get(p) for p in touched}
-        previous_clients = set(facts["client_api_refs"])
-        clients_changed = bool(touched & previous_clients or cg["client_api_refs"])
-        fresh = _analysis_facts(cg, "ts_symbols" in facts, facts["cron_callers"])
-        for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "ts_symbols", "ts_projection"):
+        has_sql = bool(graph["nodes"]["sql_tables"] or graph["nodes"]["sql_rpcs"])
+        fresh = _analysis_facts(cg, has_sql, facts["cron_callers"])
+        # A literal-only edit can reuse both the parser projection and the
+        # projected clients. Import or factory changes can affect other files.
+        clients_changed = any(
+            facts[key].get(path) != fresh[key].get(path)
+            for key in ("client_api_refs", "ts_symbols", "swift_info") for path in touched
+        )
+        if clients_changed or refreshed:
+            previous_clients = {f for f, item in graph["nodes"]["files"].items() if item.get("calls_routes")}
+        for key in ("go_symbols", "go_test_handlers", "swift_info", "pending", "test_api_refs", "client_api_refs", "ts_symbols", "ts_projection"):
             if key not in fresh:
                 continue
             for path in touched:

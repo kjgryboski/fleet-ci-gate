@@ -31,17 +31,16 @@ function collectBindingIdents(nameNode, outSet) {
   }
 }
 
-function isOrmTableDefInit(initNode) {
-  if (!initNode) return false;
+function ormTableDefInit(initNode) {
+  if (!initNode) return;
   let cur = initNode;
   while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur)) {
     cur = cur.expression;
   }
-  if (!ts.isCallExpression(cur)) return false;
+  if (!ts.isCallExpression(cur)) return;
   const ex = cur.expression;
-  if (ts.isIdentifier(ex) && ORM_DEF_CALLEES.has(ex.text)) return true;
-  if (ts.isPropertyAccessExpression(ex) && ORM_DEF_CALLEES.has(ex.name.text)) return true;
-  return false;
+  const name = ts.isIdentifier(ex) ? ex.text : ts.isPropertyAccessExpression(ex) ? ex.name.text : "";
+  if (ORM_DEF_CALLEES.has(name)) return {name, table:cur.arguments[0]};
 }
 
 function extractInlineSqlTables(text, outSet) {
@@ -60,6 +59,267 @@ function extractInlineSqlTables(text, outSet) {
     if (t) outSet.add(t);
   }
 }
+
+// Reuse the existing SourceFile. Server dispatch and tool definitions are
+// deliberately gated so ordinary client code pays no second traversal.
+function collectSurfaces(sf, src, rec, imports, tableConsts) {
+  const http = /\b(?:createServer|pathname|(?:req|request)\.method|method(?=\s*===?)|path\.match|handle\w*Route|(?:app|router)\.(?:get|post|put|patch|delete|options|head))\b/.test(src);
+  const mcp = /inputSchema|tools\/list|\.registerTool\s*\(|\.tool\s*\(/.test(src);
+  const duck = /\bduckdb|\b(?:read_parquet|read_json_auto)\s*\(|ASOF\s+JOIN/i.test(src);
+  const ddl = /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW)\b/i.test(src);
+  if (!http && !mcp && !ddl && !duck) return;
+  // Comments and lists of supported file extensions are not database usage.
+  if (duck && rec.specs.some(s => /^(?:@duckdb\/|duckdb(?:$|[-/]))/i.test(s))) rec.duckdb_signal = true;
+
+  const K = ts.SyntaxKind, rows = [], tools = new Set(), streams = new Map(), tables = new Map();
+  const verb = /^(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)$/;
+  const literal = n => n && ts.isStringLiteralLike(n) ? n.text : "";
+  const key = n => n && (ts.isIdentifier(n) || ts.isStringLiteralLike(n)) ? n.text : "";
+  const name = n => n && ts.isPropertyAccessExpression(n) ? n.name.text : key(n);
+  const line = n => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+  function unwrap(n) {
+    while (n && (ts.isAsExpression(n) || ts.isSatisfiesExpression(n) ||
+           ts.isParenthesizedExpression(n) || ts.isAwaitExpression(n) || ts.isNonNullExpression(n))) n = n.expression;
+    return n;
+  }
+  function regexPath(expr) {
+    const n = unwrap(expr);
+    if (!n || !ts.isCallExpression(n)) return;
+    const call = n.expression;
+    if (!ts.isPropertyAccessExpression(call)) return;
+    const exec = name(call) === "exec";
+    if (!exec && name(call) !== "match") return;
+    const arg = exec ? n.arguments[0] : call.expression;
+    const rx = exec ? call.expression : n.arguments[0];
+    if (!/^(?:path|pathname)$/.test(name(arg)) || !rx || !ts.isRegularExpressionLiteral(rx)) return;
+    if (!/^\/\^.*\$\/[iug]*$/.test(rx.text)) return;
+    const path = rx.text.slice(2, rx.text.lastIndexOf("$")).replace(/\\\//g,"/")
+      .replace(/\((?:\[\^\/\]\+|\\d\+|\[[0-9a-fA-F-]+\]\{\d+\}|\[0-9\]\+)\)/g, "{param}")
+      .replace(/\\\./g, ".");
+    if (/^\/[a-z0-9_.\-/{}]+$/i.test(path)) return path;
+  }
+  function combined(value) {
+    const m = /^([A-Z]+) (\/[^\s?#]*)$/.exec(value);
+    return m && verb.test(m[1]) ? {method:m[1], path:m[2]} : {};
+  }
+  // Split OR into alternatives and join AND constraints without constructing
+  // an unbounded product for deeply nested expressions.
+  function constraints(n, vars) {
+    n = unwrap(n);
+    if (ts.isBinaryExpression(n)) {
+      const op = n.operatorToken.kind;
+      if (op === K.AmpersandAmpersandToken || op === K.BarBarToken) {
+        const a = constraints(n.left, vars), b = constraints(n.right, vars);
+        if (op === K.BarBarToken) return [...a, ...b].slice(0,32);
+        return a.flatMap(x => b.map(y => ({...x,...y}))).slice(0,32);
+      }
+      if (op === K.EqualsEqualsEqualsToken || op === K.EqualsEqualsToken) {
+        const variable = literal(n.left) ? n.right : n.left;
+        const value = literal(n.left) || literal(n.right);
+        if (name(variable) === "method" && verb.test(value)) return [{method:value}];
+        if (/^(?:pathname|path)$/.test(name(variable)) && value.startsWith("/")) return [{path:value}];
+        if (vars.get(key(variable)) === "$route" || key(variable) === "route") return [combined(value)];
+      }
+    }
+    const path = regexPath(n) || vars.get(key(n));
+    return path?.startsWith("/") ? [{path}] : [{}];
+  }
+  function authCall(ex) {
+    const id = name(ex);
+    if (/^(?:timingSafe(?:Hex)?Equal|(?:verify|check|require|authenticate)?Bearer\w*|bearer\w*)$/.test(id)) return "cron-or-token";
+    if (/^(?:verifySession\w*|requireAuth\w*|authenticate\w*)$/.test(id) ||
+        name(ex?.expression) === "auth" && id.startsWith("verify")) return "session-rbac";
+  }
+  // A verifier returning a boolean can be used for an optional feature.
+  // Require that its result actually controls access to the branch.
+  function evidence(n, vars, negative = false) {
+    n = unwrap(n);
+    if (!n) return;
+    if (ts.isPrefixUnaryExpression(n) && n.operator === K.ExclamationToken)
+      return evidence(n.operand, vars, !negative);
+    if (ts.isBinaryExpression(n)) {
+      const op = n.operatorToken.kind;
+      if (op === K.AmpersandAmpersandToken || op === K.BarBarToken) {
+        const a = evidence(n.left, vars, negative), b = evidence(n.right, vars, negative);
+        return (op === K.BarBarToken) !== negative ? a && b : a || b;
+      }
+      if (op === (negative ? K.ExclamationEqualsEqualsToken : K.EqualsEqualsEqualsToken)) {
+        const a = n.getText(sf);
+        if (/\bbearer\b/i.test(a) && /authorization|headers/i.test(a)) return "cron-or-token";
+      }
+    }
+    if (negative) return;
+    if (ts.isIdentifier(n)) {
+      const value = vars.get(n.text);
+      if (value === "cron-or-token" || value === "session-rbac") return value;
+    }
+    if (ts.isCallExpression(n)) {
+      if (key(n.expression) === "Boolean") return evidence(n.arguments[0], vars);
+      return authCall(n.expression);
+    }
+  }
+  function exits(n) {
+    if (!n) return false;
+    if (ts.isBlock(n)) return exits(n.statements[n.statements.length - 1]);
+    return ts.isReturnStatement(n) || ts.isThrowStatement(n);
+  }
+  function gate(st, vars) {
+    if (ts.isIfStatement(st) && exits(st.thenStatement) && !st.elseStatement)
+      return evidence(st.expression, vars, true);
+    if (ts.isVariableStatement(st) && (st.declarationList.flags & ts.NodeFlags.Const)) {
+      for (const d of st.declarationList.declarations) {
+        const guard = evidence(d.initializer, vars);
+        if (guard && ts.isIdentifier(d.name)) vars.set(d.name.text, guard);
+      }
+    }
+    if (ts.isExpressionStatement(st)) {
+      const expr = unwrap(st.expression);
+      if (ts.isCallExpression(expr) && /^(?:requireAuth|verifySession)/.test(name(expr.expression)))
+        return authCall(expr.expression);
+    }
+  }
+  function branchGate(n, vars) {
+    if (!n) return;
+    if (ts.isFunctionLike(n)) return branchGate(n.body, new Map());
+    if (ts.isBlock(n) || ts.isCaseClause(n)) {
+      const local = new Map(vars);
+      for (const s of n.statements) {
+        const g = gate(s, local);
+        if (g) return g;
+        if (exits(s)) break;
+      }
+    } else return evidence(n, vars) || authCall(n);
+  }
+  function emit(method, path, auth, node) {
+    if (!verb.test(method) || !path || !/^\/[^\s?#]*$/.test(path)) return;
+    const route = path.replace(/:([A-Za-z_]\w*)/g, "{$1}").replace(/\/+$/, "") || "/";
+    rows.push([route, method, auth || "", line(node)]);
+    // One server can dispatch many independent queries. Keep SQL literals
+    // and imported names inside the matching branch, including ORM aliases.
+    const deps = (rec.http_deps ??= Object.create(null));
+    const refs = new Set(deps[route]?.sql || []), pairs = new Set(deps[route]?.imports || []);
+    function collect(n) {
+      if (isTypeOnlyNode(n)) return;
+      if (ts.isIdentifier(n)) {
+        const imp = imports.get(n.text);
+        if (imp) pairs.add(imp.mod + "\0" + imp.orig);
+        if (tableConsts.has(n.text)) refs.add(tableConsts.get(n.text));
+      } else if (ts.isStringLiteralLike(n) || ts.isTemplateLiteralToken(n)) {
+        extractInlineSqlTables(n.text, refs);
+      } else if (ts.isCallExpression(n) && /^(from|tbl)$/.test(name(n.expression))) {
+        const table = literal(n.arguments[0]);
+        if (table) refs.add(table.toLowerCase());
+      }
+      ts.forEachChild(n, collect);
+    }
+    if (ts.isIfStatement(node)) collect(node.thenStatement);
+    else collect(node);
+    deps[route] = {sql:[...refs].sort(), imports:[...pairs].sort()};
+  }
+  function toolArray(node) {
+    const a = unwrap(node);
+    if (!a || !ts.isArrayLiteralExpression(a)) return;
+    for (const value of a.elements) {
+      const v = unwrap(value);
+      if (!ts.isObjectLiteralExpression(v) || !v.properties.some(p => key(p.name) === "inputSchema")) continue;
+      const id = literal(v.properties.find(p => key(p.name) === "name")?.initializer);
+      if (id) tools.add(id);
+    }
+  }
+  function toolResults(n) {
+    if (!n || isTypeOnlyNode(n)) return;
+    if (ts.isReturnStatement(n)) toolArray(n.expression);
+    if (ts.isPropertyAssignment(n) && key(n.name) === "tools") toolArray(n.initializer);
+    ts.forEachChild(n, toolResults);
+  }
+  let hasDynamicDdl = false;
+  function visit(n, vars, shared, constraint) {
+    if (!n || isTypeOnlyNode(n)) return;
+    if (duck && !rec.duckdb_signal) {
+      if ((ts.isStringLiteralLike(n) || ts.isTemplateLiteralToken(n)) &&
+          /\b(?:read_parquet|read_json_auto)\s*\(|\bASOF\s+JOIN\b/i.test(n.text))
+        rec.duckdb_signal = true;
+      if ((ts.isCallExpression(n) || ts.isNewExpression(n)) &&
+          (/^duckdb/i.test(name(n.expression)) || /^duckdb$/i.test(name(n.expression.expression)) ||
+           /^(?:spawn|execFile)(?:Sync)?$/.test(name(n.expression)) && literal(n.arguments?.[0]) === "duckdb"))
+        rec.duckdb_signal = true;
+    }
+    if (ts.isFunctionLike(n)) {
+      visit(n.body, new Map(), undefined, {});
+      return;
+    }
+    if (ts.isSourceFile(n) || ts.isBlock(n)) {
+      const env = new Map(vars);
+      for (const st of n.statements) {
+        visit(st, env, shared, constraint);
+        if (http) shared = gate(st, env) || shared;
+      }
+      return;
+    }
+    if (ts.isVariableDeclaration(n) && n.initializer) {
+      const id = key(n.name), init = unwrap(n.initializer);
+      if (http && id) {
+        const path = regexPath(init);
+        if (path) vars.set(id, path);
+        else if (ts.isTemplateExpression(init) && init.templateSpans.length === 2 &&
+            name(init.templateSpans[0].expression) === "method" && name(init.templateSpans[1].expression) === "pathname")
+          vars.set(id, "$route");
+        else vars.delete(id);
+      }
+      if (mcp && /TOOL_DEFINITIONS|TOOLS/i.test(id)) toolArray(init);
+      if (ddl && /SCHEMA_BY_STREAM|STREAMS/.test(id) && ts.isObjectLiteralExpression(init)) {
+        for (const p of init.properties) if (/^[a-z_]\w*$/i.test(key(p.name))) streams.set(key(p.name), line(p));
+      }
+    }
+    if (mcp && ts.isIfStatement(n) && ts.isBinaryExpression(n.expression) &&
+        [K.EqualsEqualsEqualsToken, K.EqualsEqualsToken].includes(n.expression.operatorToken.kind) &&
+        [literal(n.expression.left), literal(n.expression.right)].includes("tools/list"))
+      toolResults(n.thenStatement);
+    if (mcp && ts.isCaseClause(n) && literal(n.expression) === "tools/list") toolResults(n);
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+      const op = name(n.expression), first = literal(n.arguments[0]);
+      if (mcp && op === "setRequestHandler" && name(n.arguments[0]) === "ListToolsRequestSchema")
+        toolResults(n.arguments[1]);
+      if (mcp && first && (op === "tool" || op === "registerTool") &&
+          /(?:server|mcp)$/i.test(name(n.expression.expression))) tools.add(first);
+      if (http && /^(app|router)$/.test(name(n.expression.expression)) && verb.test(op.toUpperCase()))
+        emit(op.toUpperCase(), first, n.arguments.slice(1).map(arg => branchGate(arg, vars)).find(Boolean) || shared, n);
+    }
+    if (ddl && (ts.isStringLiteralLike(n) || ts.isTemplateExpression(n))) {
+      const text = ts.isTemplateExpression(n) ? n.head.text : n.text;
+      if (ts.isTemplateExpression(n) && /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?["\x60]?$/i.test(text)) hasDynamicDdl = true;
+      for (const m of text.matchAll(/\bCREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?!IF\s+NOT\b)["\x60]?([a-z_]\w*)["\x60]?(?=\s|\()/gi))
+        tables.set(m[1], line(n));
+    }
+    if (http && ts.isIfStatement(n)) {
+      const conditions = constraints(n.expression, vars);
+      let nested = constraint;
+      for (const c of conditions) {
+        if (!c.method && !c.path) continue;
+        const pair = {...constraint,...c};
+        if (pair.method && pair.path)
+          emit(pair.method, pair.path, branchGate(n.thenStatement, vars) || evidence(n.expression, vars) || shared, n);
+        else if (conditions.length === 1) nested = pair;
+      }
+      visit(n.thenStatement, new Map(vars), shared, nested);
+      visit(n.elseStatement, new Map(vars), shared, constraint);
+      return;
+    }
+    if (http && ts.isSwitchStatement(n) && (key(n.expression) === "route" || vars.get(key(n.expression)) === "$route")) {
+      for (const c of n.caseBlock.clauses) {
+        const pair = combined(literal(c.expression));
+        if (pair.path) emit(pair.method, pair.path, branchGate(c, vars) || shared, c);
+      }
+    }
+    ts.forEachChild(n, c => visit(c, vars, shared, constraint));
+  }
+  visit(sf, new Map(), undefined, {});
+  if (rows.length) rec.http_routes = rows;
+  if (tools.size) rec.mcp_tools = [...tools].filter(v => /^[\w.-]+$/.test(v)).sort();
+  if (hasDynamicDdl) for (const [key, pos] of streams) tables.set(key, pos);
+  if (tables.size) rec.ddl_tables = [...tables.entries()];
+}
+
 
 const out = {};
 for (const item of input.files) {
@@ -113,6 +373,7 @@ for (const item of input.files) {
     return d;
   };
   const drizzleDefSyms = new Set();
+  const sqliteTables = [];
   const moduleSchemaVars = new Map();
   const moduleTableConsts = new Map();
   let hasDbBootstrapCall = false;
@@ -232,8 +493,13 @@ for (const item of input.files) {
         if (wantSyms) {
           const idents = new Set();
           collectBindingIdents(vd.name, idents);
-          if (isOrmTableDefInit(vd.initializer)) {
+          const def = ormTableDefInit(vd.initializer);
+          if (def) {
             for (const nm of idents) drizzleDefSyms.add(nm);
+            if (def.name === "sqliteTable" && isExp && ts.isIdentifier(vd.name) && def.table &&
+                ts.isStringLiteralLike(def.table) && /^[A-Za-z_]\w*$/.test(def.table.text)) {
+              sqliteTables.push([vd.name.text, def.table.text, sf.getLineAndCharacterOfPosition(vd.getStart(sf)).line + 1]);
+            }
             continue;
           }
           if (ts.isIdentifier(vd.name) && vd.initializer) {
@@ -288,6 +554,8 @@ for (const item of input.files) {
 
   function extractApiRef(text, targetArr, maxLen) {
     if (!text) return;
+    // A JSX description (or other prose) quoting an example URL is not a client.
+    if (!item.is_test && /\s/.test(text.trim().split(/[?#]/, 1)[0])) return;
     const rx = /(\/(?:api|v[1-9])(?:\/[A-Za-z0-9_.\-\[\]{}:*]+)+)/g;
     let m;
     while ((m = rx.exec(text)) !== null) {
@@ -337,13 +605,113 @@ for (const item of input.files) {
     return false;
   }
 
+  // A factory import alone says nothing about which of its methods a screen uses.
+  // Track instance bindings in their lexical block, including useMemo callbacks.
+  const factoryCalls = Object.create(null), callBindings = new WeakMap();
+  function bare(n) {
+    while (n && (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) ||
+           ts.isSatisfiesExpression(n) || ts.isNonNullExpression(n))) n = n.expression;
+    return n;
+  }
+  function factoryImport(expr, scope) {
+    expr = bare(expr);
+    if (!expr || !ts.isCallExpression(expr)) return;
+    const callee = bare(expr.expression);
+    const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : callee.text;
+    if (name === "useMemo") {
+      const fn = bare(expr.arguments[0]);
+      if (!fn || !ts.isFunctionLike(fn) || !fn.body) return;
+      const value = ts.isBlock(fn.body) ? fn.body.statements.find(ts.isReturnStatement)?.expression : fn.body;
+      return factoryImport(value, scope);
+    }
+    if (ts.isIdentifier(callee) && !scope.has(name)) return localToImp.get(name);
+  }
+  function factoryScope(n, scope) {
+    if (!isClientCand || !localToImp.size) return scope;
+    if (ts.isFunctionLike(n)) {
+      const inner = new Map(scope);
+      for (const p of n.parameters) {
+        const ids = new Set();
+        collectBindingIdents(p.name, ids);
+        for (const id of ids) inner.set(id, null);
+      }
+      return inner;
+    }
+    if (!ts.isBlock(n) && !ts.isSourceFile(n)) return scope;
+    let inner;
+    for (const st of n.statements) {
+      if (!ts.isVariableStatement(st)) continue;
+      inner ??= new Map(scope);
+      for (const d of st.declarationList.declarations) {
+        if (ts.isIdentifier(d.name)) inner.set(d.name.text, factoryImport(d.initializer, inner));
+        else {
+          const ids = new Set();
+          collectBindingIdents(d.name, ids);
+          for (const id of ids) inner.set(id, null);
+        }
+      }
+    }
+    return inner || scope;
+  }
+  function noteFactoryCall(node, scope) {
+    const callee = bare(node.expression);
+    if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee)) return;
+    const obj = bare(callee.expression);
+    const method = ts.isPropertyAccessExpression(callee) ? callee.name.text :
+        (callee.argumentExpression && ts.isStringLiteralLike(callee.argumentExpression) ? callee.argumentExpression.text : "");
+    const imp = ts.isIdentifier(obj) ? scope.get(obj.text) : factoryImport(obj, scope);
+    if (!imp || !method) return;
+    const target = (factoryCalls[imp.mod] ??= Object.create(null));
+    pushU(target[imp.orig] ??= [], method, 128);
+    callBindings.set(node, imp.mod + "\0" + imp.orig + "." + method);
+  }
+  // Recognize returned object methods without treating arbitrary nested
+  // callbacks or response-object string fields as additional endpoints.
+  function factoryMembers(roots) {
+    const props = new Map();
+    function collect(obj, locals) {
+      obj = bare(obj);
+      if (!obj || !ts.isObjectLiteralExpression(obj)) return;
+      for (const p of obj.properties) {
+        const init = bare(p.initializer);
+        if (!ts.isMethodDeclaration(p) && !ts.isShorthandPropertyAssignment(p) &&
+            !(init && (ts.isFunctionLike(init) || ts.isIdentifier(init)))) continue;
+        if (p.name && (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name))) {
+          const id = ts.isShorthandPropertyAssignment(p) ? p.name : init;
+          const local = id && ts.isIdentifier(id) ? locals.get(id.text) : undefined;
+          props.set(p, {name:p.name.text, refs:[], siblings:new Set(), local});
+        }
+      }
+    }
+    for (const root of roots) {
+      const fn = bare(root);
+      if (!fn || !ts.isFunctionLike(fn) || !fn.body) continue;
+      const locals = new Map();
+      if (!ts.isBlock(fn.body)) collect(fn.body, locals);
+      else {
+        for (const st of fn.body.statements) {
+          if (ts.isFunctionDeclaration(st) && st.name) locals.set(st.name.text, st);
+          if (ts.isVariableStatement(st)) for (const d of st.declarationList.declarations) {
+            const init = bare(d.initializer);
+            if (ts.isIdentifier(d.name) && init && ts.isFunctionLike(init)) locals.set(d.name.text, init);
+          }
+        }
+        for (const st of fn.body.statements) if (ts.isReturnStatement(st)) collect(st.expression, locals);
+      }
+    }
+    return props;
+  }
+
+
   // Walk AST for dynamic imports, require(), DDL, and test/client `/api/...` + `/v[1-9]/...` refs
   // Only the trusted TypeScript parser can certify tokens the graph does not
   // observe. Retain exact bytes for identifiers, strings, calls and delimiters.
   const projectionSpans = [];
-  const recordSpans = !sf.parseDiagnostics.length && /^[\x00-\x7f]*$/.test(src);
+  const recordSpans = !rel.endsWith(".astro") && !sf.parseDiagnostics.length && /^[\x00-\x7f]*$/.test(src);
   const arithmeticLeaf = n => ts.isIdentifier(n) || ts.isNumericLiteral(n);
-  function walkGlobal(node, parent) {
+  function walkGlobal(node, parent, instances) {
+    instances = factoryScope(node, instances);
+    if (isClientCand && ts.isCallExpression(node)) noteFactoryCall(node, instances);
     if (recordSpans && projectionSpans.length < 128 && (ts.isNumericLiteral(node) ||
         node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword)) {
       const begin = node.getStart(sf);
@@ -408,9 +776,9 @@ for (const item of input.files) {
         extractApiRef(assembled, tArr, tMax);
       }
     }
-    ts.forEachChild(node, (child) => walkGlobal(child, node));
+    ts.forEachChild(node, (child) => walkGlobal(child, node, instances));
   }
-  walkGlobal(sf, null);
+  walkGlobal(sf, null, new Map());
 
   const rec = {
     specs,
@@ -419,12 +787,16 @@ for (const item of input.files) {
     exports: exps,
     api_refs: apiRefs,
     client_api_refs: clientApiRefs,
+    factory_calls: factoryCalls,
   };
+
+  if (wantSyms && item.is_client_candidate) collectSurfaces(sf, src, rec, localToImp, moduleTableConsts);
 
   if (wantSyms) {
     // Walk each top-level declaration to record direct imported refs, sibling decl refs, and SQL .from()/.rpc()/inline refs
     const declImpRefs = new Map();  // dKey -> Set<"mod\0orig">
     const declSibRefs = new Map();  // dKey -> Set<otherDKey>
+    const declApiRefs = new Map(), factoryByDecl = new Map();
     const declFroms = new Map();    // dKey -> Set<tableLower>
     const declRpcs = new Map();     // dKey -> Set<rpcLower>
 
@@ -437,9 +809,13 @@ for (const item of input.files) {
       declSibRefs.set(dKey, sRefs);
       declFroms.set(dKey, fRefs);
       declRpcs.set(dKey, rRefs);
+      const aRefs = [];
+      declApiRefs.set(dKey, aRefs);
+      const members = isClientCand && dObj.exportNames.size ? factoryMembers(dObj.nodes) : new Map();
+      if (members.size) factoryByDecl.set(dKey, members);
       const declSchemaVars = new Map(moduleSchemaVars);
 
-      function walkDecl(node, parent) {
+      function walkDecl(node, parent, method, insidePath = false) {
         if (node && ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
           let initE = node.initializer;
           while (ts.isParenthesizedExpression(initE) || ts.isAsExpression(initE) || ts.isSatisfiesExpression(initE)) initE = initE.expression;
@@ -451,6 +827,24 @@ for (const item of input.files) {
           }
         }
         if (!node || isTypeOnlyNode(node)) return;
+        if (isClientCand) {
+          const member = members.get(node);
+          if (member?.local) return walkDecl(member.local, undefined, member);
+          method = member || method;
+          const refs = method ? method.refs : aRefs;
+          if (!insidePath && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+            const assembled = flattenPlusChain(node);
+            if (/\/(?:api|v[1-9])\//.test(assembled)) {
+              extractApiRef(assembled, refs, 128);
+              insidePath = true;
+            }
+          } else if (!insidePath && ts.isTemplateExpression(node)) {
+            extractApiRef(flattenPlusChain(node), refs, 128);
+          } else if (!insidePath && ts.isStringLiteralLike(node) && !isModuleSpecLiteral(node, parent)) {
+            extractApiRef(node.text, refs, 128);
+          }
+          if (callBindings.has(node)) iRefs.add(callBindings.get(node));
+        }
         if (ts.isIdentifier(node)) {
           // Skip property access RHS (obj.prop), object literal non-shorthand keys ({ prop: val }), decl names
           if (parent) {
@@ -470,7 +864,10 @@ for (const item of input.files) {
             iRefs.add(imp.mod + "\0" + imp.orig);
           } else {
             const sib = identToDeclKey.get(nm);
-            if (sib && sib !== dKey) sRefs.add(sib);
+            if (sib && sib !== dKey) {
+              sRefs.add(sib);
+              if (method) method.siblings.add(sib);
+            }
           }
           return;
         }
@@ -522,7 +919,7 @@ for (const item of input.files) {
           }
           extractInlineSqlTables(joined, fRefs);
         }
-        ts.forEachChild(node, (ch) => walkDecl(ch, node));
+        ts.forEachChild(node, ch => walkDecl(ch, node, method, insidePath));
       }
 
       for (const n of dObj.nodes) walkDecl(n, null);
@@ -539,7 +936,11 @@ for (const item of input.files) {
         const myI = declImpRefs.get(dKey);
         const myF = declFroms.get(dKey);
         const myR = declRpcs.get(dKey);
+        const myA = declApiRefs.get(dKey);
         for (const sib of sRefs) {
+          for (const ref of declApiRefs.get(sib) || []) {
+            if (myA.length < 128 && !myA.includes(ref)) { myA.push(ref); changed = true; }
+          }
           const sibI = declImpRefs.get(sib);
           if (sibI) {
             for (const x of sibI) {
@@ -563,12 +964,27 @@ for (const item of input.files) {
     }
 
     // Invert into mod_dep_map[mod][orig] = [expNames], sql_from_exp[tbl] = [expNames], sql_rpc_exp[rpc] = [expNames]
-    const modDepMap = {};
+    const apiByRef = Object.create(null), factoryRefs = Object.create(null);
+    const modDepMap = Object.create(null);
     const sqlFromExp = {};
     const sqlRpcExp = {};
     for (const [dKey, dObj] of decls.entries()) {
       if (dObj.exportNames.size === 0) continue;
       const expList = Array.from(dObj.exportNames);
+      for (const ref of declApiRefs.get(dKey)) {
+        for (const en of expList) pushU(apiByRef[ref] ??= [], en, 128);
+      }
+      for (const method of factoryByDecl.get(dKey)?.values() || []) {
+        const refs = new Set(method.refs);
+        for (const sibling of method.siblings)
+          for (const ref of declApiRefs.get(sibling) || []) refs.add(ref);
+        if (!refs.size) continue;
+        for (const en of expList) {
+          const group = (factoryRefs[en] ??= Object.create(null));
+          group[method.name] = [...new Set([...(group[method.name] || []), ...refs])].sort();
+          for (const ref of refs) pushU(apiByRef[ref] ??= [], en, 128);
+        }
+      }
       for (const pair of declImpRefs.get(dKey)) {
         const sep = pair.indexOf("\0");
         const mod = pair.slice(0, sep);
@@ -604,9 +1020,15 @@ for (const item of input.files) {
     rec.star_reexports = starReexports;
     rec.named_reexports = namedReexports;
     rec.mod_dep_map = modDepOut;
+    const sqlRefs = new Set();
+    for (const refs of declFroms.values()) for (const ref of refs) sqlRefs.add(ref);
+    if (sqlRefs.size) rec.sql_refs = [...sqlRefs].sort();
+    rec.api_refs_exp = apiByRef;
+    rec.factory_api_refs = factoryRefs;
     rec.sql_from_exp = sqlFromOut;
     rec.sql_rpc_exp = sqlRpcOut;
     if (drizzleDefSyms.size > 0) rec.drizzle_def_syms = Array.from(drizzleDefSyms);
+    if (sqliteTables.length) rec.sqlite_tables = sqliteTables;
     if (hasDbBootstrapCall && hasDbExp) rec.is_db_bootstrap = true;
     if (hasCreateTableDdl && drizzleDefSyms.size === 0 && (/(?:local-schema|schema|migration|setup-fts)/i.test(rel) || (hasDbBootstrapCall && hasDbExp))) {
       rec.is_ddl_bootstrap = true;
@@ -1004,10 +1426,11 @@ TS_IMPORT_FALLBACK_RE = re.compile(
 TS_EXPORT_FALLBACK_RE = re.compile(
     r"""(?m)^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var|type|interface|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)"""
 )
-GO_IMPORT_SINGLE_RE = re.compile(r'(?m)^\s*import\s+(?:[A-Za-z0-9_.]+\s+)?"([^"]+)"')
-GO_IMPORT_BLOCK_RE = re.compile(r'import\s*\(([\s\S]*?)\)')
-GO_STR_RE = re.compile(r'"([^"]+)"')
-GO_EXPORT_RE = re.compile(r'(?m)^(?:func\s+(?:\([^)]*\)\s*)?|type\s+)([A-Z][A-Za-z0-9_]*)')
+GO_IMPORT_SPEC = r'(?:([A-Za-z_]\w*|\.)\s+)?"([^"\n]+)"'
+GO_IMPORT_SINGLE_RE = re.compile(r'(?m)^[ \t]*import\s+' + GO_IMPORT_SPEC)
+GO_IMPORT_BLOCK_RE = re.compile(r'(?m)^[ \t]*import\s*\(([\s\S]*?)\)')
+GO_IMPORT_SPEC_RE = re.compile(GO_IMPORT_SPEC)
+GO_EXPORT_RE = re.compile(r'(?m)^(?:func\s+(?:\([^)]*\)\s*)?|(?:type|var|const)\s+)([A-Z][A-Za-z0-9_]*)')
 RUST_USE_CRATE_RE = re.compile(r'(?m)^\s*(?:pub\s+)?use\s+crate::([A-Za-z0-9_:]+)')
 RUST_MOD_RE = re.compile(r'(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;')
 RUST_PUB_RE = re.compile(r'(?m)^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type)\s+([A-Za-z0-9_]+)')
@@ -1380,6 +1803,238 @@ def _same_ts_projection(text: str, signature: str) -> bool:
     return _ts_projection_signature(text, spans) == signature
 
 
+# Normalize complete expressions, never literal prefixes of a dynamic subroute.
+_API_LITERAL = re.compile(r'/(?:v[1-9]|api|webhooks|healthz|readyz|authz|doctor|metrics|\.well-known)(?:/[^\s"\x60?#]*)?')
+_GO_STRING = r'"(?:[^"\\]|\\.)*"|\x60[^\x60]*\x60'
+_GO_TOKEN = re.compile(rf"(?P<value>{_GO_STRING}|'(?:[^'\\]|\\.)*')|//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)")
+_GO_PART = re.compile(rf'\s*\+\s*(?:({_GO_STRING})|[A-Za-z_]\w*(?:\.\w+|\[[^\]\n]*\]|\((?:[^()\n]|\([^()\n]*\))*\))*)')
+_GO_QUOTED = re.compile(_GO_STRING)
+_RUST_TOKEN = re.compile(r'r(?P<hash>#{0,32})"(?P<raw>.*?)"(?P=hash)|"(?P<string>(?:[^"\\]|\\.)*)"|//[^\n]*|/\*.*?(?:\*/|\Z)', re.S)
+
+
+def _api_path_ref(value: str) -> str | None:
+    value = re.sub(r"%(?:\[\d+\])?[+0-9.]*[sdvxq]|\{[^}/]*\}", "*", value)
+    value = re.sub(r"^(?:\*|https?://[^/]+)", "", value).split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    if _API_LITERAL.fullmatch(value) and not _match_cleanroom(value):
+        return value
+    return None
+
+
+def _go_without_comments(text: str) -> str:
+    return _GO_TOKEN.sub(lambda m: m[0] if m["value"] else re.sub(r"[^\n]", " ", m[0]), text)
+
+
+def _go_api_refs(clean: str) -> set[str]:
+    refs = set()
+    pos = 0
+    while token := _GO_QUOTED.search(clean, pos):
+        pieces = [token[0][1:-1]]
+        pos = token.end()
+        while part := _GO_PART.match(clean, pos):
+            pieces.append(part[1][1:-1] if part[1] else "*")
+            pos = part.end()
+        if path := _api_path_ref("".join(pieces)):
+            refs.add(path)
+    return refs
+
+
+def _python_api_literal(node, consumed: set) -> str | None:
+    """Use the existing breadth-first ast.walk to suppress f-string and Add fragments."""
+    import ast
+    if node in consumed:
+        return None
+    if isinstance(node, ast.Constant):
+        return _api_path_ref(node.value) if isinstance(node.value, str) else None
+    if not (isinstance(node, ast.JoinedStr) or isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)):
+        return None
+    todo, pieces = [node], []
+    while todo:
+        item = todo.pop()
+        consumed.add(item)
+        if isinstance(item, ast.JoinedStr):
+            todo.extend(reversed(item.values))
+        elif isinstance(item, ast.BinOp) and isinstance(item.op, ast.Add):
+            todo.extend((item.right, item.left))
+        elif isinstance(item, ast.Constant) and isinstance(item.value, str):
+            pieces.append(item.value)
+        else:
+            pieces.append("*")
+    return _api_path_ref("".join(pieces))
+
+
+def _rust_test_refs(rel: str, text: str) -> set[str]:
+    if not _is_test_file(rel) and "cfg" not in text:
+        return set()
+    # Preserve offsets for inline test modules, while ignoring comments and
+    # attributes inside raw strings. An ordinary production literal is not a test.
+    strings = []
+    def mask(match):
+        value = match["raw"] if match["raw"] is not None else match["string"]
+        if value is not None:
+            strings.append((match.start(), value))
+        return " " * len(match[0])
+
+    masked = _RUST_TOKEN.sub(mask, text)
+    if _is_test_file(rel):
+        ranges = [(0, len(text))]
+    else:
+        ranges = [(m.end()-1, _find_go_brace_end(masked, m.end()-1))
+                  for m in re.finditer(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\][^;{}]*\{", masked)]
+    return {path for pos, value in strings if any(a <= pos < b for a, b in ranges)
+            if (path := _api_path_ref(value))}
+
+
+
+def _python_http_routes(tree) -> list[tuple[str, str, str, int]]:
+    """Resolve handler-local dispatch and one self helper in the existing parse."""
+    import ast
+    rows = []
+    funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
+    methods = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+
+    def attr(n, base, name):
+        return (isinstance(n, ast.Attribute) and n.attr == name
+                and isinstance(n.value, ast.Name) and n.value.id == base)
+
+    def path_of(test):
+        if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq):
+            a, b = test.left, test.comparators[0]
+            if attr(b, "self", "path"):
+                a, b = b, a
+            if attr(a, "self", "path") and isinstance(b, ast.Constant):
+                return b.value
+        if (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute)
+                and test.func.attr == "startswith" and attr(test.func.value, "self", "path")
+                and test.args and isinstance(test.args[0], ast.Constant)):
+            return test.args[0].value
+
+    def guarded(n, negative=False):
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+            return guarded(n.operand, not negative)
+        if isinstance(n, ast.BoolOp):
+            combine = all if isinstance(n.op, ast.Or) != negative else any
+            return combine(guarded(v, negative) for v in n.values)
+        return not negative and isinstance(n, ast.Call) and (
+            attr(n.func, "self", "_authorized") or attr(n.func, "hmac", "compare_digest")
+        )
+
+    def denies_access(st):
+        return (isinstance(st, ast.If) and guarded(st.test, negative=True)
+                and isinstance(st.body[-1], (ast.Return, ast.Raise)))
+
+    def branch_guard(body):
+        for st in body:
+            if denies_access(st):
+                return True
+            if isinstance(st, (ast.Return, ast.Raise)):
+                break
+        return False
+
+    def add(path, method, protected, node):
+        if isinstance(path, str) and path.startswith("/") and method in methods:
+            rows.append((path.rstrip("/") or "/", method, "cron-or-token" if protected else "", node.lineno))
+
+    def dispatch(body, method, helpers, protected=False):
+        for st in body:
+            if isinstance(st, (*funcs, ast.ClassDef)):
+                continue
+            if isinstance(st, ast.If):
+                path = path_of(st.test)
+                gated = guarded(st.test)
+                if path:
+                    add(path, method, protected or gated or branch_guard(st.body), st)
+                else:
+                    dispatch(st.body, method, helpers, protected or gated)
+                dispatch(st.orelse, method, helpers, protected or guarded(st.test, negative=True))
+                if denies_access(st):
+                    protected = True
+                continue
+            if isinstance(st, (ast.Try, ast.With, ast.AsyncWith)):
+                dispatch(st.body, method, helpers, protected)
+                continue
+            if helpers:
+                for call in ast.walk(st):
+                    if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                            and call.func.attr in helpers and attr(call.func, "self", call.func.attr)):
+                        dispatch(helpers[call.func.attr].body, method, {}, protected)
+
+    for node in tree.body:
+        if isinstance(node, funcs):
+            for decorator in node.decorator_list:
+                if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Attribute):
+                    continue
+                fn = decorator.func
+                if not isinstance(fn.value, ast.Name) or fn.value.id not in ("app", "router"):
+                    continue
+                if decorator.args and isinstance(decorator.args[0], ast.Constant):
+                    add(decorator.args[0].value, fn.attr.upper(), branch_guard(node.body), node)
+        if isinstance(node, ast.ClassDef) and any(
+            getattr(b, "id", getattr(b, "attr", "")) == "BaseHTTPRequestHandler" for b in node.bases
+        ):
+            helpers = {f.name: f for f in node.body if isinstance(f, funcs) and f.name.startswith("_")}
+            for f in node.body:
+                if isinstance(f, funcs) and f.name.startswith("do_") and f.name[3:] in methods:
+                    dispatch(f.body, f.name[3:], helpers)
+    return rows
+
+
+def _surface_routes(rel, source, rows, tools=()):
+    """Combine methods for a dispatch path without sharing branch-local auth."""
+    by_path = collections.defaultdict(dict)
+    for path, method, gate, line in rows:
+        auth = gate or ("public-explicit" if method in ("GET", "HEAD") and
+                        re.match(r"^/(?:api/)?health(?:z|check)?(?:/|$)", path) else "public-or-unclassified")
+        existing = by_path[path].get(method)
+        if existing and existing["auth_class"] == "public-or-unclassified":
+            continue
+        by_path[path][method] = {"auth_class": auth, "line": line}
+    for tool in tools:
+        by_path[f"mcp:{tool}"]["TOOL"] = {"auth_class": "local-ipc"}
+    for path, info in sorted(by_path.items()):
+        ipc = "TOOL" in info
+        classes = {m["auth_class"] for m in info.values()}
+        unguarded = sorted(m for m in info if info[m]["auth_class"] == "public-or-unclassified")
+        yield {
+            "kind": "mcp-tool" if ipc else "http-route", "source": "mcp" if ipc else source,
+            "route": path, "methods": sorted(info), "file": rel, "handler_files": [rel],
+            "method_auth": info, "auth_class": next(c for c in (
+                "local-ipc", "session-rbac", "cron-or-token", "public-explicit", "public-or-unclassified"
+            ) if c in classes),
+            "has_unguarded_method": 0 < len(unguarded) < len(info),
+            "unguarded_methods": unguarded if len(info) >= 2 else [],
+            "auth_guards": [], "uses_service_role": False, "rpcs": [], "tables": [],
+        }
+
+
+def _swift_route_literals(clean: str) -> set[str]:
+    paths = set()
+    for pattern in (
+        r'"(?:[^"\\]|\\.)*?(/(?:api|v[1-9])/[A-Za-z0-9_.\-\[\]{}:\\()/*]+)(?:[?#][^"]*)?"',
+        r'\bappendingPathComponent\s*\(\s*"((?:api|v[1-9])/[^"]+)"',
+        r'\bmakeVoiceRequest\s*\([^,]+,\s*"(/[a-z][a-z0-9_/-]*)"',
+    ):
+        for match in re.finditer(pattern, clean):
+            path = re.sub(r"\\\([^)]+\)", "*", match[1])
+            path = re.sub(r"\{[^}/]+\}", "*", path).split("?")[0].split("#")[0].strip("/")
+            if path and path != "api" and not re.fullmatch(r"v[1-9]", path):
+                paths.add("/" + path)
+    return paths
+
+
+
+def _astro_script_source(text: str) -> str:
+    """Expose frontmatter and executable scripts only, without treating HTML as JSX."""
+    parts = []
+    fm = re.match(r"\A\ufeff?---[ \t]*\r?\n(.*?)^---[ \t]*\r?$", text, re.S | re.M)
+    if fm:
+        parts.append(fm[1])
+        text = text[fm.end():]
+    for m in re.finditer(r"<script\b([^>]*)>(.*?)</script\s*>", text, re.S | re.I):
+        if not re.search(r"""type\s*=\s*['"](?:application/(?:ld\+)?json|text/plain)['"]""", m[1], re.I):
+            parts.append(m[2])
+    return "\n;\n".join(parts)
+
+
 def _extract_code_graph(
     root_res: Path, files: list[str] | set[str], materialized_files: list[str] | set[str], *,
     only: set[str] | None = None, previous: dict | None = None, prior_nodes: dict | None = None,
@@ -1389,6 +2044,7 @@ def _extract_code_graph(
     mat_set = materialized_files if isinstance(materialized_files, set) else set(materialized_files)
     previous = previous or {}
     go_symbols: dict[str, list[str]] = {}
+    go_test_handlers: dict[str, list[str]] = {}
     use_server: set[str] = set()
     ts_projection: dict[str, str] = {}
     pending: dict[str, set[str]] = collections.defaultdict(set)
@@ -1400,6 +2056,10 @@ def _extract_code_graph(
     lang_map: dict[str, str] = {}
     test_api_refs: dict[str, set[str]] = collections.defaultdict(set)
     client_api_refs: dict[str, set[str]] = collections.defaultdict(set)
+    swift_info = {}
+    surface_routes = []
+    ddl_tables = {}
+    duckdb_sources = set()
     ts_sym_info: dict[str, dict] = {}
     truncated_files = 0
 
@@ -1414,9 +2074,9 @@ def _extract_code_graph(
             continue
         if rel.endswith(".d.ts") or rel.startswith(("vendor/", "public/", ".next/", "dist/", "build/")):
             continue
-        if rel.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")):
+        if rel.endswith((*ROUTE_CODE_EXTS, ".astro")):
             ts_files.append(rel)
-            lang_map[rel] = "ts" if rel.endswith((".ts", ".tsx")) else "js"
+            lang_map[rel] = "ts" if rel.endswith((".ts", ".tsx", ".astro")) else "js"
         elif rel.endswith(".go"):
             go_files.append(rel)
             lang_map[rel] = "go"
@@ -1499,13 +2159,15 @@ def _extract_code_graph(
                     if rel in previous.get(key, {}):
                         field[rel] = previous[key][rel]
                 continue
+            if rel.endswith(".astro"):
+                txt = _astro_script_source(txt)
             ts_sources[rel] = txt
             is_t_rel = _is_test_file(rel)
             rel_low = rel.lower()
             is_client_cand = (
                 not is_t_rel
                 and not _is_nonprod_fixture_file(rel)
-                and not NEXT_API_ROUTE_RE.match(rel)
+                and not (NEXT_API_ROUTE_RE.match(rel) or PAGES_API_ROUTE_RE.match(rel))
                 and not rel_low.endswith((".d.ts", ".generated.ts", ".generated.js", ".generated.mjs", ".generated.cjs"))
                 and "api-route-manifest" not in rel_low
             )
@@ -1533,7 +2195,7 @@ def _extract_code_graph(
             for chunk in ts_chunks:
                 try:
                     proc = subprocess.run(
-                        [node_bin, "-e", TS_GRAPH_NODE_SCRIPT],
+                        [node_bin, "-e", TS_GRAPH_NODE_SCRIPT], cwd="/", env={"PATH": os.defpath},
                         input=json.dumps({"ts_js_path": ts_js, "files": chunk}),
                         capture_output=True,
                         text=True,
@@ -1595,7 +2257,7 @@ def _extract_code_graph(
                 is_c_fb = (
                     not is_t_fb
                     and not _is_nonprod_fixture_file(rel)
-                    and not NEXT_API_ROUTE_RE.match(rel)
+                    and not (NEXT_API_ROUTE_RE.match(rel) or PAGES_API_ROUTE_RE.match(rel))
                     and not rel_low_fb.endswith((".d.ts", ".generated.ts", ".generated.js", ".generated.mjs", ".generated.cjs"))
                     and "api-route-manifest" not in rel_low_fb
                 )
@@ -1634,6 +2296,13 @@ def _extract_code_graph(
                 client_api_refs[rel].add(cr)
             if rel in ts_parsed and not _is_test_file(rel):
                 rec_s = ts_parsed[rel]
+                surface_routes.extend(_surface_routes(
+                    rel, "node-http", rec_s.get("http_routes", ()), rec_s.get("mcp_tools", ()),
+                ))
+                if rec_s.get("ddl_tables"):
+                    ddl_tables[rel] = rec_s["ddl_tables"]
+                if rec_s.get("duckdb_signal"):
+                    duckdb_sources.add(rel)
                 imp_resolved: dict[str, set[str]] = collections.defaultdict(set)
                 for sp_m, syms_m in (rec_s.get("imp_syms") or {}).items():
                     tgt_m = _resolve_ts_spec(rel, sp_m, files_set, ts_ctx)
@@ -1654,19 +2323,46 @@ def _extract_code_graph(
                 mod_dep_resolved: dict[str, dict[str, set[str]]] = collections.defaultdict(
                     lambda: collections.defaultdict(set)
                 )
+                unresolved_schema_symbols = set()
                 for sp_m, orig_map in (rec_s.get("mod_dep_map") or {}).items():
                     tgt_m = _resolve_ts_spec(rel, sp_m, files_set, ts_ctx)
                     if tgt_m:
                         for orig_k, exp_list in (orig_map or {}).items():
                             mod_dep_resolved[tgt_m][str(orig_k)].update(str(x) for x in (exp_list or []))
+                    elif not _match_cleanroom(sp_m) and re.search(r"(?:^|/)db/.*schema[^/]*$", sp_m, re.I):
+                        # In a sparse workspace the schema path may be missing.
+                        # Keep only symbols actually referenced by a declaration.
+                        unresolved_schema_symbols.update(orig_map)
+                factory_calls = collections.defaultdict(dict)
+                for spec, calls in rec_s.get("factory_calls", {}).items():
+                    target = _resolve_ts_spec(rel, spec, files_set, ts_ctx)
+                    if target:
+                        for symbol, methods in calls.items():
+                            factory_calls[target].setdefault(symbol, set()).update(methods)
+                http_deps = {}
+                for url, deps in rec_s.get("http_deps", {}).items():
+                    bindings = collections.defaultdict(set)
+                    for pair in deps["imports"]:
+                        spec, _, symbol = pair.partition("\0")
+                        target = _resolve_ts_spec(rel, spec, files_set, ts_ctx)
+                        if target:
+                            bindings[target].add(symbol)
+                    http_deps[url] = {"sql": deps["sql"], "imports": dict(bindings)}
                 ts_sym_info[rel] = {
+                    "http_deps": http_deps,
+                    "api_refs_exp": rec_s.get("api_refs_exp", {}),
+                    "factory_api_refs": rec_s.get("factory_api_refs", {}),
+                    "factory_calls": dict(factory_calls),
                     "imp_syms": dict(imp_resolved),
                     "star_reexports": star_resolved,
                     "named_reexports": dict(named_resolved),
                     "mod_dep_map": {k: dict(v) for k, v in mod_dep_resolved.items()},
+                    "sql_refs": rec_s.get("sql_refs", []),
                     "sql_from_exp": {str(k): set(v) for k, v in (rec_s.get("sql_from_exp") or {}).items()},
                     "sql_rpc_exp": {str(k): set(v) for k, v in (rec_s.get("sql_rpc_exp") or {}).items()},
                     "drizzle_def_syms": set(rec_s.get("drizzle_def_syms") or []),
+                    "sqlite_tables": rec_s.get("sqlite_tables", []),
+                    "unresolved_schema_symbols": sorted(unresolved_schema_symbols),
                     "is_db_bootstrap": bool(rec_s.get("is_db_bootstrap")),
                     "is_ddl_bootstrap": bool(rec_s.get("is_ddl_bootstrap")),
                 }
@@ -1692,20 +2388,17 @@ def _extract_code_graph(
                     base_dir = "" if gm == "go.mod" else gm.rsplit("/", 1)[0]
                     go_mod_prefixes.append((mm.group(1), base_dir))
         go_mod_prefixes.sort(key=lambda pair: -len(pair[0]))
+        # Index the entire package before resolving import selectors. On an
+        # overlay, unchanged files contribute their persisted declaration names.
         go_pkg_rep: dict[str, str] = {}
+        go_pkg_exported_syms = collections.defaultdict(dict)
+        go_dir_syms = collections.defaultdict(dict)
+        go_dir_stems = collections.defaultdict(list)
         all_go = sorted(go_files) if only is None else sorted(
             f for f in mat_set if f.endswith(".go") and not f.startswith(("vendor/", "public/", ".next/", "dist/", "build/"))
         )
-        for rel in all_go:
-            if rel.endswith("_test.go"):
-                continue
-            d = str(Path(rel).parent).replace("\\", "/")
-            if d not in go_pkg_rep:
-                go_pkg_rep[d] = rel
-        go_dir_non_test: dict[str, list[str]] = collections.defaultdict(list)
-        go_sources: dict[str, str] = {}
-        go_sym_to_file: dict[tuple[str, str], str] = {}
-        go_func_all_re = re.compile(r"(?m)^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+        go_sources = {}
+        go_func_all_re = re.compile(r"(?m)^[ \t]*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(")
         for rel in go_files[:GO_MAX_FILES]:
             txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
             if err == "too-large":
@@ -1713,75 +2406,83 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
-            go_sources[rel] = txt
-            d = str(Path(rel).parent).replace("\\", "/")
-            exps = list(dict.fromkeys(m.group(1) for m in GO_EXPORT_RE.finditer(txt)))[:16]
-            if exps:
-                exports_map[rel] = exps
-            if not rel.endswith("_test.go"):
-                names = {m.group(1) for m in go_func_all_re.finditer(txt) if len(m.group(1)) >= 4}
-                go_symbols[rel] = sorted(names.union(exps))
-            imps = [m.group(1) for m in GO_IMPORT_SINGLE_RE.finditer(txt)]
-            for blk in GO_IMPORT_BLOCK_RE.finditer(txt):
-                imps.extend(m.group(1) for m in GO_STR_RE.finditer(blk.group(1)))
-            for imp in imps:
-                for mod_p, bdir in go_mod_prefixes:
-                    if imp == mod_p or imp.startswith(mod_p + "/"):
-                        sub = imp[len(mod_p):].lstrip("/")
-                        pkg_dir = f"{bdir}/{sub}".strip("/") if bdir else sub
-                        tgt = go_pkg_rep.get(pkg_dir)
-                        if tgt and tgt != rel:
-                            edges[rel].add(tgt)
-                            runtime_edges[rel].add(tgt)
+            clean = _go_without_comments(txt)
+            code = _strip_go_comments_and_strings(clean)
+            go_sources[rel] = (clean, code)
+            exported = list(dict.fromkeys(GO_EXPORT_RE.findall(code)))
+            if exported:
+                exports_map[rel] = exported[:16]
+            if rel.endswith("_test.go"):
+                if paths := _go_api_refs(clean):
+                    test_api_refs[rel].update(paths)
+                handlers = set(re.findall(r"\bhandle[A-Z]\w*\b", code))
+                if handlers:
+                    go_test_handlers[rel] = sorted(handlers)
+            else:
+                names = {name for name in go_func_all_re.findall(code) if len(name) >= 4}
+                go_symbols[rel] = sorted(names.union(exported))
+
         prior_symbols = previous.get("go_symbols", {})
         for rel in all_go:
             if rel.endswith("_test.go"):
                 continue
-            syms = go_symbols.get(rel, prior_symbols.get(rel))
-            if syms is not None:
-                d = os.path.dirname(rel) or "."
-                go_dir_non_test[d].append(rel)
-                for name in syms:
-                    go_sym_to_file.setdefault((d, name), rel)
-        # Same-package Go *_test.go linkage (stem match + prefix match + direct symbol call match)
-        go_dir_stems: dict[str, list[tuple[str, str]]] = {
-            d: sorted(((Path(f).stem, f) for f in flist), key=lambda kv: (-len(kv[0]), kv[0]))
-            for d, flist in go_dir_non_test.items()
-        }
-        go_dir_syms: dict[str, dict[str, str]] = collections.defaultdict(dict)
-        for (d, sym_name), f_rel in go_sym_to_file.items():
-            go_dir_syms[d][sym_name] = f_rel
-        go_ident_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{3,})\b")
-        for rel, txt in go_sources.items():
+            directory = os.path.dirname(rel)
+            go_pkg_rep.setdefault(directory, rel)
+            names = go_symbols.get(rel, prior_symbols.get(rel))
+            if names is None:
+                continue
+            go_dir_stems[directory].append((Path(rel).stem, rel))
+            for name in names:
+                go_dir_syms[directory].setdefault(name, rel)
+                if name[0].isupper():
+                    go_pkg_exported_syms[directory].setdefault(name, rel)
+        for siblings in go_dir_stems.values():
+            siblings.sort(key=lambda pair: (-len(pair[0]), pair[0]))
+
+        noisy = {"init", "main", "String", "Error", "Close", "Reset"}
+        for rel, (clean, code) in go_sources.items():
+            imports = list(GO_IMPORT_SINGLE_RE.findall(clean))
+            for block in GO_IMPORT_BLOCK_RE.finditer(clean):
+                imports.extend(GO_IMPORT_SPEC_RE.findall(block[1]))
+            selectors = collections.defaultdict(set)
+            for alias, name in re.findall(r"\b([A-Za-z_]\w*)\s*\.\s*([A-Z]\w*)\b", code):
+                selectors[alias].add(name)
+            package_hits = collections.defaultdict(set)
+            for alias, imp in imports:
+                for prefix, base_dir in go_mod_prefixes:
+                    if imp != prefix and not imp.startswith(prefix + "/"):
+                        continue
+                    directory = (base_dir + "/" + imp[len(prefix):].lstrip("/")).strip("/")
+                    symbols = go_pkg_exported_syms.get(directory, {})
+                    names = selectors.get(alias or imp.rsplit("/", 1)[-1], ())
+                    package_hits[directory].update(symbols[name] for name in names if name in symbols)
+                    break  # longest go.mod prefix wins
+            for directory, hits in package_hits.items():
+                if not hits and directory in go_pkg_rep:
+                    hits.add(go_pkg_rep[directory])
+                if hits:
+                    edges[rel].update(hits - {rel})
+                    runtime_edges[rel].update(hits - {rel})
+
             if not rel.endswith("_test.go"):
                 continue
-            d = str(Path(rel).parent).replace("\\", "/")
-            sibs = go_dir_stems.get(d, [])
-            if not sibs:
-                continue
-            tstem = Path(rel).stem[:-5]  # strip `_test`
-            matched_any = False
-            for sstem, sfile in sibs:
-                if tstem == sstem or tstem.startswith(sstem + "_"):
-                    edges[rel].add(sfile)
-                    matched_any = True
-                    if tstem == sstem:
+            directory = os.path.dirname(rel)
+            siblings = go_dir_stems.get(directory, ())
+            tstem = Path(rel).stem[:-5]
+            matched = set()
+            for stem, target in siblings:
+                if tstem == stem or tstem.startswith(stem + "_"):
+                    matched.add(target)
+                    if tstem == stem:
                         break
-            dsyms = go_dir_syms.get(d)
-            if dsyms:
-                seen_syms = set(go_ident_re.findall(txt))
-                hits = 0
-                for sym_name in sorted(seen_syms):
-                    sf = dsyms.get(sym_name)
-                    if sf:
-                        edges[rel].add(sf)
-                        matched_any = True
-                        hits += 1
-                        if hits >= 24:
-                            break
-            if not matched_any and len(sibs) <= 4:
-                for _, sfile in sibs:
-                    edges[rel].add(sfile)
+            names = set(re.findall(r"\b[A-Za-z_]\w{3,}\b", code)) - noisy
+            available = names.intersection(go_dir_syms[directory])
+            priority = sorted(available, key=lambda name: (not name.startswith("handle"), not name[0].isupper(), name))
+            matched.update(go_dir_syms[directory][name] for name in priority[:96])
+            if not matched and not edges.get(rel) and not test_api_refs.get(rel) and len(siblings) <= 4:
+                matched.update(f for _, f in siblings)
+            edges[rel].update(matched)
+
 
     # 3. Python extraction (stdlib ast)
     if py_files:
@@ -1818,10 +2519,21 @@ def _extract_code_graph(
                         exps.append(node.name)
             if exps:
                 exports_map[rel] = exps
+            if (not _is_test_file(rel) and not _is_nonprod_fixture_file(rel)
+                    and ("BaseHTTPRequestHandler" in txt or "@app." in txt or "@router." in txt)):
+                surface_routes.extend(_surface_routes(rel, "python-http", _python_http_routes(tree)))
             cur_pkg = str(Path(rel).parent).replace("\\", "/").replace("/", ".")
             if cur_pkg == ".":
                 cur_pkg = ""
+            fragments = set()
+            is_test = _is_test_file(rel)
             for node in ast.walk(tree):
+                if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp)):
+                    if path := _python_api_literal(node, fragments):
+                        if is_test:
+                            test_api_refs[rel].add(path)
+                        elif not _is_nonprod_fixture_file(rel):
+                            client_api_refs[rel].add(path)
                 if isinstance(node, ast.Import):
                     for al in node.names:
                         pending[rel].add(al.name)
@@ -1846,6 +2558,9 @@ def _extract_code_graph(
                         stgt = py_mod_to_file.get(sub_mod)
                         if stgt and stgt != rel:
                             edges[rel].add(stgt)
+            if ("duckdb" in pending.get(rel, ()) and "duckdb" not in py_mod_to_file
+                    and not _is_test_file(rel) and not _is_nonprod_fixture_file(rel)):
+                duckdb_sources.add(rel)
 
     # 4. Rust extraction
     if rs_files:
@@ -1856,6 +2571,8 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            if refs := _rust_test_refs(rel, txt):
+                test_api_refs[rel].update(refs)
             exps = list(dict.fromkeys(m.group(1) for m in RUST_PUB_RE.finditer(txt)))[:16]
             if exps:
                 exports_map[rel] = exps
@@ -1908,14 +2625,25 @@ def _extract_code_graph(
                     tgt = swift_sym_to_file.get(m.group(1))
                     if tgt and tgt != rel:
                         edges[rel].add(tgt)
-            for m_api in re.finditer(r'"(?:[^"\\]|\\.)*?(/(?:api|v[1-9])/[A-Za-z0-9_.\-\[\]{}:\\()/*]+)(?:[?#][^"]*)?"', clean_s):
-                norm_s = re.sub(r"\\\([^)]+\)", "*", m_api.group(1))
-                norm_s = re.sub(r"\{[^}/]+\}", "*", norm_s).split("?")[0].split("#")[0].rstrip("/")
-                if norm_s and norm_s != "/api" and not re.fullmatch(r"/v[1-9]", norm_s):
-                    if _is_test_file(rel):
-                        test_api_refs[rel].add(norm_s)
-                    elif not _is_nonprod_fixture_file(rel):
-                        client_api_refs[rel].add(norm_s)
+            refs = _swift_route_literals(clean_s)
+            if not _is_test_file(rel) and not _is_nonprod_fixture_file(rel):
+                methods = {}
+                if refs and rel.endswith(("APIClient.swift", "ApiClient.swift")):
+                    for fn in re.finditer(r"\bpublic\s+func\s+(\w+)\s*\([^{}]*?\)[^{}]*\{", clean_s):
+                        body = clean_s[fn.end():_find_go_brace_end(clean_s, fn.end()-1)]
+                        if paths := _swift_route_literals(body):
+                            methods[fn[1]] = sorted(paths)
+                calls = []
+                if rel.endswith("AppState.swift") or "Views" in rel.split("/"):
+                    code = re.sub(r'"(?:\\.|[^"\\])*"', '""', clean_s)
+                    calls = sorted(set(re.findall(r"\.\s*(\w+)\s*\(", code)))
+                if methods or calls:
+                    swift_info[rel] = {"methods": methods, "calls": calls}
+            if refs:
+                if _is_test_file(rel):
+                    test_api_refs[rel].update(refs)
+                elif not _is_nonprod_fixture_file(rel):
+                    client_api_refs[rel].update(refs)
 
     # Ensure Python/Rust/Swift edges are counted in runtime_edges too
     for f, tgts in edges.items():
@@ -1959,8 +2687,13 @@ def _extract_code_graph(
         "ts_parser": ts_parser,
         "discovery_errors": discovery_errors,
         "ts_ctx": ts_ctx,
+        "surface_routes": surface_routes,
+        "ddl_tables": ddl_tables,
+        "duckdb_sources": duckdb_sources,
         "ts_sym_info": ts_sym_info,
         "go_symbols": go_symbols,
+        "go_test_handlers": go_test_handlers,
+        "swift_info": swift_info,
         "ts_projection": ts_projection,
         "use_server": sorted(use_server),
         "pending": {k: sorted(v) for k, v in pending.items()},

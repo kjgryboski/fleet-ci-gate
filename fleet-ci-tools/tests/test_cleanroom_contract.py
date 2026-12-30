@@ -262,7 +262,7 @@ export async function POST(req: Request) {
             cfiles = list((xdg / "route-auth-map").glob("*.json"))
             self.assertEqual(len(cfiles), 1)
             payload = json.loads(cfiles[0].read_text(encoding="utf-8"))
-            self.assertEqual(payload["version"], 8)
+            self.assertEqual(payload["version"], 9)
             # Overwrite with stale v2 payload containing excluded delegation target
             payload["version"] = 2
             payload["entries"][0]["delegates_to"] = ["src/app/api/ledgercheck-sync/route"]
@@ -274,17 +274,17 @@ export async function POST(req: Request) {
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertNotIn("ledgercheck", r2.stdout.lower())
             rebuilt = json.loads(cfiles[0].read_text(encoding="utf-8"))
-            self.assertEqual(rebuilt["version"], 8)
+            self.assertEqual(rebuilt["version"], 9)
             self.assertFalse(json.loads(r2.stdout)["cache_hit"])
 
-            # Pre-workspace (v6) and pre-reexport-fix (v7) caches must be invalidated too.
-            for stale_ver in (6, 7):
+            # Pre-workspace (v6), pre-reexport-fix (v7) and pre-AST (v8) caches must be invalidated too.
+            for stale_ver in (6, 7, 8):
                 rebuilt["version"] = stale_ver
                 cfiles[0].write_text(json.dumps(rebuilt), encoding="utf-8")
                 r3 = _run(RAM, ["audit", "--root", str(repo), "--json"], env_xdg)
                 self.assertEqual(r3.returncode, 0, r3.stderr)
                 self.assertFalse(json.loads(r3.stdout)["cache_hit"])
-                self.assertEqual(json.loads(cfiles[0].read_text(encoding="utf-8"))["version"], 8)
+                self.assertEqual(json.loads(cfiles[0].read_text(encoding="utf-8"))["version"], 9)
 
     def test_sql_rpc_map_benign_excluded_dir_symlink_keeps_complete_under_strict(self):
         with tempfile.TemporaryDirectory() as td:

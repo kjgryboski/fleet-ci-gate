@@ -1,10 +1,12 @@
 """End-to-end checks that exercise the packaged mapping commands together."""
 from __future__ import annotations
 
+import ast
 import gzip
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,44 @@ import unittest
 
 
 BIN = Path(__file__).resolve().parents[1] / "bin"
+
+
+class MapDistributionTests(unittest.TestCase):
+    def test_standalone_scripts_match_their_python_310_sources(self):
+        # The builder also parses the embedded source strings recovered from
+        # the assembled AST, including sections that are loaded only on demand.
+        builder = BIN.parent / "scripts" / "build_fleet_repo_map.py"
+        checked = subprocess.run([sys.executable, "-B", str(builder), "--check"],
+                                 capture_output=True, timeout=20)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        for script in sorted(BIN.glob("*-map")):
+            with self.subTest(script=script.name):
+                text = script.read_text(encoding="utf-8")
+                self.assertTrue(text.startswith("#!/usr/bin/env python3\n"))
+                self.assertTrue(script.stat().st_mode & 0o100)
+                ast.parse(text, filename=str(script), feature_version=(3, 10))
+
+    def test_installed_route_map_loads_shared_code_without_writing_bytecode(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            install = base / "bin"
+            install.mkdir()
+            for name in ("fleet-repo-map", "route-auth-map", "sql-rpc-map"):
+                shutil.copy2(BIN / name, install / name)
+            root = base / "checkout"
+            page = root / "pages/api/ping.ts"
+            page.parent.mkdir(parents=True)
+            page.write_text("export default (req, res) => res.end()", encoding="utf-8")
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("PYTHONPATH", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE")}
+            result = subprocess.run([str(install / "route-auth-map"), "audit", "--root", str(root),
+                                     "--no-cache", "--json"], cwd=root, env=env, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(result.stdout)
+            self.assertFalse(data["incomplete"], data["read_errors"])
+            self.assertEqual([(r["kind"], r["route"]) for r in data["items"]], [("pages-api-route", "/api/ping")])
+            self.assertFalse(list(install.rglob("__pycache__")))
+            self.assertFalse(list(install.rglob("*.pyc")))
 
 
 class MapCliTests(unittest.TestCase):

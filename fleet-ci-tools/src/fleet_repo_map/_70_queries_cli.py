@@ -9,6 +9,11 @@ def _sql_rpc_schema_name(key: str) -> str:
     return key.split("(", 1)[0].strip().lower()
 
 
+def _rls_disabled(table: dict) -> bool:
+    """Apply the PostgreSQL RLS check only to dialects that support it."""
+    return table.get("dialect") not in ("sqlite", "duckdb") and not table.get("rls_enabled")
+
+
 def _build_sql_ref_index(sql_tables: dict, sql_rpcs: dict) -> dict:
     """Group active objects once. Keep all schemas and overloads in each bucket."""
     by_name: dict[tuple[str, str], dict] = collections.defaultdict(dict)
@@ -144,6 +149,7 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
     matched_routes: list[dict] = []
     direct_rpcs: dict[str, dict] = {}
     direct_tables: dict[str, dict] = {}
+    direct_views: dict[str, dict] = {}
     if q_norm in files_map:
         matched_files = [q_norm]
     else:
@@ -170,12 +176,23 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
                         cf = rc.get("file")
                         if cf and cf not in matched_files:
                             matched_files.append(cf)
-        if not matched_files and not direct_rpcs and not direct_tables:
+                views = graph["nodes"].get("sql_views", {})
+                for vk in _match_sql_tables_query(views, q):
+                    direct_views[vk] = views[vk]
+                    for caller in views[vk].get("service_files", ()):
+                        if caller not in matched_files:
+                            matched_files.append(caller)
+        if not matched_files and not direct_rpcs and not direct_tables and not direct_views:
             if isinstance(files_map, _IndexedRecords):
                 matched_files = files_map.matching_paths(q_norm)
             else:
                 matched_files = sorted(f for f in files_map if q_norm in f)[:10]
 
+    # Preserve the exact URL/tool selection before expanding a file into all of its routes.
+    requested_routes = {
+        (r["file"], r["route"]) for r in matched_routes
+        if r.get("file") and r.get("route") in (q, "/" + q_norm.lstrip("/"))
+    }
     if not matched_routes:
         routes_by_file: dict[str, list[dict]] = collections.defaultdict(list)
         candidates = routes.for_files(matched_files) if isinstance(routes, _IndexedRoutes) else routes
@@ -197,11 +214,15 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
     tables_seen: dict[str, dict] = dict(direct_tables)
     cycles_hit: list[list[str]] = []
 
+    route_tests = collections.defaultdict(set)
+    for mr in matched_routes:
+        if (mr.get("file"), mr.get("route")) in requested_routes and "tested_by" in mr:
+            route_tests[mr["file"]].update(mr["tested_by"])
     for mf in matched_files:
         nd = files_map.get(mf, {})
         callers_1.update(nd.get("imported_by", []))
         callees_1.update(nd.get("imports", []))
-        tests.update(nd.get("tested_by", []))
+        tests.update(route_tests.get(mf, nd.get("tested_by", [])))
         docs.update(nd.get("governing_docs", []))
         for cyc in graph.get("cycles", []):
             if mf in cyc and cyc not in cycles_hit:
@@ -255,9 +276,11 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
     if mf_set:
         for mf in matched_files:
             nd = files_map.get(mf, {})
-            # When slicing a specific Go route URL in a multi-handler router file, avoid leaking
-            # file-wide SQL from unrelated sibling handlers (the route's own transitive_tables/rpcs are authoritative).
-            if matched_routes and nd.get("lang") == "go" and q_norm != mf:
+            # A dispatcher can serve unrelated handlers. Its file-wide SQL is
+            # only useful for a file query, not for an individual route or tool.
+            if requested_routes and (nd.get("lang") == "go" or any(
+                r.get("file") == mf and r.get("kind") in ("http-route", "mcp-tool") for r in matched_routes
+            )):
                 continue
             for tk in nd.get("sql_tables", []):
                 if tk in sql_tables and tk not in tables_seen:
@@ -272,7 +295,9 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
             candidates = sql_tables.items()
         for tk, tv in candidates:
             if tv.get("dialect") == "sqlite" and tk not in tables_seen:
-                if any(rc.get("file") in mf_set for rc in tv.get("route_callers", [])):
+                if any(rc.get("file") in mf_set and (
+                    not requested_routes or (rc.get("file"), rc.get("route")) in requested_routes
+                ) for rc in tv.get("route_callers", [])):
                     tables_seen[tk] = tv
 
     ui_callers_s: set[str] = set()
@@ -290,7 +315,8 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
         calls_routes_s.update((files_map.get(mf) or {}).get("calls_routes") or [])
 
     return {
-        "ok": bool(matched_files or matched_routes or rpcs_seen or tables_seen),
+        "ok": bool(matched_files or matched_routes or rpcs_seen or tables_seen or direct_views),
+        **({"views": direct_views} if direct_views else {}),
         "incomplete": bool(graph.get("incomplete")),
         "repo": graph["repo"],
         "query": target,
@@ -325,6 +351,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     sql_tables = graph["nodes"]["sql_tables"]
 
     matched_tables: dict[str, dict] = {}
+    matched_views: dict[str, dict] = {}
     matched_rpcs: dict[str, dict] = {}
     has_sig_q = "(" in q_low
     has_schema_q = (not is_file_q) and ("." in (q_low.split("(", 1)[0] if has_sig_q else q_low))
@@ -335,6 +362,9 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         if not has_sig_q:
             for tk in _match_sql_tables_query(sql_tables, q, ref_index):
                 matched_tables[tk] = sql_tables[tk]
+            views = graph["nodes"].get("sql_views", {})
+            for vk in _match_sql_tables_query(views, q):
+                matched_views[vk] = views[vk]
         for rk, rv in _match_sql_rpcs(sql_rpcs, q, ref_index):
             matched_rpcs[rk] = rv
 
@@ -343,8 +373,9 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     impacted_routes: list[dict] = []
     impacted_actions: list[dict] = []
     ambiguous_routes: list[dict] = []
-    seen_rf: set[str] = set()
-    seen_ambig_rf: set[str] = set()
+    seen_rf: set[tuple[str, str]] = set()
+    seen_ambig_rf: set[tuple[str, str]] = set()
+    route_tests = collections.defaultdict(set)
     candidates = routes.blast(q_low, q_rel.lower(), q_short) if isinstance(routes, _IndexedRoutes) else routes
     for it in candidates:
         r_rpcs_raw = {x.lower() for x in it.get("rpcs", [])}
@@ -393,33 +424,36 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         )
         rec = {
             "route": it.get("route"),
+            **({"kind": it["kind"]} if it.get("kind") in SURFACE_ROUTE_KINDS else {}),
             "file": it.get("file"),
             "methods": it.get("methods", []),
             "auth_class": it.get("auth_class"),
             "uses_service_role": bool(it.get("uses_service_role")),
             "has_unguarded_method": bool(it.get("has_unguarded_method")),
         }
-        if hit and it.get("file") not in seen_rf:
-            seen_rf.add(it.get("file", ""))
+        if hit and (rec["file"], rec["route"]) not in seen_rf:
+            seen_rf.add((rec["file"], rec["route"]))
+            if rec["file"] and rec["route"].lower() == q_low and "tested_by" in it:
+                route_tests[rec["file"]].update(it["tested_by"])
             if it.get("kind") == "server-action":
                 impacted_actions.append(rec)
             else:
                 impacted_routes.append(rec)
-        elif ambig_hit and it.get("file") not in seen_ambig_rf:
-            seen_ambig_rf.add(it.get("file", ""))
+        elif ambig_hit and (rec["file"], rec["route"]) not in seen_ambig_rf:
+            seen_ambig_rf.add((rec["file"], rec["route"]))
             ambiguous_routes.append(rec)
 
     service_files_set: set[str] = set()
     transitive_routes: list[dict] = []
     via_rpc_routes: list[dict] = []
     seen_trans_rf: set[tuple[str, str]] = set()
-    for obj in list(matched_tables.values()) + list(matched_rpcs.values()):
+    for obj in list(matched_tables.values()) + list(matched_rpcs.values()) + list(matched_views.values()):
         for sf in obj.get("service_files", []):
             service_files_set.add(sf)
         for rc in obj.get("route_callers", []):
             rf = rc.get("file", "")
-            if rf and rf not in seen_rf:
-                seen_rf.add(rf)
+            if rf and (rf, rc.get("route")) not in seen_rf:
+                seen_rf.add((rf, rc.get("route")))
                 rec = {
                     "route": rc.get("route"),
                     "file": rf,
@@ -435,7 +469,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         for trc in obj.get("transitive_route_callers", []):
             rf = trc.get("file", "")
             rurl = trc.get("route", "")
-            if rf in seen_rf or (rf, rurl) in seen_trans_rf:
+            if (rf, rurl) in seen_rf or (rf, rurl) in seen_trans_rf:
                 continue
             seen_trans_rf.add((rf, rurl))
             rec = {
@@ -455,7 +489,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         for vrc in obj.get("rpc_route_callers", []):
             rf = vrc.get("file", "")
             rurl = vrc.get("route", "")
-            if rf in seen_rf or (rf, rurl) in seen_trans_rf:
+            if (rf, rurl) in seen_rf or (rf, rurl) in seen_trans_rf:
                 continue
             seen_trans_rf.add((rf, rurl))
             rec = {
@@ -475,7 +509,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
                 impacted_routes.append(rec)
 
     seed_files: set[str] = (
-        set(seen_rf)
+        {f for f, _ in seen_rf}
         | service_files_set
         | {t["file"] for t in transitive_routes if t.get("file")}
         | {t["file"] for t in via_rpc_routes if t.get("file")}
@@ -490,7 +524,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     for sf in seed_files:
         nd = files_map.get(sf, {})
         importers_1.update(nd.get("imported_by", []))
-        tests.update(nd.get("tested_by", []))
+        tests.update(route_tests.get(sf, nd.get("tested_by", [])))
         docs.update(nd.get("governing_docs", []))
     for i1 in list(importers_1):
         nd = files_map.get(i1, {})
@@ -501,7 +535,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         docs.update(nd.get("governing_docs", []))
 
     mig_set: set[str] = set()
-    for v in list(matched_tables.values()) + list(matched_rpcs.values()):
+    for v in list(matched_tables.values()) + list(matched_rpcs.values()) + list(matched_views.values()):
         if v.get("file"):
             mig_set.add(v["file"])
         for sf in v.get("sql_files") or []:
@@ -524,9 +558,10 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     if isinstance(routes, _IndexedRoutes):
         routes = routes.for_files(f for f, _ in route_keys if f)
     linked = [r for r in routes if (r.get("file"), r.get("route")) in route_keys]
-    found = bool(matched_tables or matched_rpcs or impacted_routes or impacted_actions or (q_rel in files_map))
+    found = bool(matched_tables or matched_views or matched_rpcs or impacted_routes or impacted_actions or (q_rel in files_map))
     return {
         "ok": found,
+        **({"views": matched_views} if matched_views else {}),
         "incomplete": bool(graph.get("incomplete")),
         "repo": graph["repo"],
         "query": query,
@@ -850,6 +885,7 @@ def _query_diff_impact(
         seen_rt.add(key)
         rec = {
             "route": rt.get("route"),
+            **({"kind": rt["kind"]} if rt.get("kind") in SURFACE_ROUTE_KINDS else {}),
             "file": rt.get("file"),
             "methods": rt.get("methods", []),
             "auth_class": rt.get("auth_class"),
@@ -858,7 +894,7 @@ def _query_diff_impact(
         }
         if rec["uses_service_role"]:
             risk_flags.add("service_role_route")
-        if rec["auth_class"] == "public-or-unclassified":
+        if rec["auth_class"] == "public-or-unclassified" and rt.get("kind") != "mcp-tool":
             risk_flags.add("unclassified_route")
         if rec["has_unguarded_method"]:
             risk_flags.add("unguarded_method_route")
@@ -919,7 +955,7 @@ def _query_diff_impact(
         tv = sql_tables.get(tk)
         if not tv:
             continue
-        if not tv.get("rls_enabled") and tv.get("dialect") != "sqlite":
+        if _rls_disabled(tv):
             risk_flags.add("rls_disabled_table")
         for rc in tv.get("route_callers", []) + tv.get("transitive_route_callers", []) + tv.get("rpc_route_callers", []):
             _add_route(rc)
@@ -1146,11 +1182,12 @@ def _compute_repo_health(graph: dict) -> dict:
     unclassified_routes: list[dict] = []
     partial_unguarded_routes: list[dict] = []
     untested_routes: list[str] = []
+    per_file = collections.Counter(r.get("file") for r in routes if r.get("kind") in HTTP_ROUTE_KINDS)
     for rt in routes:
         ac = str(rt.get("auth_class") or "public-or-unclassified")
         auth_dist[ac] = auth_dist.get(ac, 0) + 1
         rf = str(rt.get("file") or "")
-        if ac == "public-or-unclassified":
+        if ac == "public-or-unclassified" and rt.get("kind") != "mcp-tool":
             unclassified_routes.append({"route": rt.get("route"), "file": rf, "methods": rt.get("methods", [])})
         if rt.get("has_unguarded_method"):
             partial_unguarded_routes.append({
@@ -1158,8 +1195,9 @@ def _compute_repo_health(graph: dict) -> dict:
                 "file": rf,
                 "unguarded_methods": rt.get("unguarded_methods", []),
             })
-        if rt.get("kind") == "api-route" and rf and not (files.get(rf, {}).get("tested_by") or []):
-            untested_routes.append(rf)
+        if rt.get("kind") in HTTP_ROUTE_KINDS and rf and not rt.get("tested_by"):
+            if per_file[rf] != 1 or not files.get(rf, {}).get("tested_by"):
+                untested_routes.append(rf)
 
     total_routes = len(routes)
     classified_routes = total_routes - len(unclassified_routes)
@@ -1172,7 +1210,7 @@ def _compute_repo_health(graph: dict) -> dict:
         if h.get("file") and not (files.get(h["file"], {}).get("tested_by") or [])
     ]
 
-    api_route_count = sum(1 for rt in routes if rt.get("kind") == "api-route")
+    api_route_count = sum(1 for rt in routes if rt.get("kind") in HTTP_ROUTE_KINDS)
     tested_files = sum(1 for fv in files.values() if fv.get("tested_by"))
     gov_files = sum(1 for fv in files.values() if fv.get("governing_docs"))
     gov_pct = round(gov_files * 100.0 / len(files), 1) if files else 100.0
@@ -1275,12 +1313,12 @@ def _compute_repo_health(graph: dict) -> dict:
         },
         "top_half": {
             "total_routes": api_route_count,
-            "ui_linked_routes": sum(1 for rt in routes if rt.get("kind") == "api-route" and rt.get("ui_callers")),
-            "cron_linked_routes": sum(1 for rt in routes if rt.get("kind") == "api-route" and rt.get("cron_callers")),
-            "linked_routes": sum(1 for rt in routes if rt.get("kind") == "api-route" and (rt.get("ui_callers") or rt.get("cron_callers"))),
+            "ui_linked_routes": sum(1 for rt in routes if rt.get("kind") in HTTP_ROUTE_KINDS and rt.get("ui_callers")),
+            "cron_linked_routes": sum(1 for rt in routes if rt.get("kind") in HTTP_ROUTE_KINDS and rt.get("cron_callers")),
+            "linked_routes": sum(1 for rt in routes if rt.get("kind") in HTTP_ROUTE_KINDS and (rt.get("ui_callers") or rt.get("cron_callers"))),
             "linked_pct": round(
                 100.0
-                * sum(1 for rt in routes if rt.get("kind") == "api-route" and (rt.get("ui_callers") or rt.get("cron_callers")))
+                * sum(1 for rt in routes if rt.get("kind") in HTTP_ROUTE_KINDS and (rt.get("ui_callers") or rt.get("cron_callers")))
                 / api_route_count,
                 1,
             )
@@ -1618,7 +1656,7 @@ def _classify_protected_labels(
                 labels.add(lbl)
     for tk, tv in tables.items():
         if isinstance(tv, dict) and "rls_enabled" in tv and not tv.get("ambiguous") and not tv.get("note"):
-            if not tv.get("rls_enabled") and tv.get("dialect") != "sqlite":
+            if _rls_disabled(tv):
                 labels.add("rls_disabled")
         for lbl, rx in PROTECTED_LABEL_RULES:
             if rx.search(tk):
@@ -1656,6 +1694,7 @@ def _build_pack(
     """Build a single deterministic, token-budgeted context packet with protected labels & full top-to-bottom lineage."""
     nodes_g = graph.get("nodes") or {}
     g_tables = nodes_g.get("sql_tables") or {}
+    g_views = nodes_g.get("sql_views") or {}
     g_rpcs = nodes_g.get("sql_rpcs") or {}
     g_routes = nodes_g.get("routes") or []
     routes_by_url: dict[str, list[dict]] = collections.defaultdict(list)
@@ -1669,6 +1708,7 @@ def _build_pack(
     all_routes: list[dict] = []
     seen_rt_k: set[tuple[str, str]] = set()
     all_tables: dict[str, dict] = {}
+    all_views: set[str] = set()
     all_rpcs: dict[str, dict] = {}
     all_ui: set[str] = set()
     all_crons: dict[tuple[str, str, str], dict] = {}
@@ -1770,6 +1810,8 @@ def _build_pack(
             all_crons[(str(cc.get("path", "")), str(cc.get("source", "")), str(cc.get("schedule", "")))] = cc
         for tk, tv in {**(sl.get("tables") or {}), **(br.get("tables") or {})}.items():
             _absorb_table(tk, tv if isinstance(tv, dict) else None)
+        all_views.update(sl.get("views") or {})
+        all_views.update(br.get("views") or {})
         for rk, rv in {**(sl.get("rpcs") or {}), **(br.get("rpcs") or {})}.items():
             _absorb_rpc(rk, rv if isinstance(rv, dict) else None)
         all_docs.update(sl.get("governing_docs") or [])
@@ -1777,6 +1819,18 @@ def _build_pack(
         all_tests.update(sl.get("tests") or [])
         all_tests.update(br.get("tests") or [])
         sections.append({"target": t, "slice": sl, "blast_radius": br})
+
+    # Views can read other views. Keep the same depth bound as RPC lineage.
+    pending_views = collections.deque((vk, 0) for vk in sorted(all_views))
+    while pending_views:
+        vk, depth = pending_views.popleft()
+        view = g_views.get(vk, {})
+        for tk in view.get("referenced_tables", ()):
+            _absorb_table(tk)
+        for other in view.get("referenced_views", ()):
+            if depth < 6 and other not in all_views and other in g_views:
+                all_views.add(other)
+                pending_views.append((other, depth + 1))
 
     # Forward SQL-to-SQL closure: expand impacted RPCs -> callee RPCs -> referenced tables
     seen_pr: set[str] = set(all_rpcs.keys())
@@ -1817,6 +1871,7 @@ def _build_pack(
         "cron_callers": sorted_crons[:20],
         "routes": all_routes[:40],
         "tables": sorted(all_tables.keys())[:40],
+        **({"views": sorted(all_views)[:40]} if all_views else {}),
         "rpcs": sorted(all_rpcs.keys())[:40],
         "governing_docs": sorted(all_docs)[:20],
         "affected_test_count": total_tests_cnt,
@@ -1850,6 +1905,9 @@ def _build_pack(
             sr = " `service_role`" if r.get("uses_service_role") else ""
             ug = " `UNGUARDED`" if r.get("has_unguarded_method") else ""
             lines.append(f"- `{r.get('route')}` [{r.get('auth_class')}]{sr}{ug} — `{r.get('file')}`")
+    if all_views:
+        lines.append("\n## SQL Views")
+        lines.extend(f"- `{vk}`" for vk in sorted(all_views)[:15])
     if all_tables:
         lines.append("\n## SQL Tables")
         for tk in sorted(all_tables)[:15]:
@@ -1945,7 +2003,7 @@ def _risk_exposure(nd, f_routes, tables, rpcs, ref_index):
 
     rls_off = sum(
         1 for t in f_tables
-        if (tv := tables.get(t)) and not tv.get("rls_enabled") and tv.get("dialect") != "sqlite"
+        if (tv := tables.get(t)) and _rls_disabled(tv)
     )
     sec_def = sum(
         1 for r in f_rpcs
@@ -2733,7 +2791,7 @@ def _compute_runtime_overlay(
     zero_hit_routes: list[str] = []
     unobserved_routes: list[str] = []
     for rt in routes:
-        if rt.get("kind") and rt.get("kind") != "api-route":
+        if rt.get("kind") and rt.get("kind") not in HTTP_ROUTE_KINDS:
             continue
         rpath = (rt.get("route") or "").rstrip("/") or "/"
         if not rpath:

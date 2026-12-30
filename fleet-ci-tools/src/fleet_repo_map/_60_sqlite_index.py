@@ -7,7 +7,7 @@ except ImportError:  # Python builds without _sqlite3 can still run every comman
     sqlite3 = None
 
 
-SQLITE_IDX_SCHEMA_VERSION = 1
+SQLITE_IDX_SCHEMA_VERSION = 2
 SQLITE_CACHE_MAX_FILES = 16
 SQLITE_CACHE_MAX_BYTES = 128 * 1024 * 1024
 SQLITE_CACHE_TTL_S = 14 * 86400
@@ -102,6 +102,9 @@ def _populate_index(db, key: str, fp: str, graph: dict, live_stamp: str) -> None
     nodes = graph["nodes"]
     db.executescript(_INDEX_SCHEMA)
     db.execute(f"PRAGMA user_version={SQLITE_IDX_SCHEMA_VERSION}")
+    if nodes.get("sql_views"):
+        db.execute("CREATE TABLE sql_views (key TEXT PRIMARY KEY, name TEXT, data TEXT NOT NULL) WITHOUT ROWID")
+        db.execute("CREATE INDEX view_name ON sql_views(name)")
     db.execute("BEGIN")
     # Keep the query header small. Unbounded file, route and object maps live in
     # individually addressable rows. Neither source bodies nor overlay facts are copied.
@@ -110,6 +113,7 @@ def _populate_index(db, key: str, fp: str, graph: dict, live_stamp: str) -> None
         "schema_version": str(SQLITE_IDX_SCHEMA_VERSION), "tool_version": VERSION,
         "cache_version": str(LIVE_CACHE_VERSION), "key": key, "fingerprint": fp,
         "ci_sha": graph.get("hydrated_sha", ""), "live_stamp": live_stamp,
+        "has_views": "1" if nodes.get("sql_views") else "0",
         "graph_json": _index_json(header),
         "health_json": _index_json(_compute_repo_health(graph)),
         "risk_rank_top200_json": _index_json(_compute_risk_rank(graph, top_n=200)),
@@ -134,8 +138,8 @@ def _populate_index(db, key: str, fp: str, graph: dict, live_stamp: str) -> None
         refs = {(_sql_rpc_base_name(r), "rpc", i) for r in route.get("rpcs", ())}
         refs.update((r.strip().lower().rsplit(".", 1)[-1], "table", i) for r in route.get("tables", ()))
         db.executemany("INSERT INTO route_sql_refs VALUES (?,?,?)", refs)
-    for kind in ("sql_tables", "sql_rpcs"):
-        for obj_key, obj in nodes[kind].items():
+    for kind in ("sql_tables", "sql_rpcs", "sql_views"):
+        for obj_key, obj in nodes.get(kind, {}).items():
             name = _sql_rpc_base_name(obj_key) if kind == "sql_rpcs" else obj_key.lower().rsplit(".", 1)[-1]
             db.execute(f"INSERT INTO {kind} VALUES (?,?,?)", (obj_key, name, _index_json(obj)))
             files = {obj.get("file"), *(obj.get("sql_files") or ())}
@@ -211,7 +215,7 @@ class _IndexedRecords(Mapping):
     """A lazy file or SQL-object map with query-local row reuse."""
 
     def __init__(self, db, table: str):
-        if table not in ("files", "sql_tables", "sql_rpcs"):
+        if table not in ("files", "sql_tables", "sql_rpcs", "sql_views"):
             raise ValueError("unexpected object table")
         self.db = db
         self.table = table
@@ -326,6 +330,8 @@ def _indexed_graph(db, key: str, fp: str, cmd: str, head_sha: str | None, live_s
         if graph["_risk"]["repo"] != graph["repo"] or not isinstance(graph["_risk"]["top"], list):
             raise ValueError("invalid rank")
     graph["nodes"] = {table: _IndexedRecords(db, table) for table in ("files", "sql_tables", "sql_rpcs")}
+    if meta["has_views"] == "1":
+        graph["nodes"]["sql_views"] = _IndexedRecords(db, "sql_views")
     graph["nodes"]["routes"] = _IndexedRoutes(db)
     return graph
 
