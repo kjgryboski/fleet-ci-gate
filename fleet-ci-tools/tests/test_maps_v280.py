@@ -740,6 +740,37 @@ class CleanRoomBoundaries(HydratedCase):
         path.rename(path.with_name(maps.CLEANROOM_TOKENS[1] + "-" + self.sha[:12] + ".json.gz"))
         self.admin("fleet-graph", refused=True)
 
+    def test_legacy_pre_280_hydrated_passive_export_symbol_pruned_while_contracts_refused(self):
+        token = maps.CLEANROOM_TOKENS[0]
+        # Legacy 2.4.1 hydrated graph (predating V2.8.0 passive export pruning) with an internal export symbol
+        self.save(
+            "vaultdash",
+            tool_version="2.4.1",
+            nodes={
+                "files": {
+                    "src/lib/recon.ts": {
+                        "exports": ["ReconSchema", f"{token.upper()}_EXPORT_SCHEMA_VERSION"],
+                        "external_pkg_imports": [],
+                        "imported_by": [],
+                        "tested_by": [],
+                    }
+                },
+                "routes": [],
+                "external_http_calls": [],
+                "sql_tables": {},
+                "sql_rpcs": {},
+                "workflows": [],
+            },
+        )
+        out = self.root / "fg-legacy.json"
+        md = self.root / "fg-legacy.md"
+        self.admin("fleet-graph", "--output", out, "--markdown-out", md)
+        self.assertNotIn(token, out.read_text(encoding="utf-8").lower())
+        self.assertNotIn(token, md.read_text(encoding="utf-8").lower())
+        # Legacy 2.4.1 graph with a clean-room token in routes or external_http_calls MUST still refuse (exit 2)
+        self.save("vaultdash", tool_version="2.4.1", nodes={"routes": [route("/webhooks/" + token)]})
+        self.admin("fleet-graph", refused=True)
+
     def test_sqlite_rejects_excluded_nested_strings(self):
         self.write("a.py", 'requests.get("https://propvault.co/api/ok")')
         graph = self.seed()

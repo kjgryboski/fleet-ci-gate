@@ -13209,6 +13209,15 @@ def _build_fleet_graph(
     """Stitch all hydrated non-cleanroom repo-graph.json artifacts into a cross-repo contract graph."""
     loaded = hydrated_graphs if hydrated_graphs is not None else _load_all_hydrated_graphs()
     _load_section("_68_contracts")
+    # Pre-2.8.0 hydrated graphs admitted by the rollout bridge predate V2.8.0 passive export pruning.
+    # Strip clean-room symbol names from legacy nodes.files[*].exports before the strict full-input check.
+    for _rname, (_sha, _g) in loaded.items():
+        if isinstance(_g, dict) and not _tool_version_compatible(_g.get("tool_version", ""), VERSION):
+            _fmap = (_g.get("nodes") or {}).get("files") if isinstance(_g.get("nodes"), dict) else None
+            if isinstance(_fmap, dict):
+                for _nd in _fmap.values():
+                    if isinstance(_nd, dict) and isinstance(_nd.get("exports"), list):
+                        _nd["exports"] = [s for s in _nd["exports"] if not (isinstance(s, str) and _match_cleanroom(s))]
     _check_cleanroom_strings(loaded, "fleet graph input")
     repos_summary: dict[str, dict] = {}
     pkg_consumers: dict[str, dict[str, list[dict]]] = collections.defaultdict(lambda: collections.defaultdict(list))
