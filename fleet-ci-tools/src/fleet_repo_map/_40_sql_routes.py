@@ -69,6 +69,45 @@ def _resolve_ancestor_docs(rel: str, all_files_set: set[str], has_manifest_alway
     return docs
 
 
+def _attach_route_tests(routes: list[dict], by_file: dict, test_api_refs: dict, go_test_handlers: dict) -> None:
+    """Keep URL evidence on its route before projecting the file-level union."""
+    by_ref = collections.defaultdict(set)
+    for test, paths in test_api_refs.items():
+        for ref in paths:
+            by_ref[ref].add(test)
+    static = {rt["route"] for rt in routes if rt.get("kind") in HTTP_ROUTE_KINDS
+              and not any(c in rt["route"] for c in "[{")}
+    for rt in routes:
+        if rt.get("kind") not in HTTP_ROUTE_KINDS:
+            continue
+        tested = set()
+        url = rt["route"]
+        for ref, tests in by_ref.items():
+            if ref != url and ref in static:
+                continue
+            if _route_matches_test_ref(url, ref):
+                tested.update(tests)
+        for handler in rt.get("handler_files") or [rt["file"]]:
+            for test in by_file.get(handler, ()):
+                if handler.rsplit("/", 1)[-1] == "router.go":
+                    if not set(rt.get("handlers", ())).intersection(go_test_handlers.get(test, ())):
+                        continue
+                tested.add(test)
+        rt["tested_by"] = sorted(tested)
+
+
+def _routes_per_file(routes: list[dict]) -> dict[str, list[dict]]:
+    by_file = collections.defaultdict(list)
+    for rt in routes:
+        if rt.get("file"):
+            by_file[rt["file"]].append(rt)
+        for handler in rt.get("handler_files", ()):
+            if handler and handler != rt.get("file"):
+                by_file[handler].append(rt)
+    return by_file
+
+
+
 def _route_matches_test_ref(rurl: str, cand_ref: str) -> bool:
     """Match API route patterns (Next.js [param], [...slug], [[...slug]]) against static or wildcard test refs."""
     if not rurl or not cand_ref:
@@ -82,7 +121,7 @@ def _route_matches_test_ref(rurl: str, cand_ref: str) -> bool:
     r_has_dyn = ("[" in r_norm) or ("{" in r_norm)
     c_has_wild = "*" in c_norm
     if not r_has_dyn and not c_has_wild:
-        return r_norm.startswith(c_norm + "/") or c_norm.startswith(r_norm + "/")
+        return False
     r_segs = [s for s in r_norm.split("/") if s]
     c_segs = [s for s in c_norm.split("/") if s]
     i = 0
@@ -94,10 +133,14 @@ def _route_matches_test_ref(rurl: str, cand_ref: str) -> bool:
             return True
         if rs.startswith("[...") and rs.endswith("]"):
             return True
-        if (rs.startswith("[") and rs.endswith("]")) or (rs.startswith("{") and rs.endswith("}")) or cs == "*":
+        if (rs.startswith("[") and rs.endswith("]")) or (rs.startswith("{") and rs.endswith("}")):
             i += 1
             j += 1
             continue
+        if cs == "*":
+            # A positional value is evidence for a parameter, not for every
+            # literal sibling such as /api/items/count or /api/items/mine.
+            return False
         if "*" in cs:
             if not fnmatch.fnmatchcase(rs, cs):
                 return False
@@ -679,6 +722,7 @@ def _extract_go_openapi_routes(
         txt, err = _safe_read_text_rel(root_res, gf, max_bytes=SOURCE_FILE_MAX_BYTES)
         if err or not txt:
             continue
+        txt = _go_without_comments(txt)
         router_texts[gf] = txt
         matches = list(GO_HANDLER_DEF_RE.finditer(txt))
         for hm in matches:
@@ -690,11 +734,11 @@ def _extract_go_openapi_routes(
                 handler_guards[hname] = gfound
 
     go_by_norm: dict[str, dict] = {}
-    reg_func_prefix: dict[str, str] = {}
+    prefixes: set[tuple[str, str]] = set()
 
     def _walk_chi_scope(text: str, start_i: int, end_i: int, scope_vars: dict[str, str], src_gf: str, collect_routes: bool) -> None:
         # Find direct Route/Group child scopes at this lexical level so shadowed vars (e.g. `r` -> `r`) never collide!
-        child_spans: list[tuple[int, int, str, str]] = []
+        child_spans: list[tuple[int, int, int, str, str]] = []
         pos = start_i
         while pos < end_i:
             m_rt = GO_CHI_ROUTE_RE.search(text, pos, end_i)
@@ -730,7 +774,7 @@ def _extract_go_openapi_routes(
             seg_txt = text[cur:cs]
             for cm in GO_REGISTER_CALL_RE.finditer(seg_txt):
                 if cm.group(2) in scope_vars:
-                    reg_func_prefix[cm.group(1)] = scope_vars[cm.group(2)]
+                    prefixes.add((cm[1], scope_vars[cm[2]]))
             if collect_routes:
                 for mm in GO_CHI_METHOD_RE.finditer(seg_txt):
                     rv, meth, subp, hname = mm.group(1), mm.group(2).upper(), mm.group(3), mm.group(4) or ""
@@ -752,7 +796,7 @@ def _extract_go_openapi_routes(
         tail_txt = text[cur:end_i]
         for cm in GO_REGISTER_CALL_RE.finditer(tail_txt):
             if cm.group(2) in scope_vars:
-                reg_func_prefix[cm.group(1)] = scope_vars[cm.group(2)]
+                prefixes.add((cm[1], scope_vars[cm[2]]))
         if collect_routes:
             for mm in GO_CHI_METHOD_RE.finditer(tail_txt):
                 rv, meth, subp, hname = mm.group(1), mm.group(2).upper(), mm.group(3), mm.group(4) or ""
@@ -776,20 +820,27 @@ def _extract_go_openapi_routes(
             fb_open = txt.find("{", fn_start)
             if fb_open != -1:
                 fb_close = _find_go_brace_end(txt, fb_open)
-                _walk_chi_scope(txt, fb_open + 1, fb_close, {"r": ""}, gf, collect_routes=True)
-    # Pass 2: walk register* helper functions across all httpapi files
+                assignment = re.search(r"(\w+)\s*:?=\s*chi\.NewRouter", txt[fb_open:fb_close])
+                variable = assignment[1] if assignment else "r"
+                _walk_chi_scope(txt, fb_open + 1, fb_close, {variable: ""}, gf, collect_routes=True)
+    # Resolve registrations in rounds. A child may be defined lexically before
+    # its parent, and one helper can be mounted under two distinct prefixes.
+    definitions = {}
     for gf, txt in router_texts.items():
-        reg_defs = list(GO_REGISTER_DEF_RE.finditer(txt))
-        for idx_d, dm in enumerate(reg_defs):
-            fn_name, param_v = dm.group(1), dm.group(2)
-            b_open = txt.find("{", dm.end())
-            if b_open == -1:
-                continue
-            b_close = _find_go_brace_end(txt, b_open)
-            pref = reg_func_prefix.get(fn_name)
-            if pref is None:
-                pref = "/v1/facilities/{facilityID}" if "facility" in fn_name.lower() else "/v1"
-            _walk_chi_scope(txt, b_open + 1, b_close, {param_v: pref}, gf, collect_routes=True)
+        for dm in GO_REGISTER_DEF_RE.finditer(txt):
+            opening = txt.find("{", dm.end())
+            if opening >= 0:
+                definitions[dm[1]] = (gf, dm[2], opening, _find_go_brace_end(txt, opening))
+    visited = set()
+    for _ in range(3):
+        frontier = prefixes - visited
+        if not frontier:
+            break
+        visited.update(frontier)
+        for name, prefix in sorted(frontier):
+            if name in definitions:
+                gf, parameter, opening, closing = definitions[name]
+                _walk_chi_scope(router_texts[gf], opening+1, closing, {parameter: prefix}, gf, collect_routes=True)
 
     merged: list[dict] = []
     seen_norms: set[str] = set()
@@ -1607,16 +1658,7 @@ def _route_sql_links(routes_items: list[dict], active_sql_tables: dict, active_s
                 table_ambig_seen[tk].add(surface)
                 table_ambig_by_key[tk].append({**summary, "raw_ref": tbl_name})
 
-    # Build multi-route index per file (Go handler files often serve multiple OpenAPI routes!)
-    file_to_routes_multi: dict[str, list[dict]] = collections.defaultdict(list)
-    for it in routes_items:
-        rf = it.get("file", "")
-        if rf:
-            file_to_routes_multi[rf].append(it)
-        for hf in it.get("handler_files") or []:
-            if hf and hf != rf:
-                file_to_routes_multi[hf].append(it)
-
+    file_to_routes_multi = _routes_per_file(routes_items)
     direct = (table_callers_by_key, rpc_callers_by_key, table_ambig_by_key, rpc_ambig_by_key)
     return file_to_route, file_to_routes_multi, table_seen_files, rpc_seen_files, direct
 
@@ -1794,10 +1836,101 @@ def _sql_lineage(
     return sql_tables_out, sql_rpcs_out
 
 
-def _attach_client_lineage(routes_items: list[dict], client_api_refs: dict, cron_callers_all: list[dict]) -> tuple:
+def _ws_prefix(rel: str) -> str | None:
+    match = re.match(r"^((?:web|apps)/[^/]+)/", rel)
+    return match[1] if match else None
+
+
+def _expand_ui_refs(direct: dict, symbols: dict, swift: dict) -> tuple[dict, dict]:
+    """Follow named bindings across at most two re-exports and two consumer edges."""
+    refs = collections.defaultdict(set, {client: set(paths) for client, paths in direct.items()})
+    via = collections.defaultdict(set)
+    consumers = collections.defaultdict(list)
+    for rel, info in sorted(symbols.items()):
+        if _is_nonprod_fixture_file(rel) or NEXT_API_ROUTE_RE.match(rel) or PAGES_API_ROUTE_RE.match(rel):
+            continue
+        for target in info.get("imp_syms", {}):
+            consumers[target].append(rel)
+
+    def visit(file, symbol, method, ref, chain, hops, barrels, workspace):
+        for client in consumers.get(file, ()):
+            if client in chain:
+                continue
+            ws = _ws_prefix(client)
+            if ws and workspace and ws != workspace:
+                continue
+            info = symbols[client]
+            names = info["imp_syms"][file]
+            renamed = {new for original, new in info.get("named_reexports", {}).get(file, ())
+                       if original == symbol}
+            if symbol != "default" and file in info.get("star_reexports", ()):
+                renamed.add(symbol)
+            if renamed and barrels < 2:
+                for new in sorted(renamed):
+                    visit(client, new, method, ref, (*chain, client), hops, barrels+1, workspace or ws)
+            if symbol not in names:
+                continue
+            if method and method not in info.get("factory_calls", {}).get(file, {}).get(symbol, ()):
+                continue
+            dependency = symbol + "." + method if method else symbol
+            forwarded = info.get("mod_dep_map", {}).get(file, {}).get(dependency, ())
+            if renamed and not forwarded:
+                continue  # pure re-exports are intermediate files only
+            helper = re.search(r"(?:^|/)(?:hooks?|views?)/|(?:^|/)use[A-Z]\w*\.[jt]sx?$", client)
+            ui = (client.endswith((".tsx", ".jsx", ".astro")) or
+                  re.search(r"(?:^|/)(?:pages?|app|screens?|components?)/", client))
+            if not (helper or ui):
+                continue
+            refs[client].add(ref)
+            via[client, ref].update(chain)
+            if helper and hops < 1:
+                for exported in sorted(forwarded):
+                    if exported != "*":
+                        visit(client, exported, "", ref, (*chain, client), hops+1, barrels, workspace or ws)
+
+    for file, info in sorted(symbols.items()):
+        if not consumers.get(file) or file.endswith(".astro") or _is_nonprod_fixture_file(file):
+            continue
+        if re.search(r"(?:^|/)(?:pages|app|screens|components)/", file) and not re.search(
+            r"(?:^|/)(?:lib|api|client|hooks|views)/", file
+        ):
+            continue
+        factories = info.get("factory_api_refs", {})
+        for ref, exports in info.get("api_refs_exp", {}).items():
+            for symbol in exports:
+                if symbol != "*" and symbol not in factories:
+                    visit(file, symbol, "", ref, (file,), 0, 0, _ws_prefix(file))
+        for factory, methods in factories.items():
+            for method, paths in methods.items():
+                for ref in paths:
+                    visit(file, factory, method, ref, (file,), 0, 0, _ws_prefix(file))
+
+    # Swift clients and SwiftUI views share public method names, not TS imports.
+    implementations = collections.defaultdict(list)
+    for file, info in swift.items():
+        for method, paths in info.get("methods", {}).items():
+            implementations[method].append((file, paths))
+    for client, info in swift.items():
+        for call in info.get("calls", ()):
+            matches = [(file, paths) for file, paths in implementations[call]
+                       if not _ws_prefix(client) or _ws_prefix(file) in (None, _ws_prefix(client))]
+            if len(matches) == 1:
+                file, paths = matches[0]
+                for path in paths:
+                    refs[client].add(path)
+                    via[client, path].add(file)
+    return refs, via
+
+
+
+def _attach_client_lineage(
+    routes_items: list[dict], client_api_refs: dict, cron_callers_all: list[dict],
+    ts_symbols: dict, swift_info: dict,
+) -> tuple:
     """Project the sparse set of client references and cron paths onto route URLs."""
+    client_api_refs, via = _expand_ui_refs(client_api_refs, ts_symbols, swift_info)
     for item in routes_items:
-        for field in ("ui_callers", "ui_caller_count", "cron_callers"):
+        for field in ("ui_callers", "ui_caller_count", "ui_wrapper_files", "cron_callers"):
             item.pop(field, None)
     client_refs_by_path: dict[str, set[str]] = collections.defaultdict(set)
     for cfile, crefs in client_api_refs.items():
@@ -1806,9 +1939,6 @@ def _attach_client_lineage(routes_items: list[dict], client_api_refs: dict, cron
     exact_client_refs = {k: sorted(v) for k, v in client_refs_by_path.items() if "*" not in k}
     wild_client_refs = [(k, sorted(v)) for k, v in sorted(client_refs_by_path.items()) if "*" in k]
     file_calls_routes: dict[str, set[str]] = collections.defaultdict(set)
-    def _ws_prefix(rel_p: str) -> str | None:
-        m_ws = re.match(r"^((?:web|apps)/[^/]+)/", rel_p)
-        return m_ws.group(1) if m_ws else None
 
     exact_static_routes: set[str] = set()
     for it_s in routes_items:
@@ -1849,6 +1979,13 @@ def _attach_client_lineage(routes_items: list[dict], client_api_refs: dict, cron
             matched_ui = {cf for cf in matched_ui if (c_ws := _ws_prefix(cf)) is None or c_ws == r_ws}
         matched_ui_sorted = sorted(matched_ui)
         if matched_ui_sorted:
+            wrappers = set()
+            for client in matched_ui_sorted:
+                for ref in client_api_refs[client]:
+                    if (client, ref) in via and _route_matches_client_ref(rpath, ref):
+                        wrappers.update(via[client, ref])
+            if wrappers:
+                it["ui_wrapper_files"] = sorted(wrappers)[:16]
             it["ui_callers"] = matched_ui_sorted[:40]
             it["ui_caller_count"] = len(matched_ui_sorted)
             ui_linked_routes_cnt += 1
@@ -1898,13 +2035,17 @@ def _analysis_facts(cg: dict, has_sql: bool, cron_callers: list[dict]) -> dict:
     """
     facts = {key: cg[key] for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "use_server", "ts_projection")}
     facts["cron_callers"] = cron_callers
-    if has_sql:
-        # Normalize sets/tuples once so fresh graphs and JSON artifacts use identical values.
-        symbols = {
-            rel: {key: value for key, value in rec.items() if value} or {"parsed": True}
-            for rel, rec in cg["ts_sym_info"].items() if any(rec.values()) or rel in cg["imports"]
-        }
-        facts["ts_symbols"] = json.loads(json.dumps(symbols, default=sorted))
+    facts["swift_info"] = cg["swift_info"]
+    facts["go_test_handlers"] = cg["go_test_handlers"]
+    # UI lineage needs symbol edges even when the repo has no SQL catalog.
+    ui = {"imp_syms", "star_reexports", "named_reexports", "mod_dep_map",
+          "api_refs_exp", "factory_api_refs", "factory_calls"}
+    symbols = {}
+    for rel, rec in cg["ts_sym_info"].items():
+        entry = {key: value for key, value in rec.items() if value and (has_sql or key in ui)}
+        if entry or has_sql and rel in cg["imports"]:
+            symbols[rel] = entry or {"parsed": True}
+    facts["ts_symbols"] = json.loads(json.dumps(symbols, default=sorted))
     return facts
 
 
@@ -2059,10 +2200,7 @@ def _build_cold_graph(
 
     routes_items.extend(cg["surface_routes"])
 
-    route_tested_by: dict[str, set[str]] = collections.defaultdict(set)
-    for tfile, refs in cg["test_api_refs"].items():
-        for ar in refs:
-            route_tested_by[ar].add(tfile)
+    _attach_route_tests(routes_items, cg["tested_by"], cg["test_api_refs"], cg["go_test_handlers"])
 
     active_sql_funcs = {k: v for k, v in sorted(sql_dump.get("functions", {}).items()) if not v.get("dropped")}
     active_sql_tables = {k: v for k, v in sorted(sql_dump.get("tables", {}).items()) if not v.get("dropped")}
@@ -2146,7 +2284,7 @@ def _build_cold_graph(
     # Top-Half Lineage (V2.4): stitch UI/Mobile client callers & Cron/Scheduled workflow callers onto API routes
     cron_callers_all = _extract_cron_callers(root_res, files, set(materialized_files))
     file_calls_routes, ui_linked_routes_cnt, cron_linked_routes_cnt, top_half_edge_cnt = _attach_client_lineage(
-        routes_items, cg["client_api_refs"], cron_callers_all,
+        routes_items, cg["client_api_refs"], cron_callers_all, cg["ts_sym_info"], cg["swift_info"],
     )
 
     all_files_set = set(files)
@@ -2159,12 +2297,8 @@ def _build_cold_graph(
         if rel not in cg["lang"] and rel not in file_to_route and rel not in file_to_routes_multi and kind not in HTTP_ROUTE_KINDS and kind not in ("sql-migration", "workflow"):
             continue
         tlist = set(cg["tested_by"].get(rel, []))
-        rinfo = file_to_route.get(rel)
-        if rinfo:
-            rurl = rinfo.get("route", "")
-            for cand_ref, tset in route_tested_by.items():
-                if _route_matches_test_ref(rurl, cand_ref):
-                    tlist.update(tset)
+        for rt in file_to_routes_multi.get(rel, ()):
+            tlist.update(rt.get("tested_by", ()))
         node = _code_file_node(rel, cg, all_files_set, manifest_routes, has_manifest_always)
         if rel in cg["imported_by"]:
             node["imported_by"] = cg["imported_by"][rel]

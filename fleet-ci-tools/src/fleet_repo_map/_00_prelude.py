@@ -431,7 +431,7 @@ def _is_test_file(rel: str) -> bool:
     low = rel.lower()
     if low.startswith(("e2e/", "test/", "tests/", "__tests__/", "benchmarks/", "evals/")):
         return True
-    if "/__tests__/" in low or "/__mocks__/" in low or "/fixtures/" in low:
+    if any(part in low for part in ("/__tests__/", "/__mocks__/", "/fixtures/", "/tests/", "/test/")):
         return True
     if "test" not in low and ".spec." not in low:
         return False
@@ -472,6 +472,8 @@ def _classify_file_kind(rel: str) -> str:
         return "pages-api-route"
     if NEXT_API_ROUTE_RE.match(rel):
         return "api-route"
+    if rel.endswith(".astro"):
+        return "ui"
     if rel.startswith(("src/app/", "app/", "src/components/", "components/", "apps/")) and rel.endswith((".tsx", ".jsx")):
         return "ui"
     if rel.endswith(".md"):

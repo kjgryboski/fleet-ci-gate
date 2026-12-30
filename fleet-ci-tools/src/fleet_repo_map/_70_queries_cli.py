@@ -209,11 +209,15 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
     tables_seen: dict[str, dict] = dict(direct_tables)
     cycles_hit: list[list[str]] = []
 
+    route_tests = collections.defaultdict(set)
+    for mr in matched_routes:
+        if (mr.get("file"), mr.get("route")) in requested_routes and "tested_by" in mr:
+            route_tests[mr["file"]].update(mr["tested_by"])
     for mf in matched_files:
         nd = files_map.get(mf, {})
         callers_1.update(nd.get("imported_by", []))
         callees_1.update(nd.get("imports", []))
-        tests.update(nd.get("tested_by", []))
+        tests.update(route_tests.get(mf, nd.get("tested_by", [])))
         docs.update(nd.get("governing_docs", []))
         for cyc in graph.get("cycles", []):
             if mf in cyc and cyc not in cycles_hit:
@@ -366,6 +370,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     ambiguous_routes: list[dict] = []
     seen_rf: set[tuple[str, str]] = set()
     seen_ambig_rf: set[tuple[str, str]] = set()
+    route_tests = collections.defaultdict(set)
     candidates = routes.blast(q_low, q_rel.lower(), q_short) if isinstance(routes, _IndexedRoutes) else routes
     for it in candidates:
         r_rpcs_raw = {x.lower() for x in it.get("rpcs", [])}
@@ -423,6 +428,8 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         }
         if hit and (rec["file"], rec["route"]) not in seen_rf:
             seen_rf.add((rec["file"], rec["route"]))
+            if rec["file"] and rec["route"].lower() == q_low and "tested_by" in it:
+                route_tests[rec["file"]].update(it["tested_by"])
             if it.get("kind") == "server-action":
                 impacted_actions.append(rec)
             else:
@@ -512,7 +519,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     for sf in seed_files:
         nd = files_map.get(sf, {})
         importers_1.update(nd.get("imported_by", []))
-        tests.update(nd.get("tested_by", []))
+        tests.update(route_tests.get(sf, nd.get("tested_by", [])))
         docs.update(nd.get("governing_docs", []))
     for i1 in list(importers_1):
         nd = files_map.get(i1, {})
@@ -1170,6 +1177,7 @@ def _compute_repo_health(graph: dict) -> dict:
     unclassified_routes: list[dict] = []
     partial_unguarded_routes: list[dict] = []
     untested_routes: list[str] = []
+    per_file = collections.Counter(r.get("file") for r in routes if r.get("kind") in HTTP_ROUTE_KINDS)
     for rt in routes:
         ac = str(rt.get("auth_class") or "public-or-unclassified")
         auth_dist[ac] = auth_dist.get(ac, 0) + 1
@@ -1182,8 +1190,9 @@ def _compute_repo_health(graph: dict) -> dict:
                 "file": rf,
                 "unguarded_methods": rt.get("unguarded_methods", []),
             })
-        if rt.get("kind") in HTTP_ROUTE_KINDS and rf and not (files.get(rf, {}).get("tested_by") or []):
-            untested_routes.append(rf)
+        if rt.get("kind") in HTTP_ROUTE_KINDS and rf and not rt.get("tested_by"):
+            if per_file[rf] != 1 or not files.get(rf, {}).get("tested_by"):
+                untested_routes.append(rf)
 
     total_routes = len(routes)
     classified_routes = total_routes - len(unclassified_routes)
