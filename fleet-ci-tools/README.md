@@ -8,28 +8,59 @@ deterministic repository mapping analyzers so application lockfiles stay minimal
 
 ## Rebuilding fleet-repo-map
 
-Edit `src/fleet_repo_map/_*.py` and run `python3 scripts/build_fleet_repo_map.py` from
+Edit `src/fleet_repo_map/_*.py` and run `python3 -B scripts/build_fleet_repo_map.py` from
 this directory. Commit the generated `bin/fleet-repo-map` alongside the sources.
 The builder joins the eight modules in filename order into a single executable
 with one shared namespace. The container and standalone installations only need
-the binaries.
+the binaries. Keep the three commands together. `route-auth-map` reads the adjacent
+`fleet-repo-map` to share its trusted TypeScript runtime and workspace resolver.
 
-`python3 scripts/build_fleet_repo_map.py --check` checks Python 3.10 syntax in each
+`python3 -B scripts/build_fleet_repo_map.py --check` checks Python 3.10 syntax in each
 module, the combined program and the source strings recovered from its syntax
 tree. It also verifies the executable byte for byte.
 
+## Reading a 2.6 graph
+
+Graph schema 1 keeps the existing top-level keys. `stats.api_routes` counts HTTP
+routes across App Router, Pages Router and standalone Node and Python servers.
+`stats.pages_api_routes` and `stats.http_routes` give the latter two counts.
+MCP tools use `mcp:<name>`, method `TOOL` and auth class `local-ipc`. Query them
+with `pack`, `blast-radius` or `diff-impact`. HTTP health counts exclude them.
+
+For a multi-method endpoint, inspect `method_auth` and `unguarded_methods`.
+The route summary can contain a guard even when a sibling mutation has none.
+`route-auth-map audit --json` reports the parser. With a trusted TypeScript
+installation it follows static imports, literal dynamic imports and local calls
+through two module hops. If Node or TypeScript is unavailable, `regex-fallback`
+provides an inventory without inferring authentication from names in the text.
+Use `// route-auth: public` immediately above a deliberately public handler.
+Origin checks and service-role clients alone do not establish authentication.
+
+Route `tested_by` lists the tests attributed to that URL or its handlers. A
+file's list can include tests of several routes. `ui_callers` shows up to 40
+direct clients and screens, and `ui_wrapper_files` shows up to 16 intermediate
+files. Start with `pack path/to/screen.tsx` to follow `calls_routes` forward.
+The graph follows named imports, returned client methods, hooks and views,
+including executable Astro scripts and Swift client calls.
+
+SQL nodes distinguish `sql-table`, `sqlite-table` and `duckdb-table`. DuckDB
+views are in `nodes.sql_views` with their referenced tables, views and service
+files. For example, `fleet-repo-map pack duckdb.v_orders --json` follows a
+view to its underlying streams.
+
 ## Incremental repository maps
 
-With a complete 2.5.x CI graph, live queries use HEAD or the main merge base and
+With a complete 2.6.x CI graph, live queries use HEAD or the main merge base and
 reparse up to 50 changed files and affected dependents. Parser changes, sparse
-checkouts, discovery inputs, and changes that can invalidate global resolution
+checkouts, discovery inputs, server dispatch or database schema changes,
+and changes that can invalidate global resolution
 fall back to a cold build. A patched graph records its base SHA and dirty count.
 The live JSON cache stores changed file rows against a digest of the CI artifact.
 If that artifact changes or is evicted, the next graph read rebuilds the result.
 Use `fleet-repo-map graph --live` to inspect these fields or `--no-cache` for a
 fresh scan.
 
-To analyze selected Next.js handlers and their static delegation targets, supply
+To analyze selected Next.js handlers and their reachable wrappers, supply
 up to 50 NUL-terminated repository-relative paths. This command bypasses caches.
 
 ```sh
@@ -58,9 +89,25 @@ a module can access the same helpers through module-level `__getattr__`.
 ## Differential and performance checks
 
 From the repository root, run each check in the Hetzner short-run lane.
+For the full Python suite, keep the checkout fixed and run shards 1 through
+12. The runner uses CI's unittest discovery, sorts test IDs and distributes
+them round-robin. Each run prints the same full-suite digest and its own count.
 
 ```sh
-hz --time 2m 'pnpm --dir fleet-ci-tools install --frozen-lockfile --ignore-scripts && PYTHONPATH=fleet-ci-tools/tests python3 -B -m unittest -v test_incremental_differential'
+for index in $(seq 1 12); do
+  hz --time 2m "pnpm --dir fleet-ci-tools install --frozen-lockfile --ignore-scripts && PYTHONDONTWRITEBYTECODE=1 python3 -B fleet-ci-tools/scripts/run_map_test_shard.py $index 12" || break
+done
+hz --time 2m 'node --test deps-admission-gate.test.mjs npm-provenance-audit.test.mjs'
+```
+
+Use these commands to check the build, rerun just the differential cases or
+measure query latency.
+
+```sh
+hz --time 2m 'python3 -B fleet-ci-tools/scripts/build_fleet_repo_map.py --check'
+for group in ASTEdits RegexEdits Fallbacks; do
+  hz --time 2m "pnpm --dir fleet-ci-tools install --frozen-lockfile --ignore-scripts && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=fleet-ci-tools/tests python3 -B -m unittest test_incremental_differential.$group"
+done
 hz --time 2m 'pnpm --dir fleet-ci-tools install --frozen-lockfile --ignore-scripts && python3 fleet-ci-tools/scripts/benchmark_mixed10k.py --rounds 3'
 ```
 
