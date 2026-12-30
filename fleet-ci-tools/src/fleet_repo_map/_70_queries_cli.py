@@ -11,7 +11,8 @@ def _sql_rpc_schema_name(key: str) -> str:
 
 def _rls_disabled(table: dict) -> bool:
     """Apply the PostgreSQL RLS check only to dialects that support it."""
-    return table.get("dialect") not in ("sqlite", "duckdb") and not table.get("rls_enabled")
+    return (table.get("dialect") not in ("sqlite", "duckdb") and table.get("defined", True)
+            and not table.get("dropped") and not table.get("rls_uncertain") and not table.get("rls_enabled"))
 
 
 def _build_sql_ref_index(sql_tables: dict, sql_rpcs: dict) -> dict:
@@ -799,6 +800,8 @@ def _query_diff_impact(
     max_tests: int | None = 60,
     *,
     root_res: Path | None = None,
+    review: bool = True,
+    review_args: argparse.Namespace | None = None,
 ) -> dict:
     """Compute exact blast radius, risk flags, governing docs, and minimal test set for a diff."""
     files_map = graph["nodes"]["files"]
@@ -891,6 +894,7 @@ def _query_diff_impact(
             "auth_class": rt.get("auth_class"),
             "uses_service_role": bool(rt.get("uses_service_role")),
             "has_unguarded_method": bool(rt.get("has_unguarded_method")),
+            **({"unguarded_methods": rt["unguarded_methods"]} if rt.get("unguarded_methods") else {}),
         }
         if rec["uses_service_role"]:
             risk_flags.add("service_role_route")
@@ -970,6 +974,7 @@ def _query_diff_impact(
             _add_route(rc)
 
     via_rpc_routes: list[dict] = []
+    all_impacted_routes = impacted_routes
     routes_truncated = max_routes is not None and len(impacted_routes) > max_routes
     if max_routes is not None:
         impacted_routes = impacted_routes[:max_routes]
@@ -1003,7 +1008,7 @@ def _query_diff_impact(
 
     if isinstance(routes, _IndexedRoutes):
         routes = routes.for_files(f for f, _ in seen_rt if f)
-    return {
+    result = {
         "ok": True,
         "repo": graph["repo"],
         "incomplete": bool(graph.get("incomplete")),
@@ -1060,6 +1065,14 @@ def _query_diff_impact(
         "affected_test_count": len(tests_sorted),
         "hz_test_command": _suggest_hz_test_command(tests_sorted, graph.get("stacks", []), root_res),
     }
+    if review:
+        _load_section("_65_invariants")
+        report = _invariant_report(graph, root_res, review_args, result, all_impacted_routes)
+        result["invariant_errors"] = report["errors"]
+        for field in ("review_tier", "requires_two_family", "min_non_author_families", "protected_labels",
+                      "standing_policy_refs", "review_reasons"):
+            result[field] = report[field]
+    return result
 
 
 def _render_diff_impact_markdown(res: dict) -> str:
@@ -1077,6 +1090,15 @@ def _render_diff_impact_markdown(res: dict) -> str:
     lines.append("| Signal | Value |")
     lines.append("|---|---|")
     lines.append(f"| Changed files | `{res.get('changed_count', 0)}` |")
+    if "review_tier" in res:
+        lines.append(f"| Review tier | `{res['review_tier']}` |")
+        lines.append(f"| Requires two families | {'yes' if res['requires_two_family'] else 'no'} |")
+        lines.append(f"| Minimum non-author families | {res['min_non_author_families']} |")
+        for label, key in (("Protected labels", "protected_labels"), ("Review reasons", "review_reasons"),
+                           ("Standing policy", "standing_policy_refs")):
+            values = ", ".join(f"`{value}`" for value in res[key])
+            lines.append(f"| {label} | {values or 'none'} |")
+        lines.append(f"| Invariant errors | {res['invariant_errors']} |")
     lines.append(f"| Risk flags | {', '.join(f'`{f}`' for f in flags) if flags else '`none`'} |")
     lines.append(f"| Impacted API routes | `{len(routes)}` |")
     lines.append(f"| Impacted SQL tables / RPCs | `{len(tables)}` tables / `{len(rpcs)}` RPCs |")
@@ -1379,7 +1401,7 @@ def _build_brief(
         lines.append(f"- **Top hubs:** {hub_s}")
 
     if diff_files is not None:
-        di = _query_diff_impact(graph, diff_files, root_res=root_res)
+        di = _query_diff_impact(graph, diff_files, root_res=root_res, review=False)
         payload["diff_impact"] = di
         lines.append(f"\n## Diff Impact ({di['changed_count']} changed)")
         if di["risk_flags"]:
@@ -1606,7 +1628,7 @@ def _query_tests_for(
     tests_set: set[str] = set()
     sources: list[str] = []
     if diff_files is not None:
-        di = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None, root_res=root_res)
+        di = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None, root_res=root_res, review=False)
         tests_set.update(di.get("affected_tests") or [])
         sources.extend(diff_files[:40])
     for t in (targets or [])[:25]:
@@ -1764,7 +1786,7 @@ def _build_pack(
 
     di_out: dict | None = None
     if diff_files is not None:
-        di_out = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None, root_res=root_res)
+        di_out = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None, root_res=root_res, review=False)
         all_paths.update(diff_files)
         all_risk_flags.update(di_out.get("risk_flags") or [])
         all_docs.update(di_out.get("governing_docs") or [])
@@ -3253,7 +3275,7 @@ def build_target_content(root_res: Path, target_rel: str, snap: dict, max_lines:
 SUBCOMMANDS = (
     "graph", "slice", "blast-radius", "diff-impact", "brief", "health", "hydrate",
     "fleet-graph", "fleet-impact", "overlay", "capabilities",
-    "tests-for", "pack", "risk-rank",
+    "tests-for", "pack", "risk-rank", "invariants",
 )
 
 
@@ -3424,13 +3446,23 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--output", default=None, help="Write unified repo-graph.json to path")
     if cmd in ("slice", "blast-radius"):
         ap.add_argument("--strict-exit", action="store_true", help="Exit 1 when target is not found (ok=False)")
-    if cmd in ("diff-impact", "tests-for", "pack"):
+    if cmd in ("diff-impact", "tests-for", "pack", "invariants"):
         files = ap.add_mutually_exclusive_group()
         files.add_argument("--files", default=None, help="Comma-separated explicit repo-relative files")
         files.add_argument("--files-from", metavar="PATH", help="NUL- or newline-delimited repo-relative paths (- for stdin)")
         ap.add_argument("--no-worktree-status", action="store_true", help="Skip git status and status-dependent graph caches")
+    if cmd in ("invariants", "diff-impact"):
+        ap.add_argument("--binary-tier", action="store_true", help="Require two families for all protected changes")
+        ap.add_argument("--allowlist", help="Exact rule, target and reason exceptions (default .fleet-invariants.json)")
+        ap.add_argument("--topology", help="Offline fleet topology JSON")
+        ap.add_argument("--provider-root", help="Local package provider checkout")
     if cmd == "slice":
         ap.add_argument("--hops", type=int, choices=(1, 2), default=1)
+    elif cmd == "invariants":
+        ap.add_argument("--base", help="Limit to the impact of changes from this Git base")
+        ap.add_argument("--only", action="append", default=[], help="Include only these comma-separated rules")
+        ap.add_argument("--exclude", action="append", default=[], help="Exclude these comma-separated rules")
+        ap.add_argument("--strict-exit", action="store_true", help="Exit 1 on invariant errors (default observe)")
     elif cmd == "diff-impact":
         ap.add_argument("--base", default="origin/main", help="Git base ref (default: origin/main)")
         ap.add_argument("--staged", action="store_true", help="Inspect only staged git diff")
@@ -3467,10 +3499,28 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         for t in (args.targets or []):
             if _match_cleanroom(t):
                 _refuse(f"target {t!r} matched clean-room token")
-    if cmd in ("diff-impact", "brief", "tests-for", "pack") and getattr(args, "base", None):
+    if cmd in ("diff-impact", "brief", "tests-for", "pack", "invariants") and getattr(args, "base", None):
         _check_path_cleanroom(args.base, "base")
-    if cmd in ("diff-impact", "tests-for", "pack") and getattr(args, "files", None):
+    if cmd in ("diff-impact", "tests-for", "pack", "invariants") and getattr(args, "files", None):
         _check_path_cleanroom(args.files, "files")
+    if cmd in ("invariants", "diff-impact"):
+        for label in ("allowlist", "topology", "provider_root"):
+            value = getattr(args, label)
+            if value is not None:
+                _check_path_cleanroom(value, label)
+        for value in getattr(args, "only", []) + getattr(args, "exclude", []):
+            if _match_cleanroom(value):
+                _refuse("rule filter matched clean-room token")
+        if args.provider_root is not None:
+            provider = Path(args.provider_root)
+            check_cleanroom(provider, args.provider_root)
+            if not provider.is_dir():
+                ap.error("--provider-root must name a directory")
+        if args.topology is not None:
+            _load_section("_70_fleet")
+            args.topology_data, err = _safe_read_external_json(Path(args.topology), "topology")
+            if err:
+                ap.error(err)
     if getattr(args, "files_from", None) not in (None, "-"):
         _check_path_cleanroom(args.files_from, "files_from")
     if cmd == "diff-impact" and getattr(args, "step_summary", None) is not None:
@@ -3508,28 +3558,29 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     include_status = not getattr(args, "no_worktree_status", False)
     use_live = include_status and not args.no_cache and (args.live or cmd != "graph")
     diff_files: list[str] | None = None
-    if getattr(args, "files_from", None) is not None or getattr(args, "files", None):
+    if getattr(args, "files_from", None) is not None or getattr(args, "files", None) is not None:
         _load_section("_70_changes")
     if getattr(args, "files_from", None) is not None:
         diff_files = _read_changed_files(root_res, args.files_from)
-    elif getattr(args, "files", None):
+    elif getattr(args, "files", None) is not None:
         diff_files = [_checked_changed_path(root_res, x.strip(), "--files") for x in args.files.split(",") if x.strip()]
     state = None
     if use_live and not getattr(args, "staged", False):
         state = _collect_git_state(root_res, info, scan_routes=True)
     if diff_files is None and (
         cmd == "diff-impact"
+        or (cmd == "invariants" and args.base is not None)
         or (cmd in ("brief", "pack") and args.diff)
         or (cmd == "tests-for" and (args.staged or not args.targets))
     ):
         _load_section("_70_changes")
         diff_files, gerr = _git_changed_files(
-            root_res, base_ref=args.base, staged=args.staged, include_worktree_status=include_status, state=state
+            root_res, base_ref=args.base, staged=getattr(args, "staged", False), include_worktree_status=include_status, state=state
         )
         if gerr:
             sys.stderr.write(f"fleet-repo-map {cmd}: {gerr}\n")
             return 3
-        if args.staged:
+        if getattr(args, "staged", False):
             # Runner selection must inspect the same index snapshot as the graph.
             import tempfile
             with tempfile.TemporaryDirectory(prefix="frm-staged-") as td:
@@ -3563,7 +3614,7 @@ def _run_graph_query(
 ) -> int:
     if cmd in ("slice", "blast-radius", "brief", "tests-for", "pack"):
         _load_section("_70_lookup")
-    if cmd in ("brief", "tests-for", "pack", "diff-impact"):
+    if cmd in ("brief", "tests-for", "pack", "diff-impact", "invariants"):
         _load_section("_70_reports")
         if cmd == "diff-impact" or diff_files is not None:
             _load_section("_70_diff")
@@ -3633,8 +3684,28 @@ def _run_graph_query(
                 print("  Docs:       ", ", ".join(res["governing_docs"][:8]))
         return 1 if (args.strict_exit and not res["ok"]) else 0
 
+    if cmd == "invariants":
+        _load_section("_65_invariants")
+        impact = None
+        if diff_files is not None:
+            impact = _query_diff_impact(graph, diff_files, max_routes=None, root_res=root_res, review=False)
+        res = _invariant_report(graph, root_res, args, impact)
+        res["cache_hit"] = cache_hit
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            print(f"{res['repo']} invariants — {res['errors']} errors, {res['warnings']} warnings, "
+                  f"{len(res['suppressed'])} allowed")
+            if res["incomplete"]:
+                print("Incomplete repository graph")
+            if impact is not None:
+                print(f"Review tier {res['review_tier']}")
+            for item in res["findings"]:
+                print(f"{item['severity']} {item['rule']} {item['target']} ({item['file']}:{item['line']})")
+        return 1 if args.strict_exit and res["errors"] else 0
+
     if cmd == "diff-impact":
-        res = _query_diff_impact(graph, diff_files or [], root_res=root_res)
+        res = _query_diff_impact(graph, diff_files or [], root_res=root_res, review_args=args)
         res["cache_hit"] = cache_hit
         md_summary = _render_diff_impact_markdown(res) if (args.markdown or args.step_summary is not None) else ""
         if args.step_summary is not None:
@@ -3647,6 +3718,7 @@ def _run_graph_query(
             sys.stdout.write(md_summary)
         else:
             print(f"Diff impact in `{res['repo']}` (changed={res['changed_count']}, cache_hit={cache_hit})")
+            print(f"  Review tier {res['review_tier']}")
             if res["risk_flags"]:
                 print("  Risk flags: ", ", ".join(res["risk_flags"]))
             if res["impacted_routes"]:
@@ -3812,7 +3884,7 @@ def _split_subcommand_argv(raw_argv: list[str]) -> tuple[str | None, list[str]]:
         "--root", "--target", "--mode", "--max-lines", "--output", "--hops",
         "--base", "--files", "--files-from", "--max-tokens", "--repo", "--sha", "--artifact",
         "--topology", "--markdown-out", "--telemetry", "--min-window-days", "--safelist",
-        "--budget", "--top",
+        "--budget", "--top", "--only", "--exclude", "--allowlist", "--provider-root",
     }
     i = 0
     while i < len(raw_argv):

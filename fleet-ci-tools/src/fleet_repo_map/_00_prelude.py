@@ -48,10 +48,13 @@ def _guard_raw_roots(argv: list[str]) -> None:
     for i, arg in enumerate(argv):
         if arg == "--":
             break
-        if arg == "--root" and i + 1 < len(argv):
+        flag, sep, value = arg.partition("=")
+        if flag not in ("--root", "--provider-root", "--allowlist", "--topology", "--files-from"):
+            continue
+        if not sep and i + 1 < len(argv):
             raw = argv[i + 1]
-        elif arg.startswith("--root="):
-            raw = arg.partition("=")[2]
+        elif sep:
+            raw = value
         else:
             continue
         hit = _match_cleanroom(raw)
@@ -78,7 +81,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-TOOL_VERSION = "2.6.0"
+TOOL_VERSION = "2.7.0"
 VERSION = TOOL_VERSION
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
