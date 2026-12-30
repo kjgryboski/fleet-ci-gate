@@ -51,7 +51,8 @@ import uuid
 import zipfile
 from pathlib import Path
 
-VERSION = "2.4.0"
+TOOL_VERSION = "2.4.1"
+VERSION = TOOL_VERSION
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -95,7 +96,16 @@ PRUNE_DIRS = frozenset({
     ".venv",
     "venv",
 })
+ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12})(?:[-_].*)?$", re.I)
 HTTP_METHODS_LOWER = ("get", "post", "put", "patch", "delete", "head", "options")
+
+
+def _prune_dir(name: str) -> bool:
+    return name in PRUNE_DIRS or bool(ARCHIVE_SNAPSHOT_DIR_RE.fullmatch(name))
+
+
+def _in_archive_snapshot(rel: str) -> bool:
+    return any(ARCHIVE_SNAPSHOT_DIR_RE.fullmatch(seg) for seg in rel.split("/")[:-1])
 
 
 def _match_cleanroom(val: str) -> str | None:
@@ -123,7 +133,7 @@ def _check_path_cleanroom(raw_val: str, label: str, split_pathsep: bool = False)
         if "/" in p or "\\" in p or p.startswith(".") or os.path.lexists(p):
             try:
                 rp = str(Path(p).resolve())
-            except OSError:
+            except (OSError, RuntimeError):
                 rp = os.path.realpath(p)
             hit = _match_cleanroom(rp)
             if hit:
@@ -228,12 +238,12 @@ def check_cleanroom(root: Path | None = None, raw_root: str | None = None) -> No
             _check_git_cleanroom(root)
 
 
-def _validate_rel_spec(raw: str, *, allow_dot_files: bool = True) -> str | None:
+def _validate_rel_spec(raw: str, *, allow_dot_files: bool = True, allow_edge_whitespace: bool = False) -> str | None:
     """Validate a repo-relative path BEFORE any normalization.
 
     Returns normalized POSIX relative path, or None if invalid/traversal/absolute.
     """
-    if not raw or "\x00" in raw or raw != raw.strip():
+    if not raw or "\x00" in raw or (not allow_edge_whitespace and raw != raw.strip()):
         return None
     s = raw.replace("\\", "/")
     if s.startswith("/") or re.match(r"^[A-Za-z]:", s):
@@ -262,12 +272,13 @@ def _check_contained_path(
     require_regular: bool = False,
     allow_missing: bool = False,
     check_name_cleanroom: bool = True,
+    allow_edge_whitespace: bool = False,
 ) -> tuple[Path | None, str | None]:
     """Validate EVERY path component inside root_res against symlinks, traversal, and clean-room.
 
     Returns (full_path, error_reason).
     """
-    norm = _validate_rel_spec(rel)
+    norm = _validate_rel_spec(rel, allow_edge_whitespace=allow_edge_whitespace)
     if norm is None:
         return None, "invalid-relpath"
     if check_name_cleanroom:
@@ -295,7 +306,7 @@ def _check_contained_path(
                 tgt = os.readlink(cur)
                 _check_path_cleanroom(tgt, f"symlink:{norm}")
                 _check_path_cleanroom(str(Path(cur).resolve()), f"symlink_resolved:{norm}")
-            except OSError:
+            except (OSError, RuntimeError):
                 pass
             return None, "symlink"
         if not is_last and not stat.S_ISDIR(st.st_mode):
@@ -354,9 +365,12 @@ def _strip_toml_comment(val: str) -> str:
     return val.strip()
 
 
-def _safe_read_text_rel(root_res: Path, rel: str, max_bytes: int | None = None) -> tuple[str | None, str | None]:
+def _safe_read_text_rel(
+    root_res: Path, rel: str, max_bytes: int | None = None, *,
+    prefix_bytes: int | None = None, allow_edge_whitespace: bool = False,
+) -> tuple[str | None, str | None]:
     """Read a contained regular file via O_NOFOLLOW | O_NONBLOCK. Returns (text, error)."""
-    fp, err = _check_contained_path(root_res, rel, require_regular=True)
+    fp, err = _check_contained_path(root_res, rel, require_regular=True, allow_edge_whitespace=allow_edge_whitespace)
     if err or fp is None:
         return None, err
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -370,6 +384,8 @@ def _safe_read_text_rel(root_res: Path, rel: str, max_bytes: int | None = None) 
             return None, "not-regular-file"
         if max_bytes is not None and st.st_size > max_bytes:
             return None, "too-large"
+        if prefix_bytes is not None:
+            return os.read(fd, prefix_bytes).decode("utf-8", errors="replace"), None
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -575,7 +591,7 @@ def _walk_repo_files(
             if norm is None or norm == exclude_rel or norm in seen_tracked:
                 continue
             parts = norm.split("/")
-            if any(seg in PRUNE_DIRS for seg in parts[:-1]):
+            if any(_prune_dir(seg) for seg in parts[:-1]):
                 continue
             _, err = _check_contained_path(
                 root_res, norm, require_regular=True, check_name_cleanroom=False
@@ -616,7 +632,7 @@ def _walk_repo_files(
                 except OSError:
                     pass
                 continue
-            if d in PRUNE_DIRS:
+            if _prune_dir(d):
                 continue
             rel_d = dd.relative_to(root_res).as_posix()
             if _match_cleanroom(rel_d):
@@ -726,6 +742,7 @@ def _next_route_prefixes(files: list[str]) -> collections.Counter[str]:
 
 
 def _detect_stacks(root_res: Path, files: list[str]) -> list[str]:
+    files = [f for f in files if not _in_archive_snapshot(f)]
     stacks: list[str] = []
     pj = _safe_read_json_rel(root_res, "package.json")
     pkg_objs: list[dict] = []
@@ -930,7 +947,7 @@ def _inspect_nextjs_supabase(root_res: Path, files: list[str], no_cache: bool) -
                     _refuse("sibling route-auth-map refused repository (exit 2)")
                 if ra.returncode == 0:
                     ad = json.loads(ra.stdout)
-                    items = ad.get("items", [])
+                    items = [it for it in ad.get("items", []) if not _in_archive_snapshot(it["file"])]
                     api_items = [e for e in items if e.get("kind") == "api-route"]
                     act_items = [e for e in items if e.get("kind") == "server-action"]
                     info["route_auth_map"] = {
@@ -2318,7 +2335,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
             except OSError:
                 return None
             for sname in m_subs:
-                if sname.startswith(".") or sname in PRUNE_DIRS or _match_cleanroom(sname):
+                if sname.startswith(".") or _prune_dir(sname) or _match_cleanroom(sname):
                     continue
                 if os.path.lexists(mp / sname / "vercel.json"):
                     dyn_direct.append(f"{mroot}/{sname}/vercel.json")
@@ -2396,7 +2413,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                     ep = Path(ent.path)
                     rel_e = str(ep.relative_to(root_res)).replace("\\", "/")
                     if is_d:
-                        if ent.name in PRUNE_DIRS:
+                        if _prune_dir(ent.name):
                             continue
                         if _match_cleanroom(rel_e):
                             return None
@@ -5440,7 +5457,8 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
                     _refuse("sibling route-auth-map refused repository (exit 2)")
                 elif ra.returncode == 0:
                     ad = json.loads(ra.stdout)
-                    routes_items = ad.get("items", [])
+                    # The sibling also walks workspace roots independently of our pruned index.
+                    routes_items = [it for it in ad.get("items", []) if not _in_archive_snapshot(it["file"])]
                     if ad.get("incomplete"):
                         incomplete = True
                         errors.append("route-auth-map reported incomplete scan")
@@ -5964,7 +5982,7 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
         for tkey, rec in active_sql_tables.items()
     }
 
-    head_sha_cur, _ = _git_head_and_dirty(root_res)
+    head_sha_cur, _ = _git_head_and_dirty(root_res, include_worktree_status=False)
     graph: dict = {
         "schema_version": GRAPH_SCHEMA_VERSION,
         "tool_version": VERSION,
@@ -6740,7 +6758,7 @@ def _ci_cache_save(repo_name: str, head_sha: str, graph: dict) -> Path | None:
         os.close(dfd)
 
 
-def _git_head_and_dirty(root_res: Path) -> tuple[str | None, list[str] | None]:
+def _git_head_and_dirty(root_res: Path, *, include_worktree_status: bool = True) -> tuple[str | None, list[str] | None]:
     """Return (head_sha, dirty_rel_paths) or (None, None) if not a clean-inspectable git checkout."""
     if not (root_res / ".git").exists():
         return None, None
@@ -6758,6 +6776,8 @@ def _git_head_and_dirty(root_res: Path) -> tuple[str | None, list[str] | None]:
         head_sha = r_head.stdout.strip()
         if not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
             return None, None
+        if not include_worktree_status:
+            return head_sha, None
         r_st = subprocess.run(
             _git_cmd(root_res, ["status", "--porcelain=v1", "-z", "-uall"]),
             capture_output=True,
@@ -6841,13 +6861,12 @@ def _has_gitignored_discovery_files(root_res: Path) -> bool:
         for raw_p in r.stdout.split(b"\x00"):
             if not raw_p:
                 continue
-            rel = os.fsdecode(raw_p).replace("\\", "/").rstrip("/")
+            rel = os.fsdecode(raw_p).replace("\\", "/")
             if not rel:
                 continue
             if _match_cleanroom(rel):
                 return True
-            parts = rel.split("/")
-            if parts[0] in PRUNE_DIRS:
+            if any(_prune_dir(seg) for seg in rel.split("/")[:-1]):
                 continue
             # Any non-pruned ignored entry (manifest, CLAUDE.md, tsconfig, SQL, source, etc.)
             # may affect local graph discovery -> conservatively rebuild for exact cold equivalence!
@@ -7093,7 +7112,7 @@ def _hydrate_ci_graph(
     }
 
 
-def _build_staged_snapshot_graph(root_res: Path) -> tuple[dict | None, str | None]:
+def _build_staged_snapshot_graph(root_res: Path, snap_dir: Path) -> tuple[dict | None, str | None]:
     """Materialize the exact Git index snapshot into a private temp dir and build its repo-graph.
 
     Ensures `--staged` queries reflect exact staged blob contents rather than unstaged working-tree edits.
@@ -7133,55 +7152,98 @@ def _build_staged_snapshot_graph(root_res: Path) -> tuple[dict | None, str | Non
         return None, f"git index inspection failed: {exc}"
 
     repo_label = _repo_name(root_res)
-    with tempfile.TemporaryDirectory(prefix="frm-staged-") as td:
-        snap_dir = Path(td).resolve()
+    try:
+        r_co = subprocess.run(
+            _git_cmd(root_res, ["checkout-index", "--all", "--force", "--ignore-skip-worktree-bits", f"--prefix={snap_dir}/"]),
+            capture_output=True,
+            env=genv,
+            timeout=60,
+        )
+        if r_co.returncode != 0:
+            return None, f"git checkout-index failed: {r_co.stderr.decode('utf-8', errors='replace').strip()[:160]}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"git checkout-index error: {exc}"
+    g_snap, _ = build_repo_graph(snap_dir, no_cache=True, use_live_cache=False, repo_name_override=repo_label)
+    return g_snap, None
+
+
+FILES_FROM_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _checked_changed_path(root_res: Path, rel: str, label: str, *, nul_delimited: bool = False) -> str:
+    if _match_cleanroom(rel):
+        _refuse(f"{label} matched clean-room token")
+    rel = re.sub(r"^(?:\./)+", "", rel.replace("\\", "/"))
+    norm = _validate_rel_spec(rel, allow_edge_whitespace=nul_delimited)
+    if norm is None:
+        _refuse(f"invalid path in {label}")
+    # Deleted files need not exist. Check existing symlink targets for the boundary.
+    _check_contained_path(root_res, norm, allow_missing=True, allow_edge_whitespace=nul_delimited)
+    return norm
+
+
+def _read_changed_files(root_res: Path, source: str) -> list[str]:
+    """Accept git diff -z output (including embedded newlines) or one path per line."""
+    if source == "-":
         try:
-            r_co = subprocess.run(
-                _git_cmd(root_res, ["checkout-index", "--all", "--force", "--ignore-skip-worktree-bits", f"--prefix={snap_dir}/"]),
-                capture_output=True,
-                env=genv,
-                timeout=60,
-            )
-            if r_co.returncode != 0:
-                return None, f"git checkout-index failed: {r_co.stderr.decode('utf-8', errors='replace').strip()[:160]}"
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return None, f"git checkout-index error: {exc}"
-        g_snap, _ = build_repo_graph(snap_dir, no_cache=True, use_live_cache=False, repo_name_override=repo_label)
-        return g_snap, None
+            raw = sys.stdin.buffer.read(FILES_FROM_MAX_BYTES + 1)
+        except OSError as exc:
+            _refuse(f"--files-from stdin read failed: {exc}")
+        if len(raw) > FILES_FROM_MAX_BYTES:
+            _refuse(f"--files-from stdin exceeds {FILES_FROM_MAX_BYTES} byte cap")
+    else:
+        raw, err = _safe_read_external_bytes(Path(source), "--files-from", FILES_FROM_MAX_BYTES)
+        if raw is None:
+            _refuse(err or "invalid --files-from path")
+    delim = b"\x00" if b"\x00" in raw else b"\n"
+    records = raw.split(delim)
+    if not records[-1]:
+        records.pop()  # Empty git diff or one final delimiter, never an empty record.
+    changed: list[str] = []
+    for i, entry in enumerate(records, 1):
+        if delim == b"\n":
+            entry = entry.removesuffix(b"\r")
+        changed.append(_checked_changed_path(
+            root_res, os.fsdecode(entry), f"--files-from entry {i}", nul_delimited=delim == b"\x00"
+        ))
+    return changed
 
 
-def _git_changed_files(root_res: Path, base_ref: str = "origin/main", staged: bool = False) -> tuple[list[str], str | None]:
+def _git_changed_files(
+    root_res: Path, base_ref: str = "origin/main", staged: bool = False, include_worktree_status: bool = True
+) -> tuple[list[str], str | None]:
     if not (root_res / ".git").exists():
         return [], "not a git repository"
     if not staged and (not base_ref or base_ref.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._/~^@-]+", base_ref)):
         return [], f"invalid base ref: {base_ref!r}"
     genv = _sanitized_git_env()
+    genv["LC_ALL"] = "C"  # Match Git's merge-base diagnostics independently of the host locale.
     changed: set[str] = set()
+    diff_args = ["diff", "--no-renames", "--name-only", "-z"]
     try:
-        if staged:
+        revs = ["--cached"] if staged else [f"{base_ref}...HEAD"]
+        r = subprocess.run(
+            _git_cmd(root_res, diff_args + revs),
+            capture_output=True,
+            env=genv,
+            timeout=15,
+        )
+        if r.returncode and not staged and re.search(
+            rb"no merge[- ]base|no common ancestor|invalid symmetric difference|shallow (?:clone|repository|history|file)",
+            r.stderr, re.I,
+        ):
             r = subprocess.run(
-                _git_cmd(root_res, ["diff", "--cached", "--name-only", "-z"]),
+                _git_cmd(root_res, diff_args + [f"{base_ref}..HEAD"]),
                 capture_output=True,
                 env=genv,
                 timeout=15,
             )
-            if r.returncode != 0:
-                return [], r.stderr.decode("utf-8", errors="replace").strip()[:160]
-            for p_b in r.stdout.split(b"\x00"):
-                if p_b:
-                    changed.add(os.fsdecode(p_b).replace("\\", "/"))
-        else:
-            r1 = subprocess.run(
-                _git_cmd(root_res, ["diff", "--name-only", "-z", f"{base_ref}...HEAD"]),
-                capture_output=True,
-                env=genv,
-                timeout=15,
-            )
-            if r1.returncode != 0:
-                return [], f"git diff failed for base {base_ref!r}: {r1.stderr.decode('utf-8', errors='replace').strip()[:160]}"
-            for p_b in r1.stdout.split(b"\x00"):
-                if p_b:
-                    changed.add(os.fsdecode(p_b).replace("\\", "/"))
+        if r.returncode:
+            return [], f"git diff failed rc={r.returncode}: {r.stderr.decode('utf-8', errors='replace').strip()[:160]}"
+        changed.update(os.fsdecode(p).replace("\\", "/") for p in r.stdout.split(b"\x00") if p)
+        if any(_match_cleanroom(f) for f in changed):
+            _refuse("git diff path matched clean-room token")
+        if not staged and include_worktree_status:
             r2 = subprocess.run(
                 _git_cmd(root_res, ["status", "--porcelain=v1", "-z", "-uall"]),
                 capture_output=True,
@@ -7197,32 +7259,30 @@ def _git_changed_files(root_res: Path, base_ref: str = "origin/main", staged: bo
                 i += 1
                 if len(ent) >= 4:
                     rel = os.fsdecode(ent[3:]).replace("\\", "/")
+                    if _match_cleanroom(rel):
+                        _refuse("git status path matched clean-room token")
                     changed.add(rel)
                     if ent[:1] in (b"R", b"C") and i < len(raw_parts):
+                        if _match_cleanroom(os.fsdecode(raw_parts[i])):
+                            _refuse("git status rename matched clean-room token")
                         i += 1
     except (OSError, subprocess.TimeoutExpired) as exc:
         return [], str(exc)
-    out = [f for f in sorted(changed) if not _match_cleanroom(f)]
-    return out, None
+    return sorted(changed), None
 
 
-def _suggest_hz_test_command(tests: list[str], stacks: list[str]) -> str | None:
-    if not tests:
-        return None
-    ts_tests = [t for t in tests if t.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"))][:12]
-    go_tests = [t for t in tests if t.endswith("_test.go")][:12]
-    py_tests = [t for t in tests if t.endswith(".py")][:12]
-    if ts_tests:
-        return "hz npx vitest run " + " ".join(shlex.quote(t) for t in ts_tests)
-    if go_tests:
-        pkgs = sorted({f"./{Path(t).parent.as_posix()}" for t in go_tests})[:8]
-        return "hz go test " + " ".join(shlex.quote(p) for p in pkgs)
-    if py_tests:
-        return "hz python3 -m unittest " + " ".join(shlex.quote(t) for t in py_tests)
-    return None
+def _suggest_hz_test_command(tests: list[str], stacks: list[str], root_res: Path | None = None) -> str | None:
+    return _group_tests_by_runner(tests, stacks, root_res)[1]
 
 
-def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
+def _query_diff_impact(
+    graph: dict,
+    changed_files: list[str],
+    max_routes: int | None = 80,
+    max_tests: int | None = 60,
+    *,
+    root_res: Path | None = None,
+) -> dict:
     """Compute exact blast radius, risk flags, governing docs, and minimal test set for a diff."""
     files_map = graph["nodes"]["files"]
     routes = graph["nodes"]["routes"]
@@ -7239,7 +7299,7 @@ def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
             if hf and hf != rf:
                 route_by_file[hf].append(rt)
 
-    norm_changed = [re.sub(r"^(?:\./)+", "", f.strip().replace("\\", "/")) for f in changed_files if f.strip()]
+    norm_changed = [re.sub(r"^(?:\./)+", "", f.replace("\\", "/")) for f in changed_files if f]
     changed_details: list[dict] = []
     importers_1: set[str] = set()
     importers_2: set[str] = set()
@@ -7386,8 +7446,10 @@ def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
             _add_route(rc)
 
     via_rpc_routes: list[dict] = []
-    impacted_routes = impacted_routes[:80]
-    impacted_actions = impacted_actions[:40]
+    routes_truncated = max_routes is not None and len(impacted_routes) > max_routes
+    if max_routes is not None:
+        impacted_routes = impacted_routes[:max_routes]
+        impacted_actions = impacted_actions[:40]
     for records in (impacted_routes, impacted_actions):
         for rec in records:
             hops = sorted(via_rpcs.get((rec["file"], rec["route"]), ()))
@@ -7428,6 +7490,7 @@ def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
         "impacted_files_1hop": sorted(importers_1)[:80],
         "impacted_files_2hop": sorted(importers_2)[:80],
         "impacted_routes": impacted_routes,
+        "impacted_routes_truncated": routes_truncated,
         "via_rpc_api_routes": via_rpc_routes,
         "impacted_ui_callers": sorted({
             uc
@@ -7466,9 +7529,10 @@ def _query_diff_impact(graph: dict, changed_files: list[str]) -> dict:
         },
         "risk_flags": sorted(risk_flags),
         "governing_docs": sorted(docs_set)[:20],
-        "affected_tests": tests_sorted[:60],
+        "affected_tests": tests_sorted[:max_tests],
+        "affected_tests_truncated": max_tests is not None and len(tests_sorted) > max_tests,
         "affected_test_count": len(tests_sorted),
-        "hz_test_command": _suggest_hz_test_command(tests_sorted, graph.get("stacks", [])),
+        "hz_test_command": _suggest_hz_test_command(tests_sorted, graph.get("stacks", []), root_res),
     }
 
 
@@ -7750,6 +7814,7 @@ def _build_brief(
     *,
     diff_files: list[str] | None = None,
     max_tokens: int = 1500,
+    root_res: Path | None = None,
 ) -> tuple[dict, str]:
     """Build a compact, token-budgeted agent orientation packet."""
     stats = graph.get("stats", {})
@@ -7784,7 +7849,7 @@ def _build_brief(
         lines.append(f"- **Top hubs:** {hub_s}")
 
     if diff_files is not None:
-        di = _query_diff_impact(graph, diff_files)
+        di = _query_diff_impact(graph, diff_files, root_res=root_res)
         payload["diff_impact"] = di
         lines.append(f"\n## Diff Impact ({di['changed_count']} changed)")
         if di["risk_flags"]:
@@ -7849,76 +7914,152 @@ PROTECTED_LABEL_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def _group_tests_by_runner(tests: list[str], stacks: list[str]) -> tuple[dict[str, list[str]], str | None]:
-    """Group deduplicated test files by runner and build a ready-to-run Hetzner `hz` command."""
-    vitest_t: list[str] = []
-    playwright_t: list[str] = []
-    node_t: list[str] = []
-    go_t: list[str] = []
-    py_t: list[str] = []
-    rust_t: list[str] = []
-    swift_t: list[str] = []
-    has_vitest_stack = any(s in stacks for s in ("nextjs-supabase", "nextjs-turso", "nextjs"))
-    for t in sorted(set(tests)):
-        tl = t.lower()
-        if t.endswith("_test.go"):
-            go_t.append(t)
-        elif t.endswith(".py"):
-            py_t.append(t)
-        elif t.endswith(".rs"):
-            rust_t.append(t)
-        elif t.endswith(".swift"):
-            swift_t.append(t)
-        elif t.startswith(("e2e/", "tests/e2e/")) or ".e2e." in tl or (tl.endswith(".spec.ts") and "/e2e/" in f"/{tl}"):
-            playwright_t.append(t)
-        elif t.endswith((".test.mjs", ".test.cjs")) and not has_vitest_stack:
-            node_t.append(t)
-        elif t.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")):
-            if has_vitest_stack or t.endswith((".ts", ".tsx")):
-                vitest_t.append(t)
-            else:
-                node_t.append(t)
-    by_runner: dict[str, list[str]] = {}
-    if vitest_t:
-        by_runner["vitest"] = vitest_t
-    if node_t:
-        by_runner["node_test"] = node_t
-    if go_t:
-        by_runner["go_test"] = go_t
-    if py_t:
-        by_runner["unittest"] = py_t
-    if rust_t:
-        by_runner["cargo_test"] = rust_t
-    if swift_t:
-        by_runner["swift_test"] = swift_t
-    if playwright_t:
-        by_runner["playwright"] = playwright_t
+def _has_local_test_config(root_res: Path, parent: Path) -> bool:
+    """Only regular runner configs make an otherwise passive package a test root."""
+    dfd = _open_dir_fd_no_symlink(root_res / parent)
+    if dfd is None:
+        return False
+    try:
+        for name in os.listdir(dfd):
+            if name.startswith(("vitest.config.", "playwright.config.")):
+                _, err = _check_contained_path(root_res, (parent / name).as_posix(), require_regular=True)
+                if not err:
+                    return True
+    except OSError:
+        return False
+    finally:
+        os.close(dfd)
+    return False
 
-    cmds: list[str] = []
-    if vitest_t:
-        cmds.append("npx vitest run " + " ".join(shlex.quote(x) for x in vitest_t[:16]))
-    if node_t:
-        cmds.append("node --test " + " ".join(shlex.quote(x) for x in node_t[:16]))
-    if go_t:
-        pkgs = sorted({("." if Path(x).parent.as_posix() == "." else f"./{Path(x).parent.as_posix()}") for x in go_t})[:10]
-        cmds.append("go test " + " ".join(shlex.quote(p) for p in pkgs))
-    if py_t:
-        py_direct: list[str] = []
-        py_disc: list[tuple[str, str]] = []
-        for pt in py_t[:16]:
-            parent_p = Path(pt).parent.as_posix()
-            if "-" in parent_p:
-                py_disc.append((parent_p, Path(pt).name))
+
+def _imports_node_test(root_res: Path | None, rel: str) -> bool:
+    if root_res is None:
+        return False
+    prefix, _ = _safe_read_text_rel(root_res, rel, prefix_bytes=8192, allow_edge_whitespace=True)
+    if not prefix or "node:test" not in prefix:
+        return False
+    return bool(re.search(
+        r"""\b(?:from\s*|import\s*(?:\(\s*)?|require\s*\(\s*)['"]node:test['"]""",
+        _strip_ts_comments_preserve_strings(prefix),
+    ))
+
+
+def _group_tests_by_runner(
+    tests: list[str], stacks: list[str], root_res: Path | None = None
+) -> tuple[dict[str, list[str]], str | None]:
+    """Keep repo-relative paths in JSON and run each group from its own module root."""
+    groups: dict[str, dict[Path, list[str]]] = collections.defaultdict(lambda: collections.defaultdict(list))
+    manifest_cache: dict[str, str | None] = {}
+
+    def _nearest_manifest(test: Path, name: str) -> tuple[Path, str]:
+        if root_res is not None:
+            for parent in test.parents:
+                if parent == Path("."):
+                    break
+                rel = (parent / name).as_posix()
+                if rel not in manifest_cache:
+                    if name == "go.mod":
+                        _, err = _check_contained_path(root_res, rel, require_regular=True)
+                        manifest_cache[rel] = None if err else ""
+                    else:
+                        pkg = _safe_read_json_rel(root_res, rel)
+                        script = None
+                        if isinstance(pkg, dict):
+                            scripts = pkg.get("scripts")
+                            value = scripts.get("test") if isinstance(scripts, dict) else None
+                            if isinstance(value, str) and value.strip():
+                                script = value.strip()
+                            elif _has_local_test_config(root_res, parent):
+                                script = ""
+                        manifest_cache[rel] = script
+                script = manifest_cache[rel]
+                if script is not None:
+                    return parent, script
+        return Path("."), ""
+
+    for t in sorted(set(tests)):
+        if _match_cleanroom(t):
+            _refuse("test path matched clean-room token")
+        path = Path(t)
+        if path.is_absolute() or ".." in path.parts:
+            _refuse("invalid repo-relative test path")
+        cwd = Path(".")
+        if t.endswith("_test.go"):
+            cwd, _ = _nearest_manifest(path, "go.mod")
+            runner = "go_test"
+        elif t.endswith(".py"):
+            runner = "unittest"
+        elif t.endswith(".rs"):
+            runner = "cargo_test"
+        elif t.endswith(".swift"):
+            runner = "swift_test"
+        elif t.endswith((".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")):
+            cwd, script = _nearest_manifest(path, "package.json")
+            e2e = "/e2e/" in f"/{t.lower()}" or ".e2e." in t.lower()
+            node_script = bool(re.match(r"^node\s+--test(?:\s|$)", script))
+            custom = bool(script and not node_script and not re.search(r"\bvitest\b", script))
+            # A custom workspace script may build prerequisites even for node:test files.
+            imports_node = (e2e or not custom) and _imports_node_test(root_res, t)
+            if e2e and not imports_node:
+                runner = "playwright"
+            elif custom:
+                runner = "npm_test"
+            elif imports_node or node_script:
+                runner = "node_test"
             else:
-                py_direct.append(pt)
-        if py_direct:
-            cmds.append("python3 -m unittest " + " ".join(shlex.quote(x) for x in py_direct))
-        for pdir, pname in py_disc[:6]:
-            cmds.append(f"python3 -m unittest discover -s {shlex.quote(pdir)} -p {shlex.quote(pname)}")
-    if rust_t:
-        cmds.append("cargo test")
-    if not cmds and playwright_t:
-        cmds.append("npx playwright test " + " ".join(shlex.quote(x) for x in playwright_t[:8]))
+                runner = "vitest"
+        else:
+            continue
+        groups[runner][cwd].append(t)
+
+    def _arg(path: Path) -> str:
+        s = path.as_posix()
+        return "./" + s if s.startswith("-") else s
+
+    by_runner = {
+        runner: sorted(t for paths in workspaces.values() for t in paths)
+        for runner, workspaces in groups.items()
+    }
+    # Limit the command across workspaces, never the JSON groups. Swift stays JSON-only on Linux.
+    cmds: list[str] = []
+    for runner in ("vitest", "node_test", "npm_test", "go_test", "unittest", "cargo_test", "playwright"):
+        if runner not in groups or (runner == "playwright" and cmds):
+            continue
+        remaining = {"go_test": 10, "playwright": 8}.get(runner, 16)
+        for cwd, paths in sorted(groups[runner].items()):
+            if not remaining:
+                break
+            if runner in ("vitest", "node_test", "unittest", "playwright"):
+                rels = [_arg(Path(t).relative_to(cwd)) for t in paths[:remaining]]
+                remaining -= len(rels)
+            if runner == "vitest":
+                cmd = shlex.join(["npx", "vitest", "run", *rels])
+            elif runner == "node_test":
+                cmd = shlex.join(["node", "--test", *rels])
+            elif runner == "npm_test":
+                cmd = "npm test"
+            elif runner == "go_test":
+                packages = sorted({Path(t).relative_to(cwd).parent.as_posix() for t in paths})[:remaining]
+                remaining -= len(packages)
+                cmd = shlex.join(["go", "test", *("." if p == "." else "./" + p for p in packages)])
+            elif runner == "unittest":
+                direct = []
+                for t in rels:
+                    parent = _arg(Path(t).parent)
+                    if "-" in parent:
+                        cmds.append(shlex.join(["python3", "-m", "unittest", "discover", "-s", parent, "-p=" + Path(t).name]))
+                    else:
+                        direct.append(t)
+                if not direct:
+                    continue
+                cmd = shlex.join(["python3", "-m", "unittest", *direct])
+            elif runner == "cargo_test":
+                cmd = "cargo test"
+            else:
+                cmd = shlex.join(["npx", "playwright", "test", *rels])
+            if cwd != Path("."):
+                cmd = f"(cd {shlex.quote(_arg(cwd))} && {cmd})"
+            cmds.append(cmd)
     hz_cmd = f"hz --time 2m {shlex.quote(' && '.join(cmds))}" if cmds else None
     return by_runner, hz_cmd
 
@@ -7928,15 +8069,14 @@ def _query_tests_for(
     *,
     targets: list[str] | None = None,
     diff_files: list[str] | None = None,
+    root_res: Path | None = None,
 ) -> dict:
     """Compute deduplicated 1-2 hop affected tests + runner-grouped `hz` command for a diff or target list."""
     tests_set: set[str] = set()
     sources: list[str] = []
-    min_count = 0
     if diff_files is not None:
-        di = _query_diff_impact(graph, diff_files)
+        di = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None, root_res=root_res)
         tests_set.update(di.get("affected_tests") or [])
-        min_count = max(min_count, int(di.get("affected_test_count") or 0))
         sources.extend(diff_files[:40])
     for t in (targets or [])[:25]:
         sl = _query_slice(graph, t, hops=2)
@@ -7945,7 +8085,7 @@ def _query_tests_for(
         tests_set.update(br.get("tests") or [])
         sources.append(t)
     tests_sorted = sorted(tests_set)
-    by_runner, hz_cmd = _group_tests_by_runner(tests_sorted, graph.get("stacks") or [])
+    by_runner, hz_cmd = _group_tests_by_runner(tests_sorted, graph.get("stacks") or [], root_res)
     return {
         "ok": True,
         "incomplete": bool(graph.get("incomplete")),
@@ -7953,7 +8093,7 @@ def _query_tests_for(
         "tool_version": graph.get("tool_version", VERSION),
         "target_count": len(sources),
         "targets": sources[:40],
-        "affected_test_count": max(len(tests_sorted), min_count),
+        "affected_test_count": len(tests_sorted),
         "affected_tests": tests_sorted,
         "by_runner": by_runner,
         "hz_command": hz_cmd,
@@ -8018,6 +8158,7 @@ def _build_pack(
     *,
     diff_files: list[str] | None = None,
     budget_tokens: int = 4000,
+    root_res: Path | None = None,
 ) -> tuple[dict, str]:
     """Build a single deterministic, token-budgeted context packet with protected labels & full top-to-bottom lineage."""
     nodes_g = graph.get("nodes") or {}
@@ -8088,14 +8229,12 @@ def _build_pack(
                     _absorb_rpc(rk_d)
 
     di_out: dict | None = None
-    min_test_count = 0
     if diff_files is not None:
-        di_out = _query_diff_impact(graph, diff_files)
+        di_out = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None, root_res=root_res)
         all_paths.update(diff_files)
         all_risk_flags.update(di_out.get("risk_flags") or [])
         all_docs.update(di_out.get("governing_docs") or [])
         all_tests.update(di_out.get("affected_tests") or [])
-        min_test_count = max(min_test_count, int(di_out.get("affected_test_count") or 0))
         all_ui.update(di_out.get("impacted_ui_callers") or [])
         for cc in di_out.get("impacted_cron_callers") or []:
             all_crons[(str(cc.get("path", "")), str(cc.get("source", "")), str(cc.get("schedule", "")))] = cc
@@ -8170,8 +8309,8 @@ def _build_pack(
     protected_labels = _classify_protected_labels(
         sorted(all_paths), all_routes, all_tables, all_rpcs, sorted(all_risk_flags)
     )
-    by_runner, hz_cmd = _group_tests_by_runner(sorted(all_tests), graph.get("stacks") or [])
-    total_tests_cnt = max(len(all_tests), min_test_count)
+    by_runner, hz_cmd = _group_tests_by_runner(sorted(all_tests), graph.get("stacks") or [], root_res)
+    total_tests_cnt = len(all_tests)
     payload: dict = {
         "ok": True,
         "incomplete": bool(graph.get("incomplete")),
@@ -8405,8 +8544,8 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
     }
 
 
-def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 * 1024) -> tuple[dict | None, str | None]:
-    """Read an external JSON file strictly refusing symlinks, clean-room paths, FIFOs, and oversized files."""
+def _safe_read_external_bytes(path: Path, label: str, max_bytes: int | None = None) -> tuple[bytes | None, str | None]:
+    """Read an external regular file without following symlinks in any component."""
     raw_str = str(path)
     _check_path_cleanroom(raw_str, label)
     if ".." in path.parts:
@@ -8415,10 +8554,6 @@ def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 
     if not anchored.name or anchored.name in (".", ".."):
         return None, f"invalid {label} path: {raw_str}"
     if os.path.lexists(anchored) and anchored.is_symlink():
-        try:
-            _check_path_cleanroom(str(anchored.resolve()), f"{label}_symlink_resolved")
-        except OSError:
-            pass
         return None, f"refusing symlink in {label}: {anchored}"
     pfd = _open_dir_fd_no_symlink(anchored.parent, create=False)
     if pfd is None:
@@ -8437,22 +8572,32 @@ def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None, f"{label} must be a regular file"
-        if st.st_size > max_bytes:
+        if max_bytes is not None and st.st_size > max_bytes:
             return None, f"{label} exceeds {max_bytes} byte cap"
         with os.fdopen(fd, "rb") as fh:
             fd = -1
-            raw = fh.read(max_bytes + 1)
-        if len(raw) > max_bytes:
+            raw = fh.read(max_bytes + 1 if max_bytes is not None else -1)
+        if max_bytes is not None and len(raw) > max_bytes:
             return None, f"{label} exceeded read cap"
+        return raw, None
+    except OSError as exc:
+        return None, f"{label} read error: {exc}"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 * 1024) -> tuple[dict | None, str | None]:
+    raw, err = _safe_read_external_bytes(path, label, max_bytes)
+    if raw is None:
+        return None, err
+    try:
         parsed = json.loads(raw.decode("utf-8"))
         if not isinstance(parsed, dict):
             return None, f"{label} must be a JSON object"
         return parsed, None
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         return None, f"{label} read/parse error: {exc}"
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def _load_all_hydrated_graphs() -> dict[str, tuple[str, dict]]:
@@ -9669,12 +9814,16 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--output", default=None, help="Write unified repo-graph.json to path")
     if cmd in ("slice", "blast-radius"):
         ap.add_argument("--strict-exit", action="store_true", help="Exit 1 when target is not found (ok=False)")
+    if cmd in ("diff-impact", "tests-for", "pack"):
+        files = ap.add_mutually_exclusive_group()
+        files.add_argument("--files", default=None, help="Comma-separated explicit repo-relative files")
+        files.add_argument("--files-from", metavar="PATH", help="NUL- or newline-delimited repo-relative paths (- for stdin)")
+        ap.add_argument("--no-worktree-status", action="store_true", help="Skip git status and status-dependent graph caches")
     if cmd == "slice":
         ap.add_argument("--hops", type=int, choices=(1, 2), default=1)
     elif cmd == "diff-impact":
         ap.add_argument("--base", default="origin/main", help="Git base ref (default: origin/main)")
         ap.add_argument("--staged", action="store_true", help="Inspect only staged git diff")
-        ap.add_argument("--files", default=None, help="Comma-separated explicit repo-relative files")
         ap.add_argument("--markdown", action="store_true", help="Render compact Markdown table (suitable for PR summaries)")
         ap.add_argument("--step-summary", nargs="?", const="__ENV__", default=None, help="Append Markdown summary to $GITHUB_STEP_SUMMARY or explicit path")
     elif cmd == "brief":
@@ -9685,13 +9834,11 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     elif cmd == "tests-for":
         ap.add_argument("--base", default="origin/main", help="Git base ref (default: origin/main)")
         ap.add_argument("--staged", action="store_true", help="Inspect only staged git diff")
-        ap.add_argument("--files", default=None, help="Comma-separated explicit repo-relative files")
         ap.add_argument("--cmd", action="store_true", help="Print only the runnable Hetzner hz verify command")
     elif cmd == "pack":
         ap.add_argument("--diff", action="store_true", help="Include git diff-impact lineage")
         ap.add_argument("--base", default="origin/main")
         ap.add_argument("--staged", action="store_true")
-        ap.add_argument("--files", default=None, help="Comma-separated explicit repo-relative files")
         ap.add_argument("--budget", type=int, default=4000, help="Token budget for packed Markdown (default: 4000)")
     elif cmd == "risk-rank":
         ap.add_argument("--top", type=int, default=20, help="Number of highest-risk files to return (default: 20)")
@@ -9713,6 +9860,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         _check_path_cleanroom(args.base, "base")
     if cmd in ("diff-impact", "tests-for", "pack") and getattr(args, "files", None):
         _check_path_cleanroom(args.files, "files")
+    if getattr(args, "files_from", None) not in (None, "-"):
+        _check_path_cleanroom(args.files_from, "files_from")
     if cmd == "diff-impact" and getattr(args, "step_summary", None) is not None:
         raw_ss = os.environ.get("GITHUB_STEP_SUMMARY", "").strip() if args.step_summary == "__ENV__" else str(args.step_summary)
         if raw_ss:
@@ -9747,22 +9896,44 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
                 print(f"  {code}  {meaning}")
         return 0
 
-    use_staged_snap = (
-        (cmd == "diff-impact" and bool(args.staged) and not args.files)
-        or (cmd == "brief" and bool(args.diff) and bool(args.staged))
-        or (cmd == "tests-for" and bool(args.staged) and not args.files)
-        or (cmd == "pack" and bool(args.diff) and bool(args.staged) and not args.files)
-    )
-    if use_staged_snap:
-        snap_g, snap_err = _build_staged_snapshot_graph(root_res)
-        if snap_err or snap_g is None:
-            sys.stderr.write(f"fleet-repo-map {cmd}: {snap_err}\n")
+    include_status = not getattr(args, "no_worktree_status", False)
+    diff_files: list[str] | None = None
+    if getattr(args, "files_from", None) is not None:
+        diff_files = _read_changed_files(root_res, args.files_from)
+    elif getattr(args, "files", None):
+        diff_files = [_checked_changed_path(root_res, x.strip(), "--files") for x in args.files.split(",") if x.strip()]
+    elif (
+        cmd == "diff-impact"
+        or (cmd in ("brief", "pack") and args.diff)
+        or (cmd == "tests-for" and (args.staged or not args.targets))
+    ):
+        diff_files, gerr = _git_changed_files(
+            root_res, base_ref=args.base, staged=args.staged, include_worktree_status=include_status
+        )
+        if gerr:
+            sys.stderr.write(f"fleet-repo-map {cmd}: {gerr}\n")
             return 3
-        graph, cache_hit = snap_g, False
-    else:
-        use_live = (bool(args.live) or cmd in ("slice", "blast-radius", "diff-impact", "brief", "overlay", "health", "tests-for", "pack", "risk-rank")) and not bool(args.no_cache)
-        graph, cache_hit = build_repo_graph(root_res, no_cache=bool(args.no_cache), use_live_cache=use_live)
+        if args.staged:
+            # Runner selection must inspect the same index snapshot as the graph.
+            with tempfile.TemporaryDirectory(prefix="frm-staged-") as td:
+                snap_dir = Path(td).resolve()
+                snap_g, snap_err = _build_staged_snapshot_graph(root_res, snap_dir)
+                if snap_err or snap_g is None:
+                    sys.stderr.write(f"fleet-repo-map {cmd}: {snap_err}\n")
+                    return 3
+                return _run_graph_query(cmd, args, snap_dir, snap_g, False, diff_files)
 
+    # Fingerprinting and CI hydration both require checking the dirty worktree.
+    use_live = include_status and not args.no_cache and (
+        args.live or cmd in ("slice", "blast-radius", "diff-impact", "brief", "overlay", "health", "tests-for", "pack", "risk-rank")
+    )
+    graph, cache_hit = build_repo_graph(root_res, no_cache=args.no_cache, use_live_cache=use_live)
+    return _run_graph_query(cmd, args, root_res, graph, cache_hit, diff_files)
+
+
+def _run_graph_query(
+    cmd: str, args: argparse.Namespace, root_res: Path, graph: dict, cache_hit: bool, diff_files: list[str] | None
+) -> int:
     if cmd == "graph":
         text = json.dumps(graph, separators=(",", ":"), sort_keys=True) + "\n"
         if args.output:
@@ -9825,15 +9996,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         return 1 if (args.strict_exit and not res["ok"]) else 0
 
     if cmd == "diff-impact":
-        if args.files:
-            cfiles = [x.strip() for x in args.files.split(",") if x.strip()]
-            gerr = None
-        else:
-            cfiles, gerr = _git_changed_files(root_res, base_ref=args.base, staged=bool(args.staged))
-        if gerr:
-            sys.stderr.write(f"fleet-repo-map diff-impact: {gerr}\n")
-            return 3
-        res = _query_diff_impact(graph, cfiles)
+        res = _query_diff_impact(graph, diff_files or [], root_res=root_res)
         res["cache_hit"] = cache_hit
         md_summary = _render_diff_impact_markdown(res) if (args.markdown or args.step_summary is not None) else ""
         if args.step_summary is not None:
@@ -9863,13 +10026,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         return 0
 
     if cmd == "brief":
-        df_list: list[str] | None = None
-        if args.diff:
-            df_list, gerr = _git_changed_files(root_res, base_ref=args.base, staged=bool(args.staged))
-            if gerr:
-                sys.stderr.write(f"fleet-repo-map brief: {gerr}\n")
-                return 3
-        payload, md = _build_brief(graph, list(args.targets or []), diff_files=df_list, max_tokens=max(200, args.max_tokens))
+        payload, md = _build_brief(graph, args.targets, diff_files=diff_files, max_tokens=max(200, args.max_tokens), root_res=root_res)
         payload["cache_hit"] = cache_hit
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
@@ -9878,16 +10035,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         return 0
 
     if cmd == "tests-for":
-        tf_targets = list(args.targets or [])
-        tf_diff: list[str] | None = None
-        if args.files:
-            tf_diff = [x.strip() for x in args.files.split(",") if x.strip()]
-        elif args.staged or not tf_targets:
-            tf_diff, gerr = _git_changed_files(root_res, base_ref=args.base, staged=bool(args.staged))
-            if gerr:
-                sys.stderr.write(f"fleet-repo-map tests-for: {gerr}\n")
-                return 3
-        res = _query_tests_for(graph, targets=tf_targets, diff_files=tf_diff)
+        res = _query_tests_for(graph, targets=args.targets, diff_files=diff_files, root_res=root_res)
         res["cache_hit"] = cache_hit
         if args.cmd:
             if res.get("hz_command"):
@@ -9903,16 +10051,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         return 0
 
     if cmd == "pack":
-        pk_targets = list(args.targets or [])
-        pk_diff: list[str] | None = None
-        if args.files:
-            pk_diff = [x.strip() for x in args.files.split(",") if x.strip()]
-        elif args.diff:
-            pk_diff, gerr = _git_changed_files(root_res, base_ref=args.base, staged=bool(args.staged))
-            if gerr:
-                sys.stderr.write(f"fleet-repo-map pack: {gerr}\n")
-                return 3
-        payload, md = _build_pack(graph, pk_targets, diff_files=pk_diff, budget_tokens=max(200, args.budget))
+        payload, md = _build_pack(graph, args.targets, diff_files=diff_files, budget_tokens=max(200, args.budget), root_res=root_res)
         payload["cache_hit"] = cache_hit
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
@@ -10029,7 +10168,7 @@ def _split_subcommand_argv(raw_argv: list[str]) -> tuple[str | None, list[str]]:
     """Recognize subcommands even when preceded by global flags like --root <dir>."""
     val_flags = {
         "--root", "--target", "--mode", "--max-lines", "--output", "--hops",
-        "--base", "--files", "--max-tokens", "--repo", "--sha", "--artifact",
+        "--base", "--files", "--files-from", "--max-tokens", "--repo", "--sha", "--artifact",
         "--topology", "--markdown-out", "--telemetry", "--min-window-days", "--safelist",
         "--budget", "--top",
     }
