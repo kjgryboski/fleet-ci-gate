@@ -4,7 +4,7 @@
 # `slice` and `blast-radius` Subcommands.
 # ===========================================================================
 GRAPH_SCHEMA_VERSION = 1
-LIVE_CACHE_VERSION = 9
+LIVE_CACHE_VERSION = 10
 
 def _safe_int_env(key: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(key, "").strip()
@@ -711,13 +711,25 @@ def _ci_cache_filename(repo_name: str, head_sha: str) -> str | None:
     return f"{rn}-{head_sha[:12].lower()}.json.gz"
 
 
+def _check_external_nodes(graph: dict) -> None:
+    """CI, live and delta graphs all cross the same decoded-data boundary."""
+    nodes = graph.get("nodes")
+    facts = graph.get("analysis")
+    _check_cleanroom_strings(graph.get("repo"), "repository")
+    if isinstance(nodes, dict):
+        _check_cleanroom_strings(nodes.get("external_http_calls"), "external calls")
+    if isinstance(facts, dict):
+        _check_cleanroom_strings(facts.get("supabase_clients"), "Supabase clients")
+
+
 def _tool_version_compatible(
     graph_ver: object,
     cur_ver: str = VERSION,
     *,
     allow_prev_minor: bool = False,
+    allow_same_schema_older_minor: bool = False,
 ) -> bool:
-    """Allow patch-compatible CI graphs within the same major.minor series (or previous minor for cross-repo fleet-graph)."""
+    """Keep local hydration patch-compatible. Fleet inventory can span a rollout."""
     if not isinstance(graph_ver, str) or graph_ver != graph_ver.strip():
         return False
     g_parts = graph_ver.split(".")
@@ -726,9 +738,11 @@ def _tool_version_compatible(
         return graph_ver == cur_ver
     if not all(p.isascii() and p.isdigit() for p in g_parts) or not all(p.isascii() and p.isdigit() for p in c_parts):
         return False
-    if g_parts[0] != c_parts[0]:
+    if g_parts[0] != c_parts[0] or len(g_parts[1]) > 9 or len(c_parts[1]) > 9:
         return False
     gm, cm = int(g_parts[1]), int(c_parts[1])
+    if allow_same_schema_older_minor and g_parts[0] == "2":
+        return 3 <= gm <= cm
     if allow_prev_minor:
         return gm == cm or (cm > 0 and gm == cm - 1)
     return gm == cm
@@ -887,6 +901,10 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
             except OSError:
                 pass
             payload = data.get("payload")
+            if kind == "graph" and isinstance(payload, dict):
+                record = payload.get("_ci_delta", payload)
+                if isinstance(record, dict):
+                    _check_external_nodes(record)
             if kind == "graph" and isinstance(payload, dict) and "_ci_delta" in payload:
                 _load_section("_50_overlay_inc")
                 return _replay_cached_overlay(payload)
@@ -1051,6 +1069,7 @@ def _validate_ci_graph_obj(
     expected_sha_prefix: str | None = None,
     *,
     allow_prev_minor: bool = False,
+    allow_same_schema_older_minor: bool = False,
 ) -> str | None:
     """Unified strict validator for hydrated CI repo-graph objects across download, load, and fleet-graph.
 
@@ -1058,9 +1077,13 @@ def _validate_ci_graph_obj(
     """
     if not isinstance(obj, dict):
         return None
+    _check_external_nodes(obj)
     if (
-        obj.get("schema_version") != GRAPH_SCHEMA_VERSION
-        or not _tool_version_compatible(obj.get("tool_version"), VERSION, allow_prev_minor=allow_prev_minor)
+        type(obj.get("schema_version")) is not int or obj["schema_version"] != GRAPH_SCHEMA_VERSION
+        or not _tool_version_compatible(
+            obj.get("tool_version"), VERSION, allow_prev_minor=allow_prev_minor,
+            allow_same_schema_older_minor=allow_same_schema_older_minor and obj["schema_version"] == 1,
+        )
         or obj.get("incomplete") is not False
         or obj.get("sparse") is not None
         or obj.get("repo") != expected_repo

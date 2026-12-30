@@ -11,7 +11,7 @@ class SurfaceTests(RepoCase):
         self.commit()
         graph, _ = maps.build_repo_graph(self.root, no_cache=True)
         self.assertFalse(graph["incomplete"], graph["errors"])
-        self.assertEqual((graph["schema_version"], graph["tool_version"]), (1, "2.7.0"))
+        self.assertEqual((graph["schema_version"], graph["tool_version"]), (1, "2.8.0"))
         return graph, {r["route"]: r for r in graph["nodes"]["routes"]}
 
     def test_monorepo_tables_and_drizzle_symbol_lineage(self):

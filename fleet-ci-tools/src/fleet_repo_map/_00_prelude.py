@@ -43,28 +43,24 @@ def _refuse(reason: str) -> None:
     raise SystemExit(2)
 
 
-def _guard_raw_roots(argv: list[str]) -> None:
-    """Reject explicit blocked roots before importing the rest of the CLI."""
-    for i, arg in enumerate(argv):
-        if arg == "--":
-            break
-        flag, sep, value = arg.partition("=")
-        if flag not in ("--root", "--provider-root", "--allowlist", "--topology", "--files-from"):
-            continue
-        if not sep and i + 1 < len(argv):
-            raw = argv[i + 1]
-        elif sep:
-            raw = value
-        else:
-            continue
-        hit = _match_cleanroom(raw)
-        if hit:
-            _refuse(f"raw_root matched {hit!r}")
+def _check_cleanroom_strings(value: object, label: str) -> None:
+    """Check decoded input, including object keys and strings nested in arrays."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if _match_cleanroom(item):
+                _refuse(f"{label} matched a clean-room token")
+        elif isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            pending.extend(item)
 
 
 if __name__ == "__main__":
     # Resolved paths, environment and Git metadata are checked by check_cleanroom.
-    _guard_raw_roots(sys.argv[1:])
+    _check_cleanroom_strings(sys.argv[1:], "argument")
 
 
 import argparse
@@ -81,7 +77,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-TOOL_VERSION = "2.7.0"
+TOOL_VERSION = "2.8.0"
 VERSION = TOOL_VERSION
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -130,6 +126,23 @@ HTTP_METHODS_LOWER = ("get", "post", "put", "patch", "delete", "head", "options"
 WORKSPACE_ROOTS = ("apps/", "web/", "packages/", "libs/")
 HTTP_ROUTE_KINDS = frozenset({"api-route", "pages-api-route", "http-route"})
 SURFACE_ROUTE_KINDS = HTTP_ROUTE_KINDS | frozenset({"mcp-tool"})
+# Exact authorities only. Several services share a machine with unrelated apps.
+# An empty host list admits only explicitly named configuration variables.
+FLEET_SERVICE_REGISTRY = {
+    "propvault": {"hosts": ("propvault.co", "www.propvault.co"), "env_prefixes": ("PROPVAULT",)},
+    "vaultdash": {"hosts": (), "env_prefixes": ("VAULTDASH",)},
+    "kj-brain": {"hosts": (), "env_prefixes": ("KJ_BRAIN",)},
+    "ops-steward": {"hosts": ("ops-steward-ai-capacity-live.vercel.app",), "env_prefixes": ("OPS_STEWARD",)},
+    "grandma-tv": {"hosts": ("macbook-pro-3.tail51371a.ts.net",),
+                   "env_prefixes": ("GRANDMA_TV",), "mount_prefix": "/gtv"},
+    "flywheel-facility": {
+        "hosts": ("flywheel-vm-metal.tail51371a.ts.net", "agent-flywheel-windows.tail51371a.ts.net:8445"),
+        "env_prefixes": ("FACILITY",), "mount_prefix": "/facility-api",
+    },
+    "komplex": {"hosts": (), "env_prefixes": ("KOMPLEX",), "external_target": True},
+}
+EXTERNAL_CALL_LIMIT = 200
+_check_cleanroom_strings(FLEET_SERVICE_REGISTRY, "fleet service registry")
 SQLITE_DB_PREFIX = r"^(?:(?:web|apps|packages|facility|services)/[^/]+/)?(?:src/)?"
 SQLITE_SCHEMA_RE = re.compile(SQLITE_DB_PREFIX + r"db/(?:.*/)?[^/]*schema[^/]*\.tsx?$", re.I)
 SQLITE_MIGRATION_RE = re.compile(SQLITE_DB_PREFIX + r"(?:db|drizzle)/.*\.sql$", re.I)
@@ -157,7 +170,7 @@ def _ensure_cold_modules(*, incremental: bool = False) -> None:
     _load_section("_00_source")
     if incremental:
         # The overlay requests the other extractors only when their inputs change.
-        required = ("_30_code_graph", "_40_sql_routes", "_40_nodes", "_50_overlay_inc")
+        required = ("_30_code_graph", "_30_external", "_40_sql_routes", "_40_nodes", "_50_overlay_inc")
     else:
         required = tuple(k for k in _EMBEDDED if k.startswith(("_10_", "_30_", "_40_", "_50_")))
     for name in required:

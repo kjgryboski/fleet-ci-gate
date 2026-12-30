@@ -2,10 +2,15 @@
   "contracts": {
     "ci_gate_consumers": {},
     "design_catalogs": {},
+    "external_webhooks": [],
+    "http_contracts": [],
+    "mobile_contracts": [],
     "openapi_providers": {},
     "shared_packages": {},
     "topology_pins": {},
-    "workflow_inventory": {}
+    "unverified_or_external_http": [],
+    "workflow_inventory": {},
+    "xrepo_supabase": []
   },
   "ok": true,
   "repo_count": 1,

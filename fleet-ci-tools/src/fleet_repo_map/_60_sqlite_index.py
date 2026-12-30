@@ -109,12 +109,17 @@ def _populate_index(db, key: str, fp: str, graph: dict, live_stamp: str) -> None
     # Keep the query header small. Unbounded file, route and object maps live in
     # individually addressable rows. Neither source bodies nor overlay facts are copied.
     header = {k: v for k, v in graph.items() if k not in ("nodes", "analysis")}
+    # This projection is capped at 200 calls. Keep it alongside the query
+    # header so it round-trips without reading file rows or parser facts.
+    calls = nodes.get("external_http_calls", [])
+    _check_cleanroom_strings(calls, "indexed external calls")
     meta = {
         "schema_version": str(SQLITE_IDX_SCHEMA_VERSION), "tool_version": VERSION,
         "cache_version": str(LIVE_CACHE_VERSION), "key": key, "fingerprint": fp,
         "ci_sha": graph.get("hydrated_sha", ""), "live_stamp": live_stamp,
         "has_views": "1" if nodes.get("sql_views") else "0",
         "graph_json": _index_json(header),
+        "external_http_calls_json": _index_json(calls),
         "health_json": _index_json(_compute_repo_health(graph)),
         "risk_rank_top200_json": _index_json(_compute_risk_rank(graph, top_n=200)),
     }
@@ -333,6 +338,11 @@ def _indexed_graph(db, key: str, fp: str, cmd: str, head_sha: str | None, live_s
     if meta["has_views"] == "1":
         graph["nodes"]["sql_views"] = _IndexedRecords(db, "sql_views")
     graph["nodes"]["routes"] = _IndexedRoutes(db)
+    calls = json.loads(meta["external_http_calls_json"])
+    _check_cleanroom_strings(calls, "indexed external calls")
+    if not isinstance(calls, list) or len(calls) > EXTERNAL_CALL_LIMIT or not all(isinstance(c, dict) for c in calls):
+        raise ValueError("invalid external calls")
+    graph["nodes"]["external_http_calls"] = calls
     return graph
 
 

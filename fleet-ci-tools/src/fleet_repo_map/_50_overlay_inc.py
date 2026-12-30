@@ -524,8 +524,26 @@ def _apply_incremental_overlay(
         if reparse is None:
             return False
         facts = graph["analysis"]
+        # A capped base cannot tell us which previously hidden call to promote
+        # after a deletion or rename. Take the complete projection in that case.
+        external = graph["nodes"]["external_http_calls"]
+        if len(external) >= EXTERNAL_CALL_LIMIT and any(
+            p.endswith(_EXTERNAL_SOURCE_EXTS) for p in reparse | deleted
+        ):
+            return False
         prior = graph["nodes"]["files"] if stats["ts_parser"] == "typescript-ast" and not added and not deleted else None
         cg = _extract_code_graph(root, files, files, only=reparse, previous=facts, prior_nodes=prior)
+        # A factory can gain, lose or change its remote database. Re-resolve
+        # direct readers even though their own source has not changed.
+        importers = set()
+        for path in reparse:
+            if facts["supabase_clients"].get(path) != cg["supabase_clients"].get(path):
+                importers.update(graph["nodes"]["files"].get(path, {}).get("imported_by", ()))
+        if importers - reparse - deleted:
+            reparse.update(importers - deleted)
+            if len(reparse) > INCREMENTAL_MAX_DIRTY or not reparse <= files:
+                return False
+            cg = _extract_code_graph(root, files, files, only=reparse, previous=facts, prior_nodes=prior)
         # An exported Go declaration moving between files can redirect selectors
         # in any dependent package. Preserve the fast path for private edits.
         for rel in reparse | deleted:
@@ -566,13 +584,17 @@ def _apply_incremental_overlay(
         )
         if clients_changed or refreshed:
             previous_clients = {f for f, item in graph["nodes"]["files"].items() if item.get("calls_routes")}
-        for key in ("go_symbols", "go_test_handlers", "swift_info", "pending", "test_api_refs", "client_api_refs", "ts_symbols", "ts_projection"):
+        for key in ("go_symbols", "go_test_handlers", "swift_info", "pending", "test_api_refs",
+                    "client_api_refs", "ts_symbols", "ts_projection", "supabase_clients"):
             if key not in fresh:
                 continue
             for path in touched:
                 facts[key].pop(path, None)
             facts[key].update(fresh[key])
         affected = _patch_code_nodes(graph, cg, files, touched)
+        graph["nodes"]["external_http_calls"] = _project_external_calls(
+            [row for row in external if row["file"] not in touched] + cg["external_http_calls"]
+        )
         if cg["client_route_calls"] is not None:
             calls = [row for row in graph.get("client_route_calls", []) if row["file"] not in touched]
             graph["client_route_calls"] = sorted(calls + cg["client_route_calls"], key=_client_call_key)
@@ -582,7 +604,7 @@ def _apply_incremental_overlay(
             affected.update(_patch_client_links(graph, previous_clients))
         if dirty_rows is not None:
             dirty_rows.update(affected)
-        if added or deleted:
+        if added or deleted or any(p.endswith(".ps1") for p in touched):
             facts["unindexed"] = sorted(files - graph["nodes"]["files"].keys())
         stats.update(tracked_files=len(files), indexed_code_files=len(graph["nodes"]["files"]))
 
