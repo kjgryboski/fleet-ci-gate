@@ -1,7 +1,7 @@
 # Shared SHA-pinned Fleet CI Tools OCI Image (`ghcr.io/kjgryboski/fleet-ci-gate-tools`)
 # Keeps heavy CI-only scanners (@lhci/cli, lighthouse, react-doctor, @stryker-mutator)
 # completely out of application lockfiles and Dependabot surfaces.
-FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
 
 LABEL org.opencontainers.image.source="https://github.com/kjgryboski/fleet-ci-gate"
 
