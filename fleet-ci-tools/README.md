@@ -22,6 +22,8 @@ With a complete 2.5.x CI graph, live queries use HEAD or the main merge base and
 reparse up to 50 changed files and affected dependents. Parser changes, sparse
 checkouts, discovery inputs, and changes that can invalidate global resolution
 fall back to a cold build. A patched graph records its base SHA and dirty count.
+The live JSON cache stores changed file rows against a digest of the CI artifact.
+If that artifact changes or is evicted, the next graph read rebuilds the result.
 Use `fleet-repo-map graph --live` to inspect these fields or `--no-cache` for a
 fresh scan.
 
@@ -48,3 +50,27 @@ interpreter's standard bytecode cache beside the installed tool when writable.
 The image includes GNU coreutils for this launch mode. To run on systems without
 `env -S`, invoke `python3 bin/fleet-repo-map` directly. Both entry points execute
 the same generated Python source and require no daemon.
+
+## Differential and performance checks
+
+From the repository root, run each check in the Hetzner short-run lane.
+
+```sh
+hz --time 2m 'pnpm --dir fleet-ci-tools install --frozen-lockfile --ignore-scripts && PYTHONPATH=fleet-ci-tools/tests python3 -m unittest -v test_incremental_differential'
+hz --time 2m 'pnpm --dir fleet-ci-tools install --frozen-lockfile --ignore-scripts && python3 fleet-ci-tools/scripts/benchmark_mixed10k.py'
+```
+
+The differential suite uses seed `20261229` for 35 eligible edits and 15 fallback
+cases. It checks all graph facts and seven JSON query results, with cache flags
+and hydration metadata asserted separately.
+
+The benchmark builds 10,000 tracked files, seeds a private CI artifact and primes
+the SQLite index. It times fresh CLI processes through exit, including Git checks.
+Each round takes five warm samples per command and five first-query samples per
+dirty file count from one through five. Edits change an integer, a boolean, both,
+an operator, and a function call. The trusted TypeScript AST marks simple literal
+and arithmetic spans whose values can change without changing dependencies. An
+edit outside those spans, such as introducing a call, requires a fresh parse.
+Use `--rounds 3` for 15 samples per median. The JSON report includes raw times.
+The script exits nonzero if any warm median reaches 150 ms or any dirty median
+reaches 200 ms.

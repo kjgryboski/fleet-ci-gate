@@ -1885,7 +1885,7 @@ def _analysis_facts(cg: dict, has_sql: bool, cron_callers: list[dict]) -> dict:
     No source bodies are retained. In particular a route's capped UI preview and
     a file's tested_by union cannot reconstruct the original URL references.
     """
-    facts = {key: cg[key] for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "use_server", "ts_literals")}
+    facts = {key: cg[key] for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "use_server", "ts_projection")}
     facts["cron_callers"] = cron_callers
     if has_sql:
         # Normalize sets/tuples once so fresh graphs and JSON artifacts use identical values.

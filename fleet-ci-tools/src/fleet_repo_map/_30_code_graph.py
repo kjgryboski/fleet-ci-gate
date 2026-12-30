@@ -338,16 +338,29 @@ for (const item of input.files) {
   }
 
   // Walk AST for dynamic imports, require(), DDL, and test/client `/api/...` + `/v[1-9]/...` refs
-  // Only the trusted TypeScript parser identifies literal boundaries. The graph
-  // never observes decimal integer values or the value of a boolean expression.
-  const literalSpans = [];
-  const recordLiterals = !sf.parseDiagnostics.length && /^[\x00-\x7f]*$/.test(src);
+  // Only the trusted TypeScript parser can certify tokens the graph does not
+  // observe. Retain exact bytes for identifiers, strings, calls and delimiters.
+  const projectionSpans = [];
+  const recordSpans = !sf.parseDiagnostics.length && /^[\x00-\x7f]*$/.test(src);
+  const arithmeticLeaf = n => ts.isIdentifier(n) || ts.isNumericLiteral(n);
   function walkGlobal(node, parent) {
-    if (recordLiterals && literalSpans.length < 128 && (ts.isNumericLiteral(node) ||
+    if (recordSpans && projectionSpans.length < 128 && (ts.isNumericLiteral(node) ||
         node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword)) {
       const begin = node.getStart(sf);
       if (/^(?:0|[1-9]\d{0,14}|true|false)$/.test(src.slice(begin, node.end))) {
-        literalSpans.push([begin, node.end, ts.isNumericLiteral(node) ? "n" : "b"]);
+        projectionSpans.push([begin, node.end, ts.isNumericLiteral(node) ? "n" : "b"]);
+      }
+    } else if (recordSpans && projectionSpans.length < 128 && ts.isBinaryExpression(node) &&
+               parent && !ts.isBinaryExpression(parent) &&
+               arithmeticLeaf(node.left) && arithmeticLeaf(node.right)) {
+      // Swapping a spaced arithmetic operator within its precedence class
+      // preserves the AST shape. Exclude concatenation chains and strings:
+      // the API reference extractor observes those plus operators.
+      const token = node.operatorToken;
+      const start = token.getStart(sf);
+      const op = src.slice(start, token.end);
+      if (/^[+*/%-]$/.test(op) && /\s/.test(src[start - 1]) && /\s/.test(src[token.end])) {
+        projectionSpans.push([start, token.end, op === "+" || op === "-" ? "a" : "m"]);
       }
     }
     if (ts.isCallExpression(node) && node.arguments && node.arguments.length >= 1) {
@@ -599,7 +612,9 @@ for (const item of input.files) {
       rec.is_ddl_bootstrap = true;
     }
   }
-  if (recordLiterals && literalSpans.length) rec.literal_spans = literalSpans;
+  if (recordSpans && projectionSpans.length) {
+    rec.projection_spans = projectionSpans.sort((a, b) => a[0] - b[0]);
+  }
   out[rel] = rec;
 }
 process.stdout.write(JSON.stringify(out));
@@ -667,6 +682,8 @@ def _is_test_file(rel: str) -> bool:
         return True
     if "/__tests__/" in low or "/__mocks__/" in low or "/fixtures/" in low:
         return True
+    if "test" not in low and ".spec." not in low:
+        return False
     if re.search(r"(?:^|/)[A-Za-z0-9_]+Tests\.[A-Za-z0-9]+$", rel):
         return True
     return bool(re.search(r"(?:^|/)(?:test_[^/]+|[^/]+\.(?:test|spec)|[^/]+[-_.]tests|[^/]+_test)\.[a-z0-9]+$", low))
@@ -1107,7 +1124,9 @@ RUST_PUB_RE = re.compile(r'(?m)^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct
 
 def _is_generated_type_file(rel: str) -> bool:
     low = rel.lower()
-    base = Path(low).name
+    if not low.endswith(".ts"):
+        return False
+    base = low.rsplit("/", 1)[-1]
     return (
         base in ("database.types.ts", "database.ts", "schema.gen.ts", "openapi.gen.ts")
         and ("types/" in low or "supabase/" in low or base.endswith((".types.ts", ".gen.ts")))
@@ -1122,7 +1141,7 @@ def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
     tarjan_stack: list[int] = []
     cycles: list[list[str]] = []
     for start in range(len(nodes)):
-        if indices[start] >= 0:
+        if indices[start] >= 0 or not adj[start]:
             continue
         call_stack: list[tuple[int, int]] = [(start, 0)]
         indices[start] = lowlink[start] = index_counter
@@ -1135,6 +1154,8 @@ def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
             if idx_i < len(nbrs):
                 call_stack[-1] = (v, idx_i + 1)
                 w = nbrs[idx_i]
+                if not adj[w]:
+                    continue  # A sink cannot participate in a cycle.
                 if indices[w] < 0:
                     indices[w] = lowlink[w] = index_counter
                     index_counter += 1
@@ -1151,6 +1172,10 @@ def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
                     if lowlink[v] < lowlink[parent_v]:
                         lowlink[parent_v] = lowlink[v]
                 if lowlink[v] == indices[v]:
+                    if tarjan_stack[-1] == v:
+                        tarjan_stack.pop()
+                        on_stack[v] = 0
+                        continue
                     comp: list[str] = []
                     while True:
                         w = tarjan_stack.pop()
@@ -1176,7 +1201,8 @@ def _compute_hubs_and_cycles(
     incoming = [0] * n
     runtime: list[list[int]] = []
     for name in names:
-        out = sorted(ids[t] for t in imports.get(name, ()) if t != name and t in ids)
+        targets = imports.get(name)
+        out = sorted(ids[t] for t in targets if t != name and t in ids) if targets else []
         outgoing.append(out)
         for target in out:
             incoming[target] += 1
@@ -1190,12 +1216,15 @@ def _compute_hubs_and_cycles(
         sinks = [i for i, targets in enumerate(outgoing) if not targets]
         links = [(i, targets, len(targets)) for i, targets in enumerate(outgoing) if targets]
         for _ in range(25):
-            sink_mass = sum(rank[i] for i in sinks)
+            sink_mass = sum(map(rank.__getitem__, sinks))
             nxt = [(1.0 - d) / n + d * sink_mass / n] * n
             for i, targets, degree in links:
-                share = d * rank[i] / degree
-                for target in targets:
-                    nxt[target] += share
+                if degree == 1:
+                    nxt[targets[0]] += d * rank[i]
+                else:
+                    share = d * rank[i] / degree
+                    for target in targets:
+                        nxt[target] += share
             rank = nxt
         ranked = sorted(
             (i for i, name in enumerate(names) if name not in schemas),
@@ -1453,8 +1482,8 @@ def _extract_go_pkg_string_consts(h_src: str) -> dict[str, str]:
     return consts
 
 
-def _ts_literal_signature(text: str, spans: list) -> str:
-    """Hash all source bytes except AST-certified integer and boolean literal values.
+def _ts_projection_signature(text: str, spans: list) -> str:
+    """Hash all source bytes outside AST-certified token spans.
 
     Gaps are relative to the previous token's end. A length-changing replacement
     preserves the gaps, while a different token class or any edit to an identifier,
@@ -1473,6 +1502,14 @@ def _ts_literal_signature(text: str, spans: list) -> str:
     return digest.hexdigest() + "," + ",".join(gaps)
 
 
+_TS_PROJECTION_TOKENS = {
+    "n": re.compile(r"(?:0|[1-9][0-9]{0,14})(?![0-9])"),
+    "b": re.compile(r"true|false"),
+    "a": re.compile(r"[+-]"),
+    "m": re.compile(r"[*/%]"),
+}
+
+
 def _same_ts_projection(text: str, signature: str) -> bool:
     if not signature or not text.isascii():
         return False
@@ -1480,13 +1517,15 @@ def _same_ts_projection(text: str, signature: str) -> bool:
     pos = 0
     for slot in signature.split(",")[1:]:
         pos += int(slot[:-1])
-        pat = r"(?:0|[1-9][0-9]{0,14})(?![0-9])" if slot[-1] == "n" else r"(?:true|false)"
-        match = re.compile(pat).match(text, pos)
+        pattern = _TS_PROJECTION_TOKENS.get(slot[-1])
+        if pattern is None:
+            return False
+        match = pattern.match(text, pos)
         if not match:
             return False
         spans.append((pos, match.end(), slot[-1]))
         pos = match.end()
-    return _ts_literal_signature(text, spans) == signature
+    return _ts_projection_signature(text, spans) == signature
 
 
 def _extract_code_graph(
@@ -1499,7 +1538,7 @@ def _extract_code_graph(
     previous = previous or {}
     go_symbols: dict[str, list[str]] = {}
     use_server: set[str] = set()
-    ts_literals: dict[str, str] = {}
+    ts_projection: dict[str, str] = {}
     pending: dict[str, set[str]] = collections.defaultdict(set)
     edges: dict[str, set[str]] = collections.defaultdict(set)
     runtime_edges: dict[str, set[str]] = collections.defaultdict(set)
@@ -1588,10 +1627,10 @@ def _extract_code_graph(
                 use_server.add(rel)
             # A token-value-only change can reuse the verified AST projection.
             # Changes to module membership always rerun resolution.
-            signature = previous.get("ts_literals", {}).get(rel)
+            signature = previous.get("ts_projection", {}).get(rel)
             if prior_nodes is not None and signature and _same_ts_projection(txt, signature):
                 ts_parser = "typescript-ast"
-                ts_literals[rel] = signature
+                ts_projection[rel] = signature
                 old = prior_nodes[rel]
                 if old.get("imports"):
                     edges[rel].update(old["imports"])
@@ -1678,10 +1717,10 @@ def _extract_code_graph(
         for rel, txt in ts_sources.items():
             if rel in ts_parsed:
                 rec = ts_parsed[rel]
-                if rec.get("literal_spans"):
-                    sig = _ts_literal_signature(txt, rec["literal_spans"])
+                if rec.get("projection_spans"):
+                    sig = _ts_projection_signature(txt, rec["projection_spans"])
                     if sig:
-                        ts_literals[rel] = sig
+                        ts_projection[rel] = sig
                 specs = rec.get("specs", [])
                 type_specs = rec.get("type_specs", [])
                 epkgs = rec.get("ext_pkgs", [])
@@ -1891,6 +1930,7 @@ def _extract_code_graph(
 
     # 3. Python extraction (stdlib ast)
     if py_files:
+        import ast
         py_mod_to_file: dict[str, str] = {}
         all_py = py_files if only is None else sorted(
             (f for f in mat_set if f.endswith(".py") and not f.startswith(("vendor/", "public/", ".next/", "dist/", "build/"))),
@@ -2066,7 +2106,7 @@ def _extract_code_graph(
         "ts_ctx": ts_ctx,
         "ts_sym_info": ts_sym_info,
         "go_symbols": go_symbols,
-        "ts_literals": ts_literals,
+        "ts_projection": ts_projection,
         "use_server": sorted(use_server),
         "pending": {k: sorted(v) for k, v in pending.items()},
     }

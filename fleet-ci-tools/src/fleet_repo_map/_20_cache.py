@@ -219,6 +219,7 @@ ROUTE_PRUNE = frozenset({
     "node_modules", ".next", ".git", "dist", "build", "__tests__", "__mocks__", "coverage", "e2e-fixtures",
 })
 ROUTE_CODE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+ROUTE_TEST_SUFFIXES = tuple(mark + ext for mark in (".test", ".spec", ".fixture") for ext in ROUTE_CODE_EXTS)
 DISCOVERY_ROOTS = (*SQL_MIGRATION_ROOT_PREFIXES, ".github/workflows/")
 
 
@@ -389,6 +390,40 @@ def _fingerprint_migrations(root: Path, digest) -> bool:
     return True
 
 
+def _fingerprint_route_tree(root: Path, prefix: str, digest) -> bool:
+    """Use one pinned parent for all metadata checks on its children."""
+    stack = [(os.fspath(root), prefix)]
+    while stack:
+        directory, rel_dir = stack.pop()
+        dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with os.scandir(dfd) as it:
+                entries = sorted(it, key=lambda ent: ent.name)
+            for ent in entries:
+                # Even filtered files and pruned directories must pass this check.
+                if ent.is_symlink():
+                    return False
+                name = ent.name
+                if _match_cleanroom(name):
+                    continue
+                rel = f"{rel_dir}/{name}".replace("\\", "/")
+                if ent.is_dir(follow_symlinks=False):
+                    if name not in ROUTE_PRUNE:
+                        stack.append((os.path.join(directory, name), rel))
+                    continue
+                if not name.endswith(ROUTE_CODE_EXTS) or name.endswith(ROUTE_TEST_SUFFIXES):
+                    continue
+                st = ent.stat(follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode) or not os.access(name, os.R_OK, dir_fd=dfd, follow_symlinks=False):
+                    return False
+                digest.update(os.fsencode(
+                    f"rt:{rel}:{st.st_mode}:{st.st_uid}:{st.st_gid}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}\n"
+                ))
+        finally:
+            os.close(dfd)
+    return True
+
+
 def _compute_live_fingerprint(
     root_res: Path, kind: str, mode: str, target_rel: str, state: _GitState | None = None,
 ) -> str | None:
@@ -458,7 +493,6 @@ def _compute_live_fingerprint(
         # Route-discovery clean-room & readability parity with `route-auth-map`
         # whenever the live cache entry involves route discovery (`graph` or `full` map mode).
         if kind == "graph" or mode == "full":
-            route_test_re = re.compile(r"(?:^|/)(?:__tests__|__mocks__|e2e-fixtures)/|\.(?:test|spec|fixture)\.[cm]?[jt]sx?$")
             fp_route_roots: list[str] = ["src", "app", "lib"]
             for mroot in ("web", "apps"):
                 mp = root_res / mroot
@@ -501,46 +535,8 @@ def _compute_live_fingerprint(
                     return None
                 if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
                     return None
-                # Carry the repository-relative directory through the walk. Each
-                # scandir name is a single component and symlinks still stop reuse.
-                stack = [(os.fspath(rb), rname)]
-                while stack:
-                    cur_dir, rel_dir = stack.pop()
-                    try:
-                        with os.scandir(cur_dir) as it:
-                            entries = sorted(it, key=lambda e: e.name)
-                    except OSError:
-                        return None
-                    for ent in entries:
-                        try:
-                            if ent.is_symlink():
-                                # Check symlinks BEFORE prune/extension filters (matches route-auth-map
-                                # clean-room contract for filtered files like `src/app/api/ok/readme.md`)!
-                                return None
-                            is_d = ent.is_dir(follow_symlinks=False)
-                        except OSError:
-                            return None
-                        rel_e = f"{rel_dir}/{ent.name}".replace("\\", "/")
-                        if is_d:
-                            if _match_cleanroom(rel_e):
-                                continue
-                            if ent.name in ROUTE_PRUNE:
-                                continue
-                            stack.append((ent.path, rel_e))
-                            continue
-                        if not ent.name.endswith(ROUTE_CODE_EXTS) or route_test_re.search(rel_e):
-                            continue
-                        if _match_cleanroom(rel_e):
-                            continue
-                        try:
-                            fst = ent.stat(follow_symlinks=False)
-                        except OSError:
-                            return None
-                        if not stat.S_ISREG(fst.st_mode) or not os.access(ent.path, os.R_OK):
-                            return None
-                        h.update(
-                            os.fsencode(f"rt:{rel_e}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}\n")
-                        )
+                if not _fingerprint_route_tree(rb, rname, h):
+                    return None
         # Direct fixed config/manifest/schema paths read outside git ls-files (ancestor-checked!).
         # Any symlinked/unreadable ancestor or target (e.g. ignored `tsconfig.json -> cleanroom`)
         # returns None so fresh execution runs `_check_contained_path` and exits 2!
@@ -661,7 +657,7 @@ def _compute_live_fingerprint(
                         os.fsencode(f"nf:{rel_e}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}\n")
                     )
         return h.hexdigest()
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, NotImplementedError, subprocess.TimeoutExpired):
         return None
 
 
@@ -701,7 +697,7 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
                         raw = prefix + gzf.read(LIVE_CACHE_MAX_DECOMPRESSED + 1 - len(prefix))
                 if len(raw) > LIVE_CACHE_MAX_DECOMPRESSED:
                     continue
-                data = json.loads(raw.decode("utf-8"))
+                data = _decode_graph_json(raw)
             except (
                 OSError,
                 EOFError,
@@ -734,7 +730,10 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
                     os.utime(fname, None, dir_fd=dfd, follow_symlinks=False)
             except OSError:
                 pass
-            return data.get("payload")
+            payload = data.get("payload")
+            if kind == "graph" and isinstance(payload, dict) and "_ci_delta" in payload:
+                return _replay_cached_overlay(payload)
+            return payload
         finally:
             os.close(dfd)
     return None
@@ -959,7 +958,20 @@ def _validate_ci_graph_obj(
     return gh_sha
 
 
-def _ci_cache_load(repo_name: str, head_sha: str) -> dict | None:
+def _decode_graph_json(raw: bytes):
+    """JSON is acyclic. Avoid repeated cyclic-GC sweeps during large artifact loads."""
+    import gc
+    pause = len(raw) >= 1024 * 1024 and gc.isenabled()
+    if pause:
+        gc.disable()
+    try:
+        return json.loads(raw.decode("utf-8"))
+    finally:
+        if pause:
+            gc.enable()
+
+
+def _ci_cache_load(repo_name: str, head_sha: str, *, digest=None) -> dict | None:
     fname = _ci_cache_filename(repo_name, head_sha)
     if not fname:
         return None
@@ -999,9 +1011,11 @@ def _ci_cache_load(repo_name: str, head_sha: str) -> dict | None:
             return None
         if len(raw_json) > CI_GRAPH_MAX_UNCOMPRESSED_BYTES:
             return None
-        obj = json.loads(raw_json.decode("utf-8"))
+        obj = _decode_graph_json(raw_json)
         if _validate_ci_graph_obj(obj, repo_name, head_sha) is None:
             return None
+        if digest is not None:
+            digest.update(raw_gz)
         return obj
     except (OSError, ValueError, json.JSONDecodeError):
         return None
@@ -1117,14 +1131,15 @@ def _try_hydrated_graph(root_res: Path, fp: str | None, state: _GitState | None 
     if _match_cleanroom(repo) or not _safe_repo_token(repo):
         return None
     sha = state.head_sha
-    graph = _ci_cache_load(repo, sha)
+    digest = hashlib.sha256()
+    graph = _ci_cache_load(repo, sha, digest=digest)
     if graph is None:
         if not os.path.lexists(_ci_cache_dir()):
             return None
         sha = state.merge_base_main
         if not sha or sha == state.head_sha:
             return None
-        graph = _ci_cache_load(repo, sha)
+        graph = _ci_cache_load(repo, sha, digest=digest)
     if not graph or graph.get("git_head") != sha or graph.get("incremental_overlay"):
         return None
     stats = graph.get("stats")
@@ -1136,16 +1151,20 @@ def _try_hydrated_graph(root_res: Path, fp: str | None, state: _GitState | None 
     if stats.get("ts_parser") == "none" and any(
             row.get("lang") in ("js", "ts") for row in graph["nodes"]["files"].values() if isinstance(row, dict)):
         return None
+    dirty_rows: set[str] = set()
     if sha != state.head_sha or state.changes:
         try:
-            if not _apply_incremental_overlay(root_res, state, sha, graph):
+            if not _apply_incremental_overlay(root_res, state, sha, graph, dirty_rows=dirty_rows):
                 return None
         except (KeyError, ValueError, TypeError, AttributeError, IndexError, OSError, subprocess.SubprocessError):
             # An unusable artifact or an uninspectable delta must not suppress a cold scan.
             return None
     graph["hydrated_from_ci"] = True
     graph["hydrated_sha"] = sha
-    _live_cache_save(root_res, "graph", "full", "", fp, graph)
+    payload = graph
+    if graph.get("incremental_overlay"):
+        payload = _compact_overlay(graph, digest.hexdigest(), dirty_rows)
+    _live_cache_save(root_res, "graph", "full", "", fp, payload)
     return graph
 
 
@@ -1278,6 +1297,8 @@ def _hydrate_ci_graph(
     if not isinstance(art_id, int):
         return {"ok": False, "error": "invalid artifact id"}
 
+    import tempfile
+    import zipfile
     with tempfile.TemporaryDirectory(prefix="frm-hydrate-") as td:
         os.chmod(td, 0o700)
         zip_path = Path(td) / "artifact.zip"

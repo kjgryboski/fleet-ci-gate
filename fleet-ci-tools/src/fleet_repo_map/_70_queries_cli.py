@@ -1296,6 +1296,7 @@ def _group_tests_by_runner(
     tests: list[str], stacks: list[str], root_res: Path | None = None
 ) -> tuple[dict[str, list[str]], str | None]:
     """Keep repo-relative paths in JSON and run each group from its own module root."""
+    import shlex
     groups: dict[str, dict[Path, list[str]]] = collections.defaultdict(lambda: collections.defaultdict(list))
     manifest_cache: dict[str, str | None] = {}
 
@@ -1777,9 +1778,9 @@ def _risk_exposure(nd, f_routes, tables, rpcs, ref_index):
         else:
             dr, _ = _resolve_sql_rpc_ref(raw_r, rpcs, ref_index)
             resolved_rpcs.update(dr)
-    q_rr: collections.deque[tuple[str, int]] = collections.deque((rk0, 0) for rk0 in sorted(resolved_rpcs))
-    while q_rr:
-        cur_rk, d_rr = q_rr.popleft()
+    # Appending newly discovered RPCs preserves breadth-first traversal.
+    q_rr = [(key, 0) for key in sorted(resolved_rpcs)]
+    for cur_rk, d_rr in q_rr:
         rv_rr = rpcs.get(cur_rk) or {}
         for tk_via in rv_rr.get("referenced_tables") or []:
             if tk_via in tables:
@@ -1832,21 +1833,29 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
     scored = []
     no_exposure = (0, 0, 0, 0, 0, 0, False, False, False)
     for rel, nd in files.items():
+        incoming = nd.get("imported_by")
+        routes_for_file = routes_by_file.get(rel, ())
+        has_sql = "sql_tables" in nd or "sql_rpcs" in nd
+        if not (incoming or routes_for_file or has_sql or rel in hub_pr or rel in cycle_files):
+            continue  # No component can contribute any points.
         kind = nd.get("kind") or _classify_file_kind(rel)
         if kind in ("test", "workflow", "sql-migration") or _is_nonprod_fixture_file(rel):
             continue
-        in_deg = len(nd.get("imported_by") or ())
-        pr = hub_pr.get(rel, 0.0)
-        score = min(30.0, in_deg * 0.5 + (10.0 if pr >= 0.01 else (5.0 if pr > 0 else 0.0)))
-        routes_for_file = routes_by_file.get(rel, ())
+        in_deg = len(incoming) if incoming else 0
+        score = in_deg * 0.5
+        if rel in hub_pr:
+            pr = hub_pr[rel]
+            score += 10.0 if pr >= 0.01 else (5.0 if pr > 0 else 0.0)
+        if score > 30.0:
+            score = 30.0
         exposure = no_exposure
-        if routes_for_file or nd.get("sql_tables") or nd.get("sql_rpcs"):
+        if routes_for_file or has_sql:
             exposure = _risk_exposure(nd, routes_for_file, tables, rpcs, ref_index)
             nt, nr, rls, sec, ui, cron, ug, sr, unclassified = exposure
             score += 25 * ug + 20 * sr + 15 * unclassified
             score += min(25, nt * 3 + nr * 4 + rls * 10 + sec * 8)
             score += min(10, ui + cron * 2)
-        if not nd.get("tested_by") and (in_deg >= 5 or routes_for_file or exposure[0] or exposure[1]):
+        if (in_deg >= 5 or routes_for_file or exposure[0] or exposure[1]) and not nd.get("tested_by"):
             score += 15
         if rel in cycle_files:
             score += 15
@@ -1855,7 +1864,8 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
 
     top = []
     limit = max(1, min(200, top_n))
-    for neg_score, neg_deg, rel, exposure in sorted(scored)[:limit]:
+    scored.sort()
+    for neg_score, neg_deg, rel, exposure in scored[:limit]:
         in_deg = -neg_deg
         nt, nr, rls, sec, ui, cron, ug, sr, unclassified = exposure
         route_count = len(routes_by_file.get(rel, ()))
@@ -3038,6 +3048,7 @@ def _parse_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Na
         options = re.findall(r"--[\w-]+", parser.format_usage())
         hint = ""
         if token.startswith("-"):
+            import difflib
             match = difflib.get_close_matches(token, options, n=1, cutoff=0.7)
             if match:
                 hint = f" Did you mean {match[0]}?"
@@ -3272,6 +3283,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             return 3
         if args.staged:
             # Runner selection must inspect the same index snapshot as the graph.
+            import tempfile
             with tempfile.TemporaryDirectory(prefix="frm-staged-") as td:
                 snap_dir = Path(td).resolve()
                 snap_g, snap_err = _build_staged_snapshot_graph(root_res, snap_dir)
@@ -3676,6 +3688,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fleet-repo-map: MISSING {target_rel}", file=sys.stderr)
     elif stale and actual is not None:
         print(f"fleet-repo-map: STALE {target_rel}", file=sys.stderr)
+        import difflib
         diff = list(difflib.unified_diff(
             actual.replace("\r\n", "\n").splitlines(),
             rendered.splitlines(),

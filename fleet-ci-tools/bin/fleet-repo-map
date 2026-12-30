@@ -31,8 +31,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import ast
-import difflib
 import fnmatch
 import gzip
 import hashlib
@@ -42,16 +40,13 @@ import errno
 import json
 import os
 import re
-import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import datetime
-import tempfile
 import urllib.parse
 import uuid
-import zipfile
 from pathlib import Path
 
 TOOL_VERSION = "2.5.0"
@@ -1453,6 +1448,7 @@ ROUTE_PRUNE = frozenset({
     "node_modules", ".next", ".git", "dist", "build", "__tests__", "__mocks__", "coverage", "e2e-fixtures",
 })
 ROUTE_CODE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+ROUTE_TEST_SUFFIXES = tuple(mark + ext for mark in (".test", ".spec", ".fixture") for ext in ROUTE_CODE_EXTS)
 DISCOVERY_ROOTS = (*SQL_MIGRATION_ROOT_PREFIXES, ".github/workflows/")
 
 
@@ -1623,6 +1619,40 @@ def _fingerprint_migrations(root: Path, digest) -> bool:
     return True
 
 
+def _fingerprint_route_tree(root: Path, prefix: str, digest) -> bool:
+    """Use one pinned parent for all metadata checks on its children."""
+    stack = [(os.fspath(root), prefix)]
+    while stack:
+        directory, rel_dir = stack.pop()
+        dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with os.scandir(dfd) as it:
+                entries = sorted(it, key=lambda ent: ent.name)
+            for ent in entries:
+                # Even filtered files and pruned directories must pass this check.
+                if ent.is_symlink():
+                    return False
+                name = ent.name
+                if _match_cleanroom(name):
+                    continue
+                rel = f"{rel_dir}/{name}".replace("\\", "/")
+                if ent.is_dir(follow_symlinks=False):
+                    if name not in ROUTE_PRUNE:
+                        stack.append((os.path.join(directory, name), rel))
+                    continue
+                if not name.endswith(ROUTE_CODE_EXTS) or name.endswith(ROUTE_TEST_SUFFIXES):
+                    continue
+                st = ent.stat(follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode) or not os.access(name, os.R_OK, dir_fd=dfd, follow_symlinks=False):
+                    return False
+                digest.update(os.fsencode(
+                    f"rt:{rel}:{st.st_mode}:{st.st_uid}:{st.st_gid}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}\n"
+                ))
+        finally:
+            os.close(dfd)
+    return True
+
+
 def _compute_live_fingerprint(
     root_res: Path, kind: str, mode: str, target_rel: str, state: _GitState | None = None,
 ) -> str | None:
@@ -1692,7 +1722,6 @@ def _compute_live_fingerprint(
         # Route-discovery clean-room & readability parity with `route-auth-map`
         # whenever the live cache entry involves route discovery (`graph` or `full` map mode).
         if kind == "graph" or mode == "full":
-            route_test_re = re.compile(r"(?:^|/)(?:__tests__|__mocks__|e2e-fixtures)/|\.(?:test|spec|fixture)\.[cm]?[jt]sx?$")
             fp_route_roots: list[str] = ["src", "app", "lib"]
             for mroot in ("web", "apps"):
                 mp = root_res / mroot
@@ -1735,46 +1764,8 @@ def _compute_live_fingerprint(
                     return None
                 if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
                     return None
-                # Carry the repository-relative directory through the walk. Each
-                # scandir name is a single component and symlinks still stop reuse.
-                stack = [(os.fspath(rb), rname)]
-                while stack:
-                    cur_dir, rel_dir = stack.pop()
-                    try:
-                        with os.scandir(cur_dir) as it:
-                            entries = sorted(it, key=lambda e: e.name)
-                    except OSError:
-                        return None
-                    for ent in entries:
-                        try:
-                            if ent.is_symlink():
-                                # Check symlinks BEFORE prune/extension filters (matches route-auth-map
-                                # clean-room contract for filtered files like `src/app/api/ok/readme.md`)!
-                                return None
-                            is_d = ent.is_dir(follow_symlinks=False)
-                        except OSError:
-                            return None
-                        rel_e = f"{rel_dir}/{ent.name}".replace("\\", "/")
-                        if is_d:
-                            if _match_cleanroom(rel_e):
-                                continue
-                            if ent.name in ROUTE_PRUNE:
-                                continue
-                            stack.append((ent.path, rel_e))
-                            continue
-                        if not ent.name.endswith(ROUTE_CODE_EXTS) or route_test_re.search(rel_e):
-                            continue
-                        if _match_cleanroom(rel_e):
-                            continue
-                        try:
-                            fst = ent.stat(follow_symlinks=False)
-                        except OSError:
-                            return None
-                        if not stat.S_ISREG(fst.st_mode) or not os.access(ent.path, os.R_OK):
-                            return None
-                        h.update(
-                            os.fsencode(f"rt:{rel_e}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}\n")
-                        )
+                if not _fingerprint_route_tree(rb, rname, h):
+                    return None
         # Direct fixed config/manifest/schema paths read outside git ls-files (ancestor-checked!).
         # Any symlinked/unreadable ancestor or target (e.g. ignored `tsconfig.json -> cleanroom`)
         # returns None so fresh execution runs `_check_contained_path` and exits 2!
@@ -1895,7 +1886,7 @@ def _compute_live_fingerprint(
                         os.fsencode(f"nf:{rel_e}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}\n")
                     )
         return h.hexdigest()
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, NotImplementedError, subprocess.TimeoutExpired):
         return None
 
 
@@ -1935,7 +1926,7 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
                         raw = prefix + gzf.read(LIVE_CACHE_MAX_DECOMPRESSED + 1 - len(prefix))
                 if len(raw) > LIVE_CACHE_MAX_DECOMPRESSED:
                     continue
-                data = json.loads(raw.decode("utf-8"))
+                data = _decode_graph_json(raw)
             except (
                 OSError,
                 EOFError,
@@ -1968,7 +1959,10 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
                     os.utime(fname, None, dir_fd=dfd, follow_symlinks=False)
             except OSError:
                 pass
-            return data.get("payload")
+            payload = data.get("payload")
+            if kind == "graph" and isinstance(payload, dict) and "_ci_delta" in payload:
+                return _replay_cached_overlay(payload)
+            return payload
         finally:
             os.close(dfd)
     return None
@@ -2193,7 +2187,20 @@ def _validate_ci_graph_obj(
     return gh_sha
 
 
-def _ci_cache_load(repo_name: str, head_sha: str) -> dict | None:
+def _decode_graph_json(raw: bytes):
+    """JSON is acyclic. Avoid repeated cyclic-GC sweeps during large artifact loads."""
+    import gc
+    pause = len(raw) >= 1024 * 1024 and gc.isenabled()
+    if pause:
+        gc.disable()
+    try:
+        return json.loads(raw.decode("utf-8"))
+    finally:
+        if pause:
+            gc.enable()
+
+
+def _ci_cache_load(repo_name: str, head_sha: str, *, digest=None) -> dict | None:
     fname = _ci_cache_filename(repo_name, head_sha)
     if not fname:
         return None
@@ -2233,9 +2240,11 @@ def _ci_cache_load(repo_name: str, head_sha: str) -> dict | None:
             return None
         if len(raw_json) > CI_GRAPH_MAX_UNCOMPRESSED_BYTES:
             return None
-        obj = json.loads(raw_json.decode("utf-8"))
+        obj = _decode_graph_json(raw_json)
         if _validate_ci_graph_obj(obj, repo_name, head_sha) is None:
             return None
+        if digest is not None:
+            digest.update(raw_gz)
         return obj
     except (OSError, ValueError, json.JSONDecodeError):
         return None
@@ -2351,14 +2360,15 @@ def _try_hydrated_graph(root_res: Path, fp: str | None, state: _GitState | None 
     if _match_cleanroom(repo) or not _safe_repo_token(repo):
         return None
     sha = state.head_sha
-    graph = _ci_cache_load(repo, sha)
+    digest = hashlib.sha256()
+    graph = _ci_cache_load(repo, sha, digest=digest)
     if graph is None:
         if not os.path.lexists(_ci_cache_dir()):
             return None
         sha = state.merge_base_main
         if not sha or sha == state.head_sha:
             return None
-        graph = _ci_cache_load(repo, sha)
+        graph = _ci_cache_load(repo, sha, digest=digest)
     if not graph or graph.get("git_head") != sha or graph.get("incremental_overlay"):
         return None
     stats = graph.get("stats")
@@ -2370,16 +2380,20 @@ def _try_hydrated_graph(root_res: Path, fp: str | None, state: _GitState | None 
     if stats.get("ts_parser") == "none" and any(
             row.get("lang") in ("js", "ts") for row in graph["nodes"]["files"].values() if isinstance(row, dict)):
         return None
+    dirty_rows: set[str] = set()
     if sha != state.head_sha or state.changes:
         try:
-            if not _apply_incremental_overlay(root_res, state, sha, graph):
+            if not _apply_incremental_overlay(root_res, state, sha, graph, dirty_rows=dirty_rows):
                 return None
         except (KeyError, ValueError, TypeError, AttributeError, IndexError, OSError, subprocess.SubprocessError):
             # An unusable artifact or an uninspectable delta must not suppress a cold scan.
             return None
     graph["hydrated_from_ci"] = True
     graph["hydrated_sha"] = sha
-    _live_cache_save(root_res, "graph", "full", "", fp, graph)
+    payload = graph
+    if graph.get("incremental_overlay"):
+        payload = _compact_overlay(graph, digest.hexdigest(), dirty_rows)
+    _live_cache_save(root_res, "graph", "full", "", fp, payload)
     return graph
 
 
@@ -2512,6 +2526,8 @@ def _hydrate_ci_graph(
     if not isinstance(art_id, int):
         return {"ok": False, "error": "invalid artifact id"}
 
+    import tempfile
+    import zipfile
     with tempfile.TemporaryDirectory(prefix="frm-hydrate-") as td:
         os.chmod(td, 0o700)
         zip_path = Path(td) / "artifact.zip"
@@ -2917,16 +2933,29 @@ for (const item of input.files) {
   }
 
   // Walk AST for dynamic imports, require(), DDL, and test/client `/api/...` + `/v[1-9]/...` refs
-  // Only the trusted TypeScript parser identifies literal boundaries. The graph
-  // never observes decimal integer values or the value of a boolean expression.
-  const literalSpans = [];
-  const recordLiterals = !sf.parseDiagnostics.length && /^[\x00-\x7f]*$/.test(src);
+  // Only the trusted TypeScript parser can certify tokens the graph does not
+  // observe. Retain exact bytes for identifiers, strings, calls and delimiters.
+  const projectionSpans = [];
+  const recordSpans = !sf.parseDiagnostics.length && /^[\x00-\x7f]*$/.test(src);
+  const arithmeticLeaf = n => ts.isIdentifier(n) || ts.isNumericLiteral(n);
   function walkGlobal(node, parent) {
-    if (recordLiterals && literalSpans.length < 128 && (ts.isNumericLiteral(node) ||
+    if (recordSpans && projectionSpans.length < 128 && (ts.isNumericLiteral(node) ||
         node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword)) {
       const begin = node.getStart(sf);
       if (/^(?:0|[1-9]\d{0,14}|true|false)$/.test(src.slice(begin, node.end))) {
-        literalSpans.push([begin, node.end, ts.isNumericLiteral(node) ? "n" : "b"]);
+        projectionSpans.push([begin, node.end, ts.isNumericLiteral(node) ? "n" : "b"]);
+      }
+    } else if (recordSpans && projectionSpans.length < 128 && ts.isBinaryExpression(node) &&
+               parent && !ts.isBinaryExpression(parent) &&
+               arithmeticLeaf(node.left) && arithmeticLeaf(node.right)) {
+      // Swapping a spaced arithmetic operator within its precedence class
+      // preserves the AST shape. Exclude concatenation chains and strings:
+      // the API reference extractor observes those plus operators.
+      const token = node.operatorToken;
+      const start = token.getStart(sf);
+      const op = src.slice(start, token.end);
+      if (/^[+*/%-]$/.test(op) && /\s/.test(src[start - 1]) && /\s/.test(src[token.end])) {
+        projectionSpans.push([start, token.end, op === "+" || op === "-" ? "a" : "m"]);
       }
     }
     if (ts.isCallExpression(node) && node.arguments && node.arguments.length >= 1) {
@@ -3178,7 +3207,9 @@ for (const item of input.files) {
       rec.is_ddl_bootstrap = true;
     }
   }
-  if (recordLiterals && literalSpans.length) rec.literal_spans = literalSpans;
+  if (recordSpans && projectionSpans.length) {
+    rec.projection_spans = projectionSpans.sort((a, b) => a[0] - b[0]);
+  }
   out[rel] = rec;
 }
 process.stdout.write(JSON.stringify(out));
@@ -3246,6 +3277,8 @@ def _is_test_file(rel: str) -> bool:
         return True
     if "/__tests__/" in low or "/__mocks__/" in low or "/fixtures/" in low:
         return True
+    if "test" not in low and ".spec." not in low:
+        return False
     if re.search(r"(?:^|/)[A-Za-z0-9_]+Tests\.[A-Za-z0-9]+$", rel):
         return True
     return bool(re.search(r"(?:^|/)(?:test_[^/]+|[^/]+\.(?:test|spec)|[^/]+[-_.]tests|[^/]+_test)\.[a-z0-9]+$", low))
@@ -3686,7 +3719,9 @@ RUST_PUB_RE = re.compile(r'(?m)^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct
 
 def _is_generated_type_file(rel: str) -> bool:
     low = rel.lower()
-    base = Path(low).name
+    if not low.endswith(".ts"):
+        return False
+    base = low.rsplit("/", 1)[-1]
     return (
         base in ("database.types.ts", "database.ts", "schema.gen.ts", "openapi.gen.ts")
         and ("types/" in low or "supabase/" in low or base.endswith((".types.ts", ".gen.ts")))
@@ -3701,7 +3736,7 @@ def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
     tarjan_stack: list[int] = []
     cycles: list[list[str]] = []
     for start in range(len(nodes)):
-        if indices[start] >= 0:
+        if indices[start] >= 0 or not adj[start]:
             continue
         call_stack: list[tuple[int, int]] = [(start, 0)]
         indices[start] = lowlink[start] = index_counter
@@ -3714,6 +3749,8 @@ def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
             if idx_i < len(nbrs):
                 call_stack[-1] = (v, idx_i + 1)
                 w = nbrs[idx_i]
+                if not adj[w]:
+                    continue  # A sink cannot participate in a cycle.
                 if indices[w] < 0:
                     indices[w] = lowlink[w] = index_counter
                     index_counter += 1
@@ -3730,6 +3767,10 @@ def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
                     if lowlink[v] < lowlink[parent_v]:
                         lowlink[parent_v] = lowlink[v]
                 if lowlink[v] == indices[v]:
+                    if tarjan_stack[-1] == v:
+                        tarjan_stack.pop()
+                        on_stack[v] = 0
+                        continue
                     comp: list[str] = []
                     while True:
                         w = tarjan_stack.pop()
@@ -3755,7 +3796,8 @@ def _compute_hubs_and_cycles(
     incoming = [0] * n
     runtime: list[list[int]] = []
     for name in names:
-        out = sorted(ids[t] for t in imports.get(name, ()) if t != name and t in ids)
+        targets = imports.get(name)
+        out = sorted(ids[t] for t in targets if t != name and t in ids) if targets else []
         outgoing.append(out)
         for target in out:
             incoming[target] += 1
@@ -3769,12 +3811,15 @@ def _compute_hubs_and_cycles(
         sinks = [i for i, targets in enumerate(outgoing) if not targets]
         links = [(i, targets, len(targets)) for i, targets in enumerate(outgoing) if targets]
         for _ in range(25):
-            sink_mass = sum(rank[i] for i in sinks)
+            sink_mass = sum(map(rank.__getitem__, sinks))
             nxt = [(1.0 - d) / n + d * sink_mass / n] * n
             for i, targets, degree in links:
-                share = d * rank[i] / degree
-                for target in targets:
-                    nxt[target] += share
+                if degree == 1:
+                    nxt[targets[0]] += d * rank[i]
+                else:
+                    share = d * rank[i] / degree
+                    for target in targets:
+                        nxt[target] += share
             rank = nxt
         ranked = sorted(
             (i for i, name in enumerate(names) if name not in schemas),
@@ -4032,8 +4077,8 @@ def _extract_go_pkg_string_consts(h_src: str) -> dict[str, str]:
     return consts
 
 
-def _ts_literal_signature(text: str, spans: list) -> str:
-    """Hash all source bytes except AST-certified integer and boolean literal values.
+def _ts_projection_signature(text: str, spans: list) -> str:
+    """Hash all source bytes outside AST-certified token spans.
 
     Gaps are relative to the previous token's end. A length-changing replacement
     preserves the gaps, while a different token class or any edit to an identifier,
@@ -4052,6 +4097,14 @@ def _ts_literal_signature(text: str, spans: list) -> str:
     return digest.hexdigest() + "," + ",".join(gaps)
 
 
+_TS_PROJECTION_TOKENS = {
+    "n": re.compile(r"(?:0|[1-9][0-9]{0,14})(?![0-9])"),
+    "b": re.compile(r"true|false"),
+    "a": re.compile(r"[+-]"),
+    "m": re.compile(r"[*/%]"),
+}
+
+
 def _same_ts_projection(text: str, signature: str) -> bool:
     if not signature or not text.isascii():
         return False
@@ -4059,13 +4112,15 @@ def _same_ts_projection(text: str, signature: str) -> bool:
     pos = 0
     for slot in signature.split(",")[1:]:
         pos += int(slot[:-1])
-        pat = r"(?:0|[1-9][0-9]{0,14})(?![0-9])" if slot[-1] == "n" else r"(?:true|false)"
-        match = re.compile(pat).match(text, pos)
+        pattern = _TS_PROJECTION_TOKENS.get(slot[-1])
+        if pattern is None:
+            return False
+        match = pattern.match(text, pos)
         if not match:
             return False
         spans.append((pos, match.end(), slot[-1]))
         pos = match.end()
-    return _ts_literal_signature(text, spans) == signature
+    return _ts_projection_signature(text, spans) == signature
 
 
 def _extract_code_graph(
@@ -4078,7 +4133,7 @@ def _extract_code_graph(
     previous = previous or {}
     go_symbols: dict[str, list[str]] = {}
     use_server: set[str] = set()
-    ts_literals: dict[str, str] = {}
+    ts_projection: dict[str, str] = {}
     pending: dict[str, set[str]] = collections.defaultdict(set)
     edges: dict[str, set[str]] = collections.defaultdict(set)
     runtime_edges: dict[str, set[str]] = collections.defaultdict(set)
@@ -4167,10 +4222,10 @@ def _extract_code_graph(
                 use_server.add(rel)
             # A token-value-only change can reuse the verified AST projection.
             # Changes to module membership always rerun resolution.
-            signature = previous.get("ts_literals", {}).get(rel)
+            signature = previous.get("ts_projection", {}).get(rel)
             if prior_nodes is not None and signature and _same_ts_projection(txt, signature):
                 ts_parser = "typescript-ast"
-                ts_literals[rel] = signature
+                ts_projection[rel] = signature
                 old = prior_nodes[rel]
                 if old.get("imports"):
                     edges[rel].update(old["imports"])
@@ -4257,10 +4312,10 @@ def _extract_code_graph(
         for rel, txt in ts_sources.items():
             if rel in ts_parsed:
                 rec = ts_parsed[rel]
-                if rec.get("literal_spans"):
-                    sig = _ts_literal_signature(txt, rec["literal_spans"])
+                if rec.get("projection_spans"):
+                    sig = _ts_projection_signature(txt, rec["projection_spans"])
                     if sig:
-                        ts_literals[rel] = sig
+                        ts_projection[rel] = sig
                 specs = rec.get("specs", [])
                 type_specs = rec.get("type_specs", [])
                 epkgs = rec.get("ext_pkgs", [])
@@ -4470,6 +4525,7 @@ def _extract_code_graph(
 
     # 3. Python extraction (stdlib ast)
     if py_files:
+        import ast
         py_mod_to_file: dict[str, str] = {}
         all_py = py_files if only is None else sorted(
             (f for f in mat_set if f.endswith(".py") and not f.startswith(("vendor/", "public/", ".next/", "dist/", "build/"))),
@@ -4645,7 +4701,7 @@ def _extract_code_graph(
         "ts_ctx": ts_ctx,
         "ts_sym_info": ts_sym_info,
         "go_symbols": go_symbols,
-        "ts_literals": ts_literals,
+        "ts_projection": ts_projection,
         "use_server": sorted(use_server),
         "pending": {k: sorted(v) for k, v in pending.items()},
     }
@@ -6538,7 +6594,7 @@ def _analysis_facts(cg: dict, has_sql: bool, cron_callers: list[dict]) -> dict:
     No source bodies are retained. In particular a route's capped UI preview and
     a file's tested_by union cannot reconstruct the original URL references.
     """
-    facts = {key: cg[key] for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "use_server", "ts_literals")}
+    facts = {key: cg[key] for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "use_server", "ts_projection")}
     facts["cron_callers"] = cron_callers
     if has_sql:
         # Normalize sets/tuples once so fresh graphs and JSON artifacts use identical values.
@@ -7155,7 +7211,7 @@ def _set_links(obj: dict, key: str, values) -> None:
         obj.pop(key, None)
 
 
-def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str]) -> None:
+def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str]) -> set[str]:
     nodes = graph["nodes"]["files"]
     manifest = graph["nodes"]["context_manifest_routes"]
     always = any(r.get("name") == "always" for r in manifest)
@@ -7208,18 +7264,21 @@ def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str])
             graph[field] = ranking[field]
         graph["stats"].update(hubs=len(ranking["hubs"]), cycles=ranking["cycle_count"],
                               type_cycles=ranking["type_cycle_count"])
+    return affected
 
 
-def _patch_client_links(graph: dict, before: set[str]) -> None:
+def _patch_client_links(graph: dict, before: set[str]) -> set[str]:
     facts = graph["analysis"]
     nodes = graph["nodes"]
     calls, ui, cron, count = _attach_client_lineage(
         nodes["routes"], facts["client_api_refs"], facts["cron_callers"],
     )
-    for f in before | calls.keys():
+    affected = before | calls.keys()
+    for f in affected:
         if f in nodes["files"]:
             _set_links(nodes["files"][f], "calls_routes", sorted(calls.get(f, ()))[:24])
     graph["stats"].update(ui_linked_routes=ui, cron_linked_routes=cron, top_half_edges=count)
+    return affected
 
 
 def _sql_cone(nodes: dict, changed: set[str], routes_by_file: dict) -> tuple | None:
@@ -7364,7 +7423,9 @@ def _patch_sql(
     return True
 
 
-def _apply_incremental_overlay(root: Path, state: _GitState, base_sha: str, graph: dict) -> bool:
+def _apply_incremental_overlay(
+    root: Path, state: _GitState, base_sha: str, graph: dict, *, dirty_rows: set[str] | None = None,
+) -> bool:
     """Patch one private CI graph without a repository scan or a partial parser batch."""
     delta = _tracked_delta(state, base_sha)
     if delta is None or "analysis" not in graph:
@@ -7409,17 +7470,19 @@ def _apply_incremental_overlay(root: Path, state: _GitState, base_sha: str, grap
         previous_clients = set(facts["client_api_refs"])
         clients_changed = bool(touched & previous_clients or cg["client_api_refs"])
         fresh = _analysis_facts(cg, "ts_symbols" in facts, facts["cron_callers"])
-        for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "ts_symbols", "ts_literals"):
+        for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "ts_symbols", "ts_projection"):
             if key not in fresh:
                 continue
             for path in touched:
                 facts[key].pop(path, None)
             facts[key].update(fresh[key])
-        _patch_code_nodes(graph, cg, files, touched)
+        affected = _patch_code_nodes(graph, cg, files, touched)
         if not _patch_sql(graph, root, files, cg, touched, refreshed, old_edges, old_symbols):
             return False
         if clients_changed or refreshed:
-            _patch_client_links(graph, previous_clients)
+            affected.update(_patch_client_links(graph, previous_clients))
+        if dirty_rows is not None:
+            dirty_rows.update(affected)
         if added or deleted:
             facts["unindexed"] = sorted(files - graph["nodes"]["files"].keys())
         stats.update(tracked_files=len(files), indexed_code_files=len(graph["nodes"]["files"]))
@@ -7427,6 +7490,52 @@ def _apply_incremental_overlay(root: Path, state: _GitState, base_sha: str, grap
     graph.update(tool_version=VERSION, git_head=state.head_sha, hydrated_base_sha=base_sha,
                  incremental_overlay=True, incremental_dirty_count=count)
     return True
+
+
+def _compact_overlay(graph: dict, digest: str, dirty_rows: set[str]) -> dict:
+    """Write changed file rows and parser facts only. Keep the public graph whole."""
+    nodes = graph["nodes"]
+    files = nodes["files"]
+    # A missing row (including a deleted file) is represented by a JSON null.
+    rows = {name: files.get(name) for name in sorted(dirty_rows)}
+    facts = {
+        key: {f: value[f] for f in rows if f in value} if isinstance(value, dict) else value
+        for key, value in graph["analysis"].items()
+    }
+    patch = {**graph, "nodes": {**nodes, "files": rows}, "analysis": facts}
+    return {"_ci_delta": patch, "base_sha256": digest}
+
+
+def _replay_cached_overlay(payload: dict) -> dict | None:
+    """Reconstruct a private graph only from the exact artifact the patch used."""
+    try:
+        graph = payload["_ci_delta"]
+        if not graph["incremental_overlay"] or graph["hydrated_base_sha"] != graph["hydrated_sha"]:
+            return None
+        digest = hashlib.sha256()
+        base = _ci_cache_load(graph["repo"], graph["hydrated_base_sha"], digest=digest)
+        if not base or digest.hexdigest() != payload["base_sha256"]:
+            return None
+        files = base["nodes"]["files"]
+        rows = graph["nodes"]["files"]
+        for name, row in rows.items():
+            if row is None:
+                files.pop(name, None)
+            else:
+                files[name] = row
+        if len(files) != graph["stats"]["indexed_code_files"]:
+            return None
+        graph["nodes"]["files"] = files
+        for key, changes in graph["analysis"].items():
+            if isinstance(changes, dict):
+                records = base["analysis"][key]
+                for name in rows:
+                    records.pop(name, None)
+                records.update(changes)
+                graph["analysis"][key] = records
+        return graph
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None
 
 # --- BEGIN MODULE: _60_sqlite_index.py ---
 # Optional, immutable query index. The full JSON graph remains authoritative.
@@ -9081,6 +9190,7 @@ def _group_tests_by_runner(
     tests: list[str], stacks: list[str], root_res: Path | None = None
 ) -> tuple[dict[str, list[str]], str | None]:
     """Keep repo-relative paths in JSON and run each group from its own module root."""
+    import shlex
     groups: dict[str, dict[Path, list[str]]] = collections.defaultdict(lambda: collections.defaultdict(list))
     manifest_cache: dict[str, str | None] = {}
 
@@ -9562,9 +9672,9 @@ def _risk_exposure(nd, f_routes, tables, rpcs, ref_index):
         else:
             dr, _ = _resolve_sql_rpc_ref(raw_r, rpcs, ref_index)
             resolved_rpcs.update(dr)
-    q_rr: collections.deque[tuple[str, int]] = collections.deque((rk0, 0) for rk0 in sorted(resolved_rpcs))
-    while q_rr:
-        cur_rk, d_rr = q_rr.popleft()
+    # Appending newly discovered RPCs preserves breadth-first traversal.
+    q_rr = [(key, 0) for key in sorted(resolved_rpcs)]
+    for cur_rk, d_rr in q_rr:
         rv_rr = rpcs.get(cur_rk) or {}
         for tk_via in rv_rr.get("referenced_tables") or []:
             if tk_via in tables:
@@ -9617,21 +9727,29 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
     scored = []
     no_exposure = (0, 0, 0, 0, 0, 0, False, False, False)
     for rel, nd in files.items():
+        incoming = nd.get("imported_by")
+        routes_for_file = routes_by_file.get(rel, ())
+        has_sql = "sql_tables" in nd or "sql_rpcs" in nd
+        if not (incoming or routes_for_file or has_sql or rel in hub_pr or rel in cycle_files):
+            continue  # No component can contribute any points.
         kind = nd.get("kind") or _classify_file_kind(rel)
         if kind in ("test", "workflow", "sql-migration") or _is_nonprod_fixture_file(rel):
             continue
-        in_deg = len(nd.get("imported_by") or ())
-        pr = hub_pr.get(rel, 0.0)
-        score = min(30.0, in_deg * 0.5 + (10.0 if pr >= 0.01 else (5.0 if pr > 0 else 0.0)))
-        routes_for_file = routes_by_file.get(rel, ())
+        in_deg = len(incoming) if incoming else 0
+        score = in_deg * 0.5
+        if rel in hub_pr:
+            pr = hub_pr[rel]
+            score += 10.0 if pr >= 0.01 else (5.0 if pr > 0 else 0.0)
+        if score > 30.0:
+            score = 30.0
         exposure = no_exposure
-        if routes_for_file or nd.get("sql_tables") or nd.get("sql_rpcs"):
+        if routes_for_file or has_sql:
             exposure = _risk_exposure(nd, routes_for_file, tables, rpcs, ref_index)
             nt, nr, rls, sec, ui, cron, ug, sr, unclassified = exposure
             score += 25 * ug + 20 * sr + 15 * unclassified
             score += min(25, nt * 3 + nr * 4 + rls * 10 + sec * 8)
             score += min(10, ui + cron * 2)
-        if not nd.get("tested_by") and (in_deg >= 5 or routes_for_file or exposure[0] or exposure[1]):
+        if (in_deg >= 5 or routes_for_file or exposure[0] or exposure[1]) and not nd.get("tested_by"):
             score += 15
         if rel in cycle_files:
             score += 15
@@ -9640,7 +9758,8 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
 
     top = []
     limit = max(1, min(200, top_n))
-    for neg_score, neg_deg, rel, exposure in sorted(scored)[:limit]:
+    scored.sort()
+    for neg_score, neg_deg, rel, exposure in scored[:limit]:
         in_deg = -neg_deg
         nt, nr, rls, sec, ui, cron, ug, sr, unclassified = exposure
         route_count = len(routes_by_file.get(rel, ()))
@@ -10823,6 +10942,7 @@ def _parse_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Na
         options = re.findall(r"--[\w-]+", parser.format_usage())
         hint = ""
         if token.startswith("-"):
+            import difflib
             match = difflib.get_close_matches(token, options, n=1, cutoff=0.7)
             if match:
                 hint = f" Did you mean {match[0]}?"
@@ -11057,6 +11177,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             return 3
         if args.staged:
             # Runner selection must inspect the same index snapshot as the graph.
+            import tempfile
             with tempfile.TemporaryDirectory(prefix="frm-staged-") as td:
                 snap_dir = Path(td).resolve()
                 snap_g, snap_err = _build_staged_snapshot_graph(root_res, snap_dir)
@@ -11461,6 +11582,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fleet-repo-map: MISSING {target_rel}", file=sys.stderr)
     elif stale and actual is not None:
         print(f"fleet-repo-map: STALE {target_rel}", file=sys.stderr)
+        import difflib
         diff = list(difflib.unified_diff(
             actual.replace("\r\n", "\n").splitlines(),
             rendered.splitlines(),

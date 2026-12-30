@@ -199,18 +199,33 @@ class OverlayTests(RepoCase):
         self.assertEqual(extract.call_args.kwargs["only"], {"lib/module.ts"})
         self.assert_patch()
 
-    def test_ast_literal_reuse_rejects_other_token_changes(self):
+    def test_ast_projection_reuse_rejects_other_token_changes(self):
         path = "src/value.ts"
         self.write(path, "export const foo = (n: number) => n + 1; export const ok = true;")
+        edge = "src/edge.ts"
+        source = ("export const scale = (k: number) => 7 * k;\n"
+                  "export const client = (id: number) => fetch('/api/' + id);\n"
+                  "export const nested = (k: number) => k + 2 + 3;\n")
+        self.write(edge, source)
         base = self.seed()
-        sig = base["analysis"]["ts_literals"][path]
+        sig = base["analysis"]["ts_projection"][path]
         self.assertTrue(maps._same_ts_projection("export const foo = (n: number) => n + 312; export const ok = false;", sig))
         for src in ("export const bar = (n: number) => n + 1; export const ok = true;",
                     "export const foo = (n: number) => n + 1.5; export const ok = true;",
                     "export const foo = (n: number) => n + 1; export const ok = true; fetch('/api/launch');"):
             self.assertFalse(maps._same_ts_projection(src, sig))
-        self.write(path, "export const foo = (n: number) => n + 312; export const ok = false;")
-        self.assert_patch()
+        updated = "export const foo = (n: number) => n - 312; export const ok = false;"
+        self.assertTrue(maps._same_ts_projection(updated, sig))
+        self.assertFalse(maps._same_ts_projection(updated.replace("n -", "n *"), sig))
+        self.assertFalse(maps._same_ts_projection(updated.replace("n -", "call(n) -"), sig))
+        sig = base["analysis"]["ts_projection"][edge]
+        for op in ("/", "%"):
+            self.assertTrue(maps._same_ts_projection(source.replace("7 *", "12 " + op), sig))
+        for before, after in (("7 *", "7 +"), ("+ id", "- id"), ("k + 2", "k - 2"), ("+ 3", "- 3")):
+            self.assertFalse(maps._same_ts_projection(source.replace(before, after), sig))
+        self.write(path, updated)
+        self.write(edge, source.replace("7 *", "12 %"))
+        self.assert_patch(2)
 
     def test_merge_base_rename_deleted_importer_and_type_cycle(self):
         self.write("src/a.ts", "export type A=number;")

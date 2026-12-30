@@ -27,8 +27,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import ast
-import difflib
 import fnmatch
 import gzip
 import hashlib
@@ -38,16 +36,13 @@ import errno
 import json
 import os
 import re
-import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import datetime
-import tempfile
 import urllib.parse
 import uuid
-import zipfile
 from pathlib import Path
 
 TOOL_VERSION = "2.5.0"

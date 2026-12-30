@@ -237,7 +237,7 @@ def _set_links(obj: dict, key: str, values) -> None:
         obj.pop(key, None)
 
 
-def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str]) -> None:
+def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str]) -> set[str]:
     nodes = graph["nodes"]["files"]
     manifest = graph["nodes"]["context_manifest_routes"]
     always = any(r.get("name") == "always" for r in manifest)
@@ -290,18 +290,21 @@ def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str])
             graph[field] = ranking[field]
         graph["stats"].update(hubs=len(ranking["hubs"]), cycles=ranking["cycle_count"],
                               type_cycles=ranking["type_cycle_count"])
+    return affected
 
 
-def _patch_client_links(graph: dict, before: set[str]) -> None:
+def _patch_client_links(graph: dict, before: set[str]) -> set[str]:
     facts = graph["analysis"]
     nodes = graph["nodes"]
     calls, ui, cron, count = _attach_client_lineage(
         nodes["routes"], facts["client_api_refs"], facts["cron_callers"],
     )
-    for f in before | calls.keys():
+    affected = before | calls.keys()
+    for f in affected:
         if f in nodes["files"]:
             _set_links(nodes["files"][f], "calls_routes", sorted(calls.get(f, ()))[:24])
     graph["stats"].update(ui_linked_routes=ui, cron_linked_routes=cron, top_half_edges=count)
+    return affected
 
 
 def _sql_cone(nodes: dict, changed: set[str], routes_by_file: dict) -> tuple | None:
@@ -446,7 +449,9 @@ def _patch_sql(
     return True
 
 
-def _apply_incremental_overlay(root: Path, state: _GitState, base_sha: str, graph: dict) -> bool:
+def _apply_incremental_overlay(
+    root: Path, state: _GitState, base_sha: str, graph: dict, *, dirty_rows: set[str] | None = None,
+) -> bool:
     """Patch one private CI graph without a repository scan or a partial parser batch."""
     delta = _tracked_delta(state, base_sha)
     if delta is None or "analysis" not in graph:
@@ -491,17 +496,19 @@ def _apply_incremental_overlay(root: Path, state: _GitState, base_sha: str, grap
         previous_clients = set(facts["client_api_refs"])
         clients_changed = bool(touched & previous_clients or cg["client_api_refs"])
         fresh = _analysis_facts(cg, "ts_symbols" in facts, facts["cron_callers"])
-        for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "ts_symbols", "ts_literals"):
+        for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "ts_symbols", "ts_projection"):
             if key not in fresh:
                 continue
             for path in touched:
                 facts[key].pop(path, None)
             facts[key].update(fresh[key])
-        _patch_code_nodes(graph, cg, files, touched)
+        affected = _patch_code_nodes(graph, cg, files, touched)
         if not _patch_sql(graph, root, files, cg, touched, refreshed, old_edges, old_symbols):
             return False
         if clients_changed or refreshed:
-            _patch_client_links(graph, previous_clients)
+            affected.update(_patch_client_links(graph, previous_clients))
+        if dirty_rows is not None:
+            dirty_rows.update(affected)
         if added or deleted:
             facts["unindexed"] = sorted(files - graph["nodes"]["files"].keys())
         stats.update(tracked_files=len(files), indexed_code_files=len(graph["nodes"]["files"]))
@@ -509,3 +516,49 @@ def _apply_incremental_overlay(root: Path, state: _GitState, base_sha: str, grap
     graph.update(tool_version=VERSION, git_head=state.head_sha, hydrated_base_sha=base_sha,
                  incremental_overlay=True, incremental_dirty_count=count)
     return True
+
+
+def _compact_overlay(graph: dict, digest: str, dirty_rows: set[str]) -> dict:
+    """Write changed file rows and parser facts only. Keep the public graph whole."""
+    nodes = graph["nodes"]
+    files = nodes["files"]
+    # A missing row (including a deleted file) is represented by a JSON null.
+    rows = {name: files.get(name) for name in sorted(dirty_rows)}
+    facts = {
+        key: {f: value[f] for f in rows if f in value} if isinstance(value, dict) else value
+        for key, value in graph["analysis"].items()
+    }
+    patch = {**graph, "nodes": {**nodes, "files": rows}, "analysis": facts}
+    return {"_ci_delta": patch, "base_sha256": digest}
+
+
+def _replay_cached_overlay(payload: dict) -> dict | None:
+    """Reconstruct a private graph only from the exact artifact the patch used."""
+    try:
+        graph = payload["_ci_delta"]
+        if not graph["incremental_overlay"] or graph["hydrated_base_sha"] != graph["hydrated_sha"]:
+            return None
+        digest = hashlib.sha256()
+        base = _ci_cache_load(graph["repo"], graph["hydrated_base_sha"], digest=digest)
+        if not base or digest.hexdigest() != payload["base_sha256"]:
+            return None
+        files = base["nodes"]["files"]
+        rows = graph["nodes"]["files"]
+        for name, row in rows.items():
+            if row is None:
+                files.pop(name, None)
+            else:
+                files[name] = row
+        if len(files) != graph["stats"]["indexed_code_files"]:
+            return None
+        graph["nodes"]["files"] = files
+        for key, changes in graph["analysis"].items():
+            if isinstance(changes, dict):
+                records = base["analysis"][key]
+                for name in rows:
+                    records.pop(name, None)
+                records.update(changes)
+                graph["analysis"][key] = records
+        return graph
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None
