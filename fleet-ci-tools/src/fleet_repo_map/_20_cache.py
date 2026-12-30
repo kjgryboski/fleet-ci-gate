@@ -157,7 +157,12 @@ def _evict_cache_dir_fd(
         with os.scandir(dfd) as it:
             for ent in it:
                 name = ent.name
-                is_tmp = name.startswith(".") and name.endswith(".tmp")
+                # Writers use .<name>.<nonce>.tmp or .<name>.<pid>.<nonce>.tmp.
+                is_tmp = name.startswith(".") and name.endswith(".tmp") and any(
+                    eff_re.fullmatch(name[1:].rsplit(".", parts)[0]) for parts in (2, 3)
+                )
+                if eff_re is LIVE_CACHE_FILE_RE and re.fullmatch(r"\.[A-Za-z0-9_-]+\.\d+\.tmp", name):
+                    is_tmp = True  # legacy live writer
                 is_cache = bool(eff_re.fullmatch(name))
                 if not is_cache and not is_tmp:
                     continue
@@ -429,6 +434,9 @@ def _compute_live_fingerprint(
             # A tracked link can change destination without a status change.
             return None
         h.update(state.ls_files)
+        for rel in state.ignored:
+            if _discovery_path(rel):
+                h.update(b"ignored:" + os.fsencode(rel) + b"\0")
         for xy, rel, old in state.changes:
             if _match_cleanroom(rel) or (old and _match_cleanroom(old)):
                 return None
@@ -684,7 +692,7 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
                 with os.fdopen(fd, "rb") as fh:
                     fd = -1
                     with gzip.GzipFile(fileobj=fh, mode="rb") as gzf:
-                        # The sorted envelope puts the fingerprint before the graph.
+                        # The envelope puts the fingerprint before the graph.
                         # Reject a stale entry without decoding thousands of file nodes.
                         prefix = gzf.read(160)
                         match = re.search(rb'"_fingerprint":"([0-9a-f]{64})"', prefix)
@@ -720,13 +728,44 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
             ):
                 continue
             try:
-                os.utime(fname, None, dir_fd=dfd, follow_symlinks=False)  # dir_fd + no-follow LRU touch
+                # Repeated JSON reads within a minute should not invalidate a
+                # sidecar tied to this file's mtime. Keep short TTLs sliding.
+                if LIVE_CACHE_TTL_S < 120 or time.time() - st.st_mtime >= 60:
+                    os.utime(fname, None, dir_fd=dfd, follow_symlinks=False)
             except OSError:
                 pass
             return data.get("payload")
         finally:
             os.close(dfd)
     return None
+
+
+def _evict_cache_family(
+    dfd: int, directories: list[Path], name: str, max_files: int, max_bytes: int, ttl_s: int, owned_re,
+) -> None:
+    """Apply a shared budget across the active directory and distinct fallbacks."""
+    def trim(fd, keep):
+        nonlocal max_files, max_bytes
+        count, size = _evict_cache_dir_fd(fd, keep_name=keep, max_files=max_files, max_bytes=max_bytes,
+                                          ttl_s=ttl_s, owned_re=owned_re)
+        max_files = max(0, max_files - count)
+        max_bytes = max(0, max_bytes - size)
+
+    trim(dfd, name)
+    current = os.fstat(dfd)
+    seen = {(current.st_dev, current.st_ino)}
+    for path in directories:
+        other = _open_verified_private_dir_safe(path, create=False)
+        if other is None:
+            continue
+        try:
+            st = os.fstat(other)
+            identity = (st.st_dev, st.st_ino)
+            if identity not in seen:
+                seen.add(identity)
+                trim(other, None)
+        finally:
+            os.close(other)
 
 
 def _live_cache_save(root_res: Path, kind: str, mode: str, target_rel: str, fp: str, payload: dict) -> None:
@@ -741,7 +780,6 @@ def _live_cache_save(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
             "payload": payload,
         },
         separators=(",", ":"),
-        sort_keys=True,
     ).encode("utf-8")
     if len(blob_raw) > LIVE_CACHE_MAX_DECOMPRESSED:
         return
@@ -769,30 +807,8 @@ def _live_cache_save(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp_name, fname, src_dir_fd=dfd, dst_dir_fd=dfd)
-            active_files, active_bytes = _evict_cache_dir_fd(
-                dfd, keep_name=fname, max_files=LIVE_CACHE_MAX_FILES, max_bytes=LIVE_CACHE_MAX_BYTES
-            )
-            active_st = os.fstat(dfd)
-            seen_ids: set[tuple[int, int]] = {(active_st.st_dev, active_st.st_ino)}
-            rem_files = max(0, LIVE_CACHE_MAX_FILES - active_files)
-            rem_bytes = max(0, LIVE_CACHE_MAX_BYTES - active_bytes)
-            for other_d in cands:
-                odfd = _open_verified_private_dir_safe(other_d, create=False)
-                if odfd is None:
-                    continue
-                try:
-                    ost = os.fstat(odfd)
-                    oid = (ost.st_dev, ost.st_ino)
-                    if oid in seen_ids:
-                        continue
-                    seen_ids.add(oid)
-                    ofiles, obytes = _evict_cache_dir_fd(
-                        odfd, keep_name=None, max_files=rem_files, max_bytes=rem_bytes
-                    )
-                    rem_files = max(0, rem_files - ofiles)
-                    rem_bytes = max(0, rem_bytes - obytes)
-                finally:
-                    os.close(odfd)
+            _evict_cache_family(dfd, cands, fname, LIVE_CACHE_MAX_FILES, LIVE_CACHE_MAX_BYTES,
+                                LIVE_CACHE_TTL_S, LIVE_CACHE_FILE_RE)
             return
         except OSError:
             if fd >= 0:

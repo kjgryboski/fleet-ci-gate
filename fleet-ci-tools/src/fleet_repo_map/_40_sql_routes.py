@@ -79,7 +79,27 @@ def _sql_rpc_schema_name(key: str) -> str:
     return key.split("(", 1)[0].strip().lower()
 
 
-def _match_sql_rpcs(sql_rpcs: dict[str, dict], query: str) -> list[tuple[str, dict]]:
+def _build_sql_ref_index(sql_tables: dict, sql_rpcs: dict) -> dict:
+    """Group active objects once. Keep all schemas and overloads in each bucket."""
+    by_name: dict[tuple[str, str], dict] = collections.defaultdict(dict)
+    for key, obj in sorted(sql_tables.items()):
+        if not obj.get("dropped"):
+            by_name["table", key.lower().rsplit(".", 1)[-1]][key] = obj
+    for key, obj in sorted(sql_rpcs.items()):
+        if not obj.get("dropped"):
+            by_name["rpc", _sql_rpc_base_name(key)][key] = obj
+    return dict(by_name)
+
+
+def _sql_bucket(records, index: dict | None, kind: str, name: str):
+    if index is not None:
+        return index.get((kind, name), {}).items()
+    if isinstance(records, _IndexedRecords):
+        return records.by_name(name)
+    return sorted(records.items())
+
+
+def _match_sql_rpcs(sql_rpcs: dict[str, dict], query: str, index: dict | None = None) -> list[tuple[str, dict]]:
     """Match signature-keyed sql_rpcs for explicit user CLI queries (`slice`/`blast-radius`)."""
     q = query.strip().lower()
     if not q:
@@ -89,7 +109,7 @@ def _match_sql_rpcs(sql_rpcs: dict[str, dict], query: str) -> list[tuple[str, di
     has_schema = "." in q_no_sig
     exact: list[tuple[str, dict]] = []
     by_name: list[tuple[str, dict]] = []
-    for k, rec in sorted(sql_rpcs.items()):
+    for k, rec in _sql_bucket(sql_rpcs, index, "rpc", _sql_rpc_base_name(q)):
         if rec.get("dropped"):
             continue
         kl = k.lower()
@@ -106,6 +126,7 @@ def _match_sql_rpcs(sql_rpcs: dict[str, dict], query: str) -> list[tuple[str, di
 def _resolve_sql_rpc_ref(
     raw_ref: str,
     sql_rpcs: dict[str, dict],
+    index: dict | None = None,
 ) -> tuple[list[str], list[str]]:
     """Resolve a route `.rpc(raw_ref)` reference into `(definitive_keys, ambiguous_candidates)`.
 
@@ -118,7 +139,7 @@ def _resolve_sql_rpc_ref(
     q = raw_ref.strip().lower()
     if not q:
         return [], []
-    matches = _match_sql_rpcs(sql_rpcs, q)
+    matches = _match_sql_rpcs(sql_rpcs, q, index)
     if not matches:
         return [], []
     q_no_sig = q.split("(", 1)[0]
@@ -134,12 +155,13 @@ def _resolve_sql_rpc_ref(
     return [], keys
 
 
-def _match_sql_tables_query(sql_tables: dict[str, dict], query: str) -> list[str]:
+def _match_sql_tables_query(sql_tables: dict[str, dict], query: str, index: dict | None = None) -> list[str]:
     """Match active tables for explicit user CLI queries (`slice`/`blast-radius`)."""
     ref = query.strip().lower()
     if not ref:
         return []
-    active = [tk for tk, tv in sorted(sql_tables.items()) if not tv.get("dropped")]
+    bucket = _sql_bucket(sql_tables, index, "table", ref.rsplit(".", 1)[-1])
+    active = [tk for tk, tv in bucket if not tv.get("dropped")]
     if "." in ref:
         return [tk for tk in active if tk.lower() == ref]
     return [tk for tk in active if tk.lower() == ref or tk.lower().split(".")[-1] == ref]
@@ -148,6 +170,7 @@ def _match_sql_tables_query(sql_tables: dict[str, dict], query: str) -> list[str
 def _resolve_sql_table_ref(
     raw_ref: str,
     sql_tables: dict[str, dict],
+    index: dict | None = None,
 ) -> tuple[list[str], list[str]]:
     """Resolve a route `.from(raw_ref)` reference into `(definitive_keys, ambiguous_candidates)`.
 
@@ -160,10 +183,9 @@ def _resolve_sql_table_ref(
     ref = raw_ref.strip().lower()
     if not ref:
         return [], []
-    active = [tk for tk, tv in sorted(sql_tables.items()) if not tv.get("dropped")]
+    matches = _match_sql_tables_query(sql_tables, ref, index)
     if "." in ref:
-        return [tk for tk in active if tk.lower() == ref], []
-    matches = [tk for tk in active if tk.lower() == ref or tk.lower().split(".")[-1] == ref]
+        return matches, []
     if not matches:
         return [], []
     pub = [tk for tk in matches if tk.lower() == f"public.{ref}"]
@@ -869,6 +891,7 @@ def _extract_service_and_go_sql_refs(
     """Extract direct SQL table & RPC references from non-route TS/JS/Go service files."""
     if not active_sql_tables and not active_sql_funcs:
         return {}, {}
+    ref_index = _build_sql_ref_index(active_sql_tables, active_sql_funcs)
     known_table_names: set[str] = set()
     sqlite_sym_to_key: dict[str, str] = {}
     for tk, tv in active_sql_tables.items():
@@ -1038,12 +1061,12 @@ def _extract_service_and_go_sql_refs(
                     scopes[-1][vname] = sval
                 elif kind == "from":
                     tref = _qualify_svc_call(payload)  # type: ignore[arg-type]
-                    def_tks, _ = _resolve_sql_table_ref(tref, active_sql_tables)
+                    def_tks, _ = _resolve_sql_table_ref(tref, active_sql_tables, ref_index)
                     for tk in def_tks:
                         file_tables[rel].add(tk)
                 elif kind == "rpc":
                     rref = _qualify_svc_call(payload)  # type: ignore[arg-type]
-                    def_rks, _ = _resolve_sql_rpc_ref(rref, active_sql_funcs)
+                    def_rks, _ = _resolve_sql_rpc_ref(rref, active_sql_funcs, ref_index)
                     for rk in def_rks:
                         file_rpcs[rel].add(rk)
         if sqlite_sym_to_key and ("/db/schema" in txt or "db/schema" in txt or "drizzle" in txt):
@@ -1075,20 +1098,20 @@ def _extract_service_and_go_sql_refs(
                     tname = sm.group(2).lower()
                     if tname in known_table_names:
                         raw_ref = f"{sch}.{tname}" if sch else tname
-                        def_tks, _ = _resolve_sql_table_ref(raw_ref, active_sql_tables)
+                        def_tks, _ = _resolve_sql_table_ref(raw_ref, active_sql_tables, ref_index)
                         for tk in def_tks:
                             file_tables[rel].add(tk)
                 if "tbl(" in txt:
                     for tm in tbl_helper_re.finditer(txt):
                         tname = tm.group(1).lower()
                         if tname in known_table_names:
-                            def_tks, _ = _resolve_sql_table_ref(tname, active_sql_tables)
+                            def_tks, _ = _resolve_sql_table_ref(tname, active_sql_tables, ref_index)
                             for tk in def_tks:
                                 file_tables[rel].add(tk)
                 for cm in re.finditer(r"\bconst\s+[A-Z][A-Z0-9_]*TABLE[A-Z0-9_]*\s*=\s*['\"]([a-z][a-z0-9_]*)['\"]", txt):
                     tname = cm.group(1).lower()
                     if tname in known_table_names:
-                        def_tks, _ = _resolve_sql_table_ref(tname, active_sql_tables)
+                        def_tks, _ = _resolve_sql_table_ref(tname, active_sql_tables, ref_index)
                         for tk in def_tks:
                             file_tables[rel].add(tk)
 
@@ -1110,7 +1133,7 @@ def _extract_service_and_go_sql_refs(
                 tname = m.group(2).lower()
                 if tname in known_table_names:
                     raw_ref = f"{sch}.{tname}" if sch else tname
-                    def_tks, _ = _resolve_sql_table_ref(raw_ref, active_sql_tables)
+                    def_tks, _ = _resolve_sql_table_ref(raw_ref, active_sql_tables, ref_index)
                     for tk in def_tks:
                         file_tables[rel].add(tk)
         if known_rpc_names:
@@ -1119,7 +1142,7 @@ def _extract_service_and_go_sql_refs(
                 rname = m.group(2).lower()
                 if rname in known_rpc_names:
                     raw_ref = f"{sch}.{rname}" if sch else rname
-                    def_rks, _ = _resolve_sql_rpc_ref(raw_ref, active_sql_funcs)
+                    def_rks, _ = _resolve_sql_rpc_ref(raw_ref, active_sql_funcs, ref_index)
                     for rk in def_rks:
                         file_rpcs[rel].add(rk)
 
@@ -1535,6 +1558,7 @@ def _attach_turso_routes(routes_items: list[dict], turso_callers: dict) -> None:
 
 def _route_sql_links(routes_items: list[dict], active_sql_tables: dict, active_sql_funcs: dict) -> tuple:
     """Compute direct route caller summaries, keeping ambiguous refs separate."""
+    ref_index = _build_sql_ref_index(active_sql_tables, active_sql_funcs)
     rpc_callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
     rpc_seen_files: dict[str, set[str]] = collections.defaultdict(set)
     rpc_ambig_by_key: dict[str, list[dict]] = collections.defaultdict(list)
@@ -1560,7 +1584,7 @@ def _route_sql_links(routes_items: list[dict], active_sql_tables: dict, active_s
         }
         pending_rpc_ambig: list[tuple[str, str]] = []
         for rpc_name in it.get("rpcs", []):
-            def_rks, amb_rks = _resolve_sql_rpc_ref(rpc_name, active_sql_funcs)
+            def_rks, amb_rks = _resolve_sql_rpc_ref(rpc_name, active_sql_funcs, ref_index)
             for rk in def_rks:
                 if f not in rpc_seen_files[rk]:
                     rpc_seen_files[rk].add(f)
@@ -1573,7 +1597,7 @@ def _route_sql_links(routes_items: list[dict], active_sql_tables: dict, active_s
                 rpc_ambig_by_key[rk].append({**summary, "raw_ref": rpc_name})
         pending_tbl_ambig: list[tuple[str, str]] = []
         for tbl_name in it.get("tables", []):
-            def_tks, amb_tks = _resolve_sql_table_ref(tbl_name, active_sql_tables)
+            def_tks, amb_tks = _resolve_sql_table_ref(tbl_name, active_sql_tables, ref_index)
             for tk in def_tks:
                 if f not in table_seen_files[tk]:
                     table_seen_files[tk].add(f)
@@ -1893,7 +1917,7 @@ def _code_file_node(
 def build_repo_graph(
     root_res: Path, *, no_cache: bool = False, use_live_cache: bool = False,
     repo_name_override: str | None = None, state: _GitState | None = None,
-    info: _GitInfo | None = None,
+    info: _GitInfo | None = None, fingerprint: str | None = None,
 ) -> tuple[dict, bool]:
     """Build unified schema-v1 repo-graph.json stitching code, routes and SQL."""
     fp: str | None = None
@@ -1902,7 +1926,7 @@ def build_repo_graph(
             info = _check_git_cleanroom(root_res)
         state = state or _collect_git_state(root_res, info)
         if state is not None:
-            fp = _compute_live_fingerprint(root_res, "graph", "full", "", state)
+            fp = fingerprint or _compute_live_fingerprint(root_res, "graph", "full", "", state)
         if fp:
             cached = _live_cache_load(root_res, "graph", "full", "", fp)
             if isinstance(cached, dict) and cached.get("schema_version") == GRAPH_SCHEMA_VERSION and not cached.get("incomplete"):

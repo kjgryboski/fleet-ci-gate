@@ -31,3 +31,20 @@ up to 50 NUL-terminated repository-relative paths. This command bypasses caches.
 ```sh
 printf '%s\0' src/app/api/example/route.ts | route-auth-map analyze-files --root . --files-from - --json
 ```
+
+## Fast local queries
+
+`health`, `risk-rank`, `slice`, `blast-radius`, `diff-impact`, `tests-for`, `pack`
+and `brief` can read an immutable SQLite index in the private live cache directory.
+A clean hydrated checkout uses the repository name and commit in the filename.
+Other checkouts use the live fingerprint. An incremental edit is indexed on first
+reuse so a series of edits does not rewrite a large index at each save.
+`graph`, `fleet-graph` and `overlay` continue to use JSON. Missing SQLite support,
+corruption or a mismatched index falls back to the normal graph path. The index
+budget is 16 files, 128 MiB and 14 days. `--no-cache` bypasses all graph caches.
+
+The executable uses `env -S` and Python's isolated source loader to reuse the
+interpreter's standard bytecode cache beside the installed tool when writable.
+The image includes GNU coreutils for this launch mode. To run on systems without
+`env -S`, invoke `python3 bin/fleet-repo-map` directly. Both entry points execute
+the same generated Python source and require no daemon.

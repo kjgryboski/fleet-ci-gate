@@ -675,6 +675,8 @@ def _is_test_file(rel: str) -> bool:
 def _is_nonprod_fixture_file(rel: str) -> bool:
     """Detect non-production test fixtures / synthetic local harnesses (never counted as prod SQL callers)."""
     low = rel.lower()
+    if "fixture" not in low and "real-local" not in low and "src/test" not in low:
+        return False
     if "/static-rule-fixtures/" in low or low.startswith("config/static-rule-fixtures/"):
         return True
     if "/__fixtures__/" in low or low.startswith("__fixtures__/"):

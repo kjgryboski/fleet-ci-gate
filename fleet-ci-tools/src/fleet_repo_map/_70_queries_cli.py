@@ -14,7 +14,8 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
     if q_norm in files_map:
         matched_files = [q_norm]
     else:
-        for r in routes:
+        candidates = routes.matching(q, q_norm) if isinstance(routes, _IndexedRoutes) else routes
+        for r in candidates:
             if r.get("route") == q or r.get("route") == "/" + q_norm.lstrip("/") or r.get("file") == q_norm:
                 matched_routes.append(r)
                 if r.get("file") and r["file"] not in matched_files:
@@ -37,12 +38,15 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
                         if cf and cf not in matched_files:
                             matched_files.append(cf)
         if not matched_files and not direct_rpcs and not direct_tables:
-            cands = [f for f in files_map if f.endswith("/" + q_norm) or f == q_norm or q_norm in f]
-            matched_files = sorted(cands)[:10]
+            if isinstance(files_map, _IndexedRecords):
+                matched_files = files_map.matching_paths(q_norm)
+            else:
+                matched_files = sorted(f for f in files_map if q_norm in f)[:10]
 
     if not matched_routes:
         routes_by_file: dict[str, list[dict]] = collections.defaultdict(list)
-        for r in routes:
+        candidates = routes.for_files(matched_files) if isinstance(routes, _IndexedRoutes) else routes
+        for r in candidates:
             if r.get("file"):
                 routes_by_file[r["file"]].append(r)
         for mf in matched_files:
@@ -128,7 +132,12 @@ def _query_slice(graph: dict, target: str, hops: int = 1) -> dict:
             for rk in nd.get("sql_rpcs", []):
                 if rk in sql_rpcs and rk not in rpcs_seen:
                     rpcs_seen[rk] = sql_rpcs[rk]
-        for tk, tv in sql_tables.items():
+        if isinstance(sql_tables, _IndexedRecords):
+            keys = {key for f in mf_set for key in sql_tables.for_file(f, "sqlite_caller")}
+            candidates = ((k, sql_tables[k]) for k in sorted(keys))
+        else:
+            candidates = sql_tables.items()
+        for tk, tv in candidates:
             if tv.get("dialect") == "sqlite" and tk not in tables_seen:
                 if any(rc.get("file") in mf_set for rc in tv.get("route_callers", [])):
                     tables_seen[tk] = tv
@@ -186,11 +195,14 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     matched_rpcs: dict[str, dict] = {}
     has_sig_q = "(" in q_low
     has_schema_q = (not is_file_q) and ("." in (q_low.split("(", 1)[0] if has_sig_q else q_low))
+    ref_index = None
     if not is_file_q:
+        if not isinstance(sql_tables, _IndexedRecords):
+            ref_index = _build_sql_ref_index(sql_tables, sql_rpcs)
         if not has_sig_q:
-            for tk in _match_sql_tables_query(sql_tables, q):
+            for tk in _match_sql_tables_query(sql_tables, q, ref_index):
                 matched_tables[tk] = sql_tables[tk]
-        for rk, rv in _match_sql_rpcs(sql_rpcs, q):
+        for rk, rv in _match_sql_rpcs(sql_rpcs, q, ref_index):
             matched_rpcs[rk] = rv
 
     matched_table_keys = set(matched_tables.keys())
@@ -200,7 +212,8 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
     ambiguous_routes: list[dict] = []
     seen_rf: set[str] = set()
     seen_ambig_rf: set[str] = set()
-    for it in routes:
+    candidates = routes.blast(q_low, q_rel.lower(), q_short) if isinstance(routes, _IndexedRoutes) else routes
+    for it in candidates:
         r_rpcs_raw = {x.lower() for x in it.get("rpcs", [])}
         r_tbls_raw = {x.lower() for x in it.get("tables", [])}
         r_def_rpcs: set[str] = set()
@@ -210,7 +223,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         for rn in it.get("rpcs", []):
             if not matched_rpc_keys or _sql_rpc_base_name(rn) != q_short:
                 continue
-            dr, ar = _resolve_sql_rpc_ref(rn, sql_rpcs)
+            dr, ar = _resolve_sql_rpc_ref(rn, sql_rpcs, ref_index)
             r_def_rpcs.update(dr)
             r_amb_rpcs.update(ar)
         r_def_tbls: set[str] = set()
@@ -218,7 +231,7 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         for tn in it.get("tables", []):
             if not matched_table_keys or tn.strip().lower().rsplit(".", 1)[-1] != q_short:
                 continue
-            dt, at = _resolve_sql_table_ref(tn, sql_tables)
+            dt, at = _resolve_sql_table_ref(tn, sql_tables, ref_index)
             r_def_tbls.update(dt)
             r_amb_tbls.update(at)
 
@@ -374,6 +387,10 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         for tr in tv.get("triggers", [])
     ]
 
+    route_keys = {(r.get("file"), r.get("route")) for r in impacted_routes + transitive_routes + via_rpc_routes}
+    if isinstance(routes, _IndexedRoutes):
+        routes = routes.for_files(f for f, _ in route_keys if f)
+    linked = [r for r in routes if (r.get("file"), r.get("route")) in route_keys]
     found = bool(matched_tables or matched_rpcs or impacted_routes or impacted_actions or (q_rel in files_map))
     return {
         "ok": found,
@@ -418,15 +435,13 @@ def _query_blast_radius(graph: dict, query: str) -> dict:
         "via_rpc_api_routes": via_rpc_routes,
         "ui_callers": sorted({
             uc
-            for rt in routes
-            if (rt.get("file"), rt.get("route")) in {(r.get("file"), r.get("route")) for r in impacted_routes + transitive_routes + via_rpc_routes}
+            for rt in linked
             for uc in (rt.get("ui_callers") or [])
         })[:60],
         "cron_callers": sorted(
             {
                 (str(cc.get("path", "")), str(cc.get("source", "")), str(cc.get("schedule", ""))): cc
-                for rt in routes
-                if (rt.get("file"), rt.get("route")) in {(r.get("file"), r.get("route")) for r in impacted_routes + transitive_routes + via_rpc_routes}
+                for rt in linked
                 for cc in (rt.get("cron_callers") or [])
             }.values(),
             key=lambda x: (str(x.get("path", "")), str(x.get("source", "")), str(x.get("schedule", ""))),
@@ -615,15 +630,6 @@ def _query_diff_impact(
     sql_tables = graph["nodes"]["sql_tables"]
     hub_files = {h["file"] for h in graph.get("hubs", [])[:10]}
 
-    route_by_file: dict[str, list[dict]] = collections.defaultdict(list)
-    for rt in routes:
-        rf = rt.get("file", "")
-        if rf:
-            route_by_file[rf].append(rt)
-        for hf in rt.get("handler_files") or []:
-            if hf and hf != rf:
-                route_by_file[hf].append(rt)
-
     norm_changed = [re.sub(r"^(?:\./)+", "", f.replace("\\", "/")) for f in changed_files if f]
     changed_details: list[dict] = []
     importers_1: set[str] = set()
@@ -642,12 +648,16 @@ def _query_diff_impact(
             risk_flags.add("workflow_change")
         if kind == "sql-migration" or cf.endswith(".sql"):
             risk_flags.add("migration_change")
-            for tk, tv in sql_tables.items():
-                if tv.get("file") == cf or cf in (tv.get("sql_files") or []):
-                    impacted_table_keys.add(tk)
-            for rk, rv in sql_rpcs.items():
-                if rv.get("file") == cf or cf in (rv.get("sql_files") or []) or cf in (rv.get("touched_files") or []) or cf in (rv.get("grant_files") or []):
-                    impacted_rpc_keys.add(rk)
+            if isinstance(sql_tables, _IndexedRecords):
+                impacted_table_keys.update(sql_tables.for_file(cf))
+                impacted_rpc_keys.update(sql_rpcs.for_file(cf))
+            else:
+                for tk, tv in sql_tables.items():
+                    if tv.get("file") == cf or cf in (tv.get("sql_files") or []):
+                        impacted_table_keys.add(tk)
+                for rk, rv in sql_rpcs.items():
+                    if rv.get("file") == cf or any(cf in (rv.get(k) or []) for k in ("sql_files", "touched_files", "grant_files")):
+                        impacted_rpc_keys.add(rk)
         if cf in hub_files:
             risk_flags.add("shared_core_hub")
         if _is_test_file(cf):
@@ -719,7 +729,18 @@ def _query_diff_impact(
             tests_set.update(files_map[rf].get("tested_by", []))
             docs_set.update(files_map[rf].get("governing_docs", []))
 
-    for f_hit in sorted(changed_set | importers_1 | importers_2):
+    hits = changed_set | importers_1 | importers_2
+    candidates = routes.for_files(hits, handlers=True) if isinstance(routes, _IndexedRoutes) else routes
+    route_by_file: dict[str, list[dict]] = collections.defaultdict(list)
+    for rt in candidates:
+        rf = rt.get("file", "")
+        if rf:
+            route_by_file[rf].append(rt)
+        for hf in rt.get("handler_files") or []:
+            if hf and hf != rf:
+                route_by_file[hf].append(rt)
+
+    for f_hit in sorted(hits):
         for rt in route_by_file.get(f_hit, []):
             _add_route(rt)
             for tn in rt.get("tables", []):
@@ -802,6 +823,8 @@ def _query_diff_impact(
     if touched_cycles:
         risk_flags.add("runtime_cycle_touched")
 
+    if isinstance(routes, _IndexedRoutes):
+        routes = routes.for_files(f for f, _ in seen_rt if f)
     return {
         "ok": True,
         "repo": graph["repo"],
@@ -1491,10 +1514,11 @@ def _build_pack(
     g_rpcs = nodes_g.get("sql_rpcs") or {}
     g_routes = nodes_g.get("routes") or []
     routes_by_url: dict[str, list[dict]] = collections.defaultdict(list)
-    for rt_g in g_routes:
-        ru = str(rt_g.get("route") or "")
-        if ru:
-            routes_by_url[ru].append(rt_g)
+    if not isinstance(g_routes, _IndexedRoutes):
+        for rt_g in g_routes:
+            ru = str(rt_g.get("route") or "")
+            if ru:
+                routes_by_url[ru].append(rt_g)
 
     all_paths: set[str] = set()
     all_routes: list[dict] = []
@@ -1588,7 +1612,8 @@ def _build_pack(
         m_ws_t = [re.match(r"^((?:web|apps)/[^/]+)/", mf) for mf in (sl.get("matched_files") or [])]
         t_ws_set = {m.group(1) for m in m_ws_t if m}
         for called_url in sl.get("calls_routes") or []:
-            for rt_c in routes_by_url.get(called_url, []):
+            candidates = g_routes.by_url(called_url) if isinstance(g_routes, _IndexedRoutes) else routes_by_url.get(called_url, [])
+            for rt_c in candidates:
                 m_ws_r = re.match(r"^((?:web|apps)/[^/]+)/", str(rt_c.get("file") or ""))
                 r_ws = m_ws_r.group(1) if m_ws_r else None
                 if t_ws_set and r_ws and r_ws not in t_ws_set:
@@ -1715,6 +1740,70 @@ def _build_pack(
     return payload, md
 
 
+def _risk_exposure(nd, f_routes, tables, rpcs, ref_index):
+    """Resolve SQL depth and exposure only for files with a route or SQL edge."""
+    f_tables = set(nd.get("sql_tables") or [])
+    f_rpcs = set(nd.get("sql_rpcs") or [])
+    ui_cnt = 0
+    cron_cnt = 0
+    has_sr = False
+    has_ug = False
+    has_unclass = False
+    for rt in f_routes:
+        f_tables.update(rt.get("tables") or [])
+        f_tables.update(rt.get("transitive_tables") or [])
+        f_rpcs.update(rt.get("rpcs") or [])
+        f_rpcs.update(rt.get("transitive_rpcs") or [])
+        ui_cnt += int(rt.get("ui_caller_count") or len(rt.get("ui_callers") or []))
+        cron_cnt += len(rt.get("cron_callers") or [])
+        if rt.get("uses_service_role"):
+            has_sr = True
+        if rt.get("has_unguarded_method"):
+            has_ug = True
+        if rt.get("auth_class") == "public-or-unclassified":
+            has_unclass = True
+
+    resolved_tables: set[str] = set()
+    for raw_t in f_tables:
+        if raw_t in tables:
+            resolved_tables.add(raw_t)
+        else:
+            dt, _ = _resolve_sql_table_ref(raw_t, tables, ref_index)
+            resolved_tables.update(dt)
+    resolved_rpcs: set[str] = set()
+    for raw_r in f_rpcs:
+        if raw_r in rpcs:
+            resolved_rpcs.add(raw_r)
+        else:
+            dr, _ = _resolve_sql_rpc_ref(raw_r, rpcs, ref_index)
+            resolved_rpcs.update(dr)
+    q_rr: collections.deque[tuple[str, int]] = collections.deque((rk0, 0) for rk0 in sorted(resolved_rpcs))
+    while q_rr:
+        cur_rk, d_rr = q_rr.popleft()
+        rv_rr = rpcs.get(cur_rk) or {}
+        for tk_via in rv_rr.get("referenced_tables") or []:
+            if tk_via in tables:
+                resolved_tables.add(tk_via)
+        if d_rr >= 6:
+            continue
+        for nxt_rk in rv_rr.get("referenced_rpcs") or []:
+            if nxt_rk in rpcs and nxt_rk not in resolved_rpcs:
+                resolved_rpcs.add(nxt_rk)
+                q_rr.append((nxt_rk, d_rr + 1))
+    f_tables = resolved_tables
+    f_rpcs = resolved_rpcs
+
+    rls_off = sum(
+        1 for t in f_tables
+        if (tv := tables.get(t)) and not tv.get("rls_enabled") and tv.get("dialect") != "sqlite"
+    )
+    sec_def = sum(
+        1 for r in f_rpcs
+        if (rv := rpcs.get(r)) and str(rv.get("security", "")).upper() == "DEFINER"
+    )
+    return len(f_tables), len(f_rpcs), rls_off, sec_def, ui_cnt, cron_cnt, has_ug, has_sr, has_unclass
+
+
 def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
     """Rank production files by composite risk (centrality x auth x SQL depth x untested x cycles x top-half exposure)."""
     nodes = graph.get("nodes") or {}
@@ -1722,6 +1811,7 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
     routes = nodes.get("routes") or []
     tables = nodes.get("sql_tables") or {}
     rpcs = nodes.get("sql_rpcs") or {}
+    ref_index = _build_sql_ref_index(tables, rpcs)
     hub_pr = {h.get("file"): float(h.get("pagerank") or 0.0) for h in (graph.get("hubs") or []) if h.get("file")}
     cycle_files: set[str] = set()
     for cy in graph.get("cycles") or []:
@@ -1737,135 +1827,74 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
             if hf and hf != rf:
                 routes_by_file[hf].append(rt)
 
-    scored: list[dict] = []
-    for rel, nd in sorted(files.items()):
-        if _is_test_file(rel) or _is_nonprod_fixture_file(rel) or nd.get("kind") in ("workflow", "sql-migration"):
+    # The common case is a plain module. Keep its sort key small and defer
+    # formatting reasons and allocating result dictionaries until after ranking.
+    scored = []
+    no_exposure = (0, 0, 0, 0, 0, 0, False, False, False)
+    for rel, nd in files.items():
+        kind = nd.get("kind") or _classify_file_kind(rel)
+        if kind in ("test", "workflow", "sql-migration") or _is_nonprod_fixture_file(rel):
             continue
-        in_deg = len(nd.get("imported_by") or [])
+        in_deg = len(nd.get("imported_by") or ())
         pr = hub_pr.get(rel, 0.0)
-        f_routes = routes_by_file.get(rel, [])
-        f_tables = set(nd.get("sql_tables") or [])
-        f_rpcs = set(nd.get("sql_rpcs") or [])
-        ui_cnt = 0
-        cron_cnt = 0
-        has_sr = False
-        has_ug = False
-        has_unclass = False
-        for rt in f_routes:
-            f_tables.update(rt.get("tables") or [])
-            f_tables.update(rt.get("transitive_tables") or [])
-            f_rpcs.update(rt.get("rpcs") or [])
-            f_rpcs.update(rt.get("transitive_rpcs") or [])
-            ui_cnt += int(rt.get("ui_caller_count") or len(rt.get("ui_callers") or []))
-            cron_cnt += len(rt.get("cron_callers") or [])
-            if rt.get("uses_service_role"):
-                has_sr = True
-            if rt.get("has_unguarded_method"):
-                has_ug = True
-            if rt.get("auth_class") == "public-or-unclassified":
-                has_unclass = True
+        score = min(30.0, in_deg * 0.5 + (10.0 if pr >= 0.01 else (5.0 if pr > 0 else 0.0)))
+        routes_for_file = routes_by_file.get(rel, ())
+        exposure = no_exposure
+        if routes_for_file or nd.get("sql_tables") or nd.get("sql_rpcs"):
+            exposure = _risk_exposure(nd, routes_for_file, tables, rpcs, ref_index)
+            nt, nr, rls, sec, ui, cron, ug, sr, unclassified = exposure
+            score += 25 * ug + 20 * sr + 15 * unclassified
+            score += min(25, nt * 3 + nr * 4 + rls * 10 + sec * 8)
+            score += min(10, ui + cron * 2)
+        if not nd.get("tested_by") and (in_deg >= 5 or routes_for_file or exposure[0] or exposure[1]):
+            score += 15
+        if rel in cycle_files:
+            score += 15
+        if score > 0:
+            scored.append((-score, -in_deg, rel, exposure))
 
-        resolved_tables: set[str] = set()
-        for raw_t in f_tables:
-            if raw_t in tables:
-                resolved_tables.add(raw_t)
-            else:
-                dt, _ = _resolve_sql_table_ref(raw_t, tables)
-                resolved_tables.update(dt)
-        resolved_rpcs: set[str] = set()
-        for raw_r in f_rpcs:
-            if raw_r in rpcs:
-                resolved_rpcs.add(raw_r)
-            else:
-                dr, _ = _resolve_sql_rpc_ref(raw_r, rpcs)
-                resolved_rpcs.update(dr)
-        q_rr: collections.deque[tuple[str, int]] = collections.deque((rk0, 0) for rk0 in sorted(resolved_rpcs))
-        while q_rr:
-            cur_rk, d_rr = q_rr.popleft()
-            rv_rr = rpcs.get(cur_rk) or {}
-            for tk_via in rv_rr.get("referenced_tables") or []:
-                if tk_via in tables:
-                    resolved_tables.add(tk_via)
-            if d_rr >= 6:
-                continue
-            for nxt_rk in rv_rr.get("referenced_rpcs") or []:
-                if nxt_rk in rpcs and nxt_rk not in resolved_rpcs:
-                    resolved_rpcs.add(nxt_rk)
-                    q_rr.append((nxt_rk, d_rr + 1))
-        f_tables = resolved_tables
-        f_rpcs = resolved_rpcs
-
-        rls_off = sum(
-            1 for t in f_tables
-            if (tv := tables.get(t)) and not tv.get("rls_enabled") and tv.get("dialect") != "sqlite"
-        )
-        sec_def = sum(
-            1 for r in f_rpcs
-            if (rv := rpcs.get(r)) and str(rv.get("security", "")).upper() == "DEFINER"
-        )
-        tested = bool(nd.get("tested_by"))
-        in_cycle = rel in cycle_files
-
-        score = 0.0
-        reasons: list[str] = []
-        cent_pts = min(30.0, in_deg * 0.5 + (10.0 if pr >= 0.01 else (5.0 if pr > 0 else 0.0)))
-        if cent_pts > 0:
-            score += cent_pts
-            if in_deg >= 10:
-                reasons.append(f"hub(in={in_deg})")
-        if has_ug:
-            score += 25.0
-            reasons.append("unguarded_method")
-        if has_sr:
-            score += 20.0
-            reasons.append("service_role")
-        if has_unclass:
-            score += 15.0
-            reasons.append("unclassified_route")
-        sql_pts = min(25.0, len(f_tables) * 3.0 + len(f_rpcs) * 4.0 + rls_off * 10.0 + sec_def * 8.0)
-        if sql_pts > 0:
-            score += sql_pts
-            if rls_off:
-                reasons.append(f"rls_off({rls_off})")
-            if sec_def:
-                reasons.append(f"sec_def({sec_def})")
-            if not rls_off and not sec_def and (f_tables or f_rpcs):
-                reasons.append(f"sql({len(f_tables)}t/{len(f_rpcs)}r)")
-        if not tested and (in_deg >= 5 or f_routes or f_tables or f_rpcs):
-            score += 15.0
-            reasons.append("untested")
-        if in_cycle:
-            score += 15.0
-            reasons.append("runtime_cycle")
-        top_pts = min(10.0, ui_cnt * 1.0 + cron_cnt * 2.0)
-        if top_pts > 0:
-            score += top_pts
-            reasons.append(f"callers({ui_cnt}u/{cron_cnt}c)")
-        if score <= 0:
-            continue
-        scored.append({
-            "file": rel,
-            "score": round(score, 1),
-            "in_degree": in_deg,
-            "pagerank": round(pr, 5),
-            "route_count": len(f_routes),
-            "table_count": len(f_tables),
-            "rpc_count": len(f_rpcs),
-            "ui_callers": ui_cnt,
-            "cron_callers": cron_cnt,
-            "tested": tested,
-            "in_cycle": in_cycle,
-            "reasons": reasons,
-        })
-    scored.sort(key=lambda x: (-x["score"], -x["in_degree"], x["file"]))
+    top = []
     limit = max(1, min(200, top_n))
+    for neg_score, neg_deg, rel, exposure in sorted(scored)[:limit]:
+        in_deg = -neg_deg
+        nt, nr, rls, sec, ui, cron, ug, sr, unclassified = exposure
+        route_count = len(routes_by_file.get(rel, ()))
+        tested = bool(files[rel].get("tested_by"))
+        reasons = []
+        if in_deg >= 10:
+            reasons.append(f"hub(in={in_deg})")
+        if ug:
+            reasons.append("unguarded_method")
+        if sr:
+            reasons.append("service_role")
+        if unclassified:
+            reasons.append("unclassified_route")
+        if rls:
+            reasons.append(f"rls_off({rls})")
+        if sec:
+            reasons.append(f"sec_def({sec})")
+        if not rls and not sec and (nt or nr):
+            reasons.append(f"sql({nt}t/{nr}r)")
+        if not tested and (in_deg >= 5 or route_count or nt or nr):
+            reasons.append("untested")
+        if rel in cycle_files:
+            reasons.append("runtime_cycle")
+        if ui or cron:
+            reasons.append(f"callers({ui}u/{cron}c)")
+        top.append({
+            "file": rel, "score": -neg_score, "in_degree": in_deg,
+            "pagerank": round(hub_pr.get(rel, 0.0), 5),
+            "route_count": route_count, "table_count": nt, "rpc_count": nr,
+            "ui_callers": ui, "cron_callers": cron, "tested": tested,
+            "in_cycle": rel in cycle_files, "reasons": reasons,
+        })
     return {
         "ok": True,
         "incomplete": bool(graph.get("incomplete")),
         "repo": graph.get("repo"),
         "tool_version": graph.get("tool_version", VERSION),
         "total_scored": len(scored),
-        "top": scored[:limit],
+        "top": top,
     }
 
 
@@ -3251,9 +3280,20 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
                     return 3
                 return _run_graph_query(cmd, args, snap_dir, snap_g, False, diff_files)
 
+    indexed = cmd in INDEXED_COMMANDS and state is not None
+    fp = _compute_live_fingerprint(root_res, "graph", "full", "", state) if indexed else None
+    if fp:
+        result = _run_indexed_query(cmd, args, root_res, state, fp, diff_files)
+        if result is not None:
+            return result
     graph, cache_hit = build_repo_graph(
-        root_res, no_cache=args.no_cache, use_live_cache=use_live and state is not None, state=state, info=info,
+        root_res, no_cache=args.no_cache, use_live_cache=use_live and state is not None and (not indexed or bool(fp)),
+        state=state, info=info, fingerprint=fp,
     )
+    # An edit may be followed by another edit immediately. Materialize an index for
+    # that fingerprint on its first reuse instead of indexing every intermediate save.
+    if fp and (cache_hit or not graph.get("incremental_overlay")):
+        _save_sqlite_index(graph, fp, root_res)
     return _run_graph_query(cmd, args, root_res, graph, cache_hit, diff_files)
 
 
@@ -3386,7 +3426,11 @@ def _run_graph_query(
         return 0
 
     if cmd == "risk-rank":
-        res = _compute_risk_rank(graph, top_n=args.top)
+        if isinstance(graph["nodes"]["routes"], _IndexedRoutes):
+            res = dict(graph["_risk"])
+            res["top"] = res["top"][:max(1, min(200, args.top))]
+        else:
+            res = _compute_risk_rank(graph, top_n=args.top)
         res["cache_hit"] = cache_hit
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
@@ -3420,7 +3464,7 @@ def _run_graph_query(
         return 0 if res.get("ok") else 1
 
     if cmd == "health":
-        res = _compute_repo_health(graph)
+        res = graph["_health"] if isinstance(graph["nodes"]["routes"], _IndexedRoutes) else _compute_repo_health(graph)
         res["cache_hit"] = cache_hit
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
