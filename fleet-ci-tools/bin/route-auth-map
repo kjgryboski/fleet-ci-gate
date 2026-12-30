@@ -797,9 +797,9 @@ def _skip_ts_generics(text: str, idx: int) -> int:
     return idx
 
 
-def _read_regular_nonblock(path: Path) -> str:
+def _read_regular_nonblock(path: Path, *, dir_fd: int | None = None) -> str:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(str(path), flags)
+    fd = os.open(str(path), flags, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -3933,6 +3933,112 @@ def _load_or_build(root: Path, force_rebuild: bool = False, no_cache: bool = Fal
     return idx, False
 
 
+ANALYZE_MAX_FILES = 50
+ANALYZE_MAX_INPUT = 1024 * 1024
+
+
+def _analysis_candidate(rel: str) -> bool:
+    parts = rel.split("/")
+    if parts[0] in ("web", "apps"):
+        if len(parts) < 4 or parts[1].startswith("."):
+            return False
+        parts = parts[2:]
+    return (
+        len(parts) >= 2 and parts[0] in ("src", "app", "lib")
+        and not any(seg in PRUNE_DIRS for seg in rel.split("/")[:-1])
+        and rel.endswith(CODE_EXTS) and not TEST_FILE_RE.search(rel)
+    )
+
+
+def _checked_analysis_source(root: Path, rel: str) -> str:
+    """Open every component from a pinned parent. Never follow an input or import symlink."""
+    parts = rel.split("/")
+    if (not rel or "\\" in rel or re.match(r"^[A-Za-z]:", rel)
+            or any(seg in ("", ".", "..") for seg in parts) or _match_cleanroom(rel)):
+        _refuse("unsafe analysis path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(root, flags)
+    try:
+        for i, seg in enumerate(parts):
+            st = os.stat(seg, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                _check_path_cleanroom(os.readlink(seg, dir_fd=directory), "analysis_link")
+                _check_path_cleanroom(str(root.joinpath(*parts[:i + 1])), "analysis_link_resolved")
+                _refuse("symlink in analysis path")
+            if i == len(parts) - 1:
+                if not _analysis_candidate(rel) or not stat.S_ISREG(st.st_mode):
+                    raise OSError(errno.EINVAL, "invalid analysis candidate")
+                return _read_regular_nonblock(Path(seg), dir_fd=directory)
+            child = os.open(seg, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+    finally:
+        os.close(directory)
+    raise OSError(errno.EINVAL, "empty path")
+
+
+def _analyze_files(root: Path, raw: bytes) -> dict:
+    """Analyze requested routes/actions plus only their static delegation targets."""
+    if len(raw) > ANALYZE_MAX_INPUT or (raw and not raw.endswith(b"\0")):
+        _refuse("expected bounded NUL-delimited --files-from input")
+    names = set(map(os.fsdecode, raw.split(b"\0")[:-1]))
+    if len(names) > ANALYZE_MAX_FILES or "" in names:
+        _refuse("invalid analysis file count")
+    entries: dict[str, dict] = {}
+    siblings: dict[str, tuple[str, str]] = {}
+    read_errors: list[dict] = []
+    targets: set[str] = set()
+    resolved: set[str] = set()
+
+    def inspect(rel: str, src: str) -> None:
+        if LIB_PREFIX_RE.match(rel):
+            return
+        is_api = bool(API_ROUTE_PREFIX_RE.match(rel) and ROUTE_FILE_RE.fullmatch(rel.rsplit("/", 1)[-1]))
+        rec = analyze_file(rel, src, is_api_route=is_api)
+        if rec:
+            entries[rel] = rec
+            for field in ("_delegations", "_sibling_delegations"):
+                targets.update(stem for stem, _ in rec.get(field, {}).values())
+
+    for name in sorted(names):
+        try:
+            inspect(name, _checked_analysis_source(root, name))
+        except OSError as exc:
+            read_errors.append({"file": name, "error": str(exc)})
+    while targets - resolved:
+        stem = min(targets - resolved)
+        if len(resolved) >= ANALYZE_MAX_FILES or len(entries) > ANALYZE_MAX_FILES:
+            read_errors.append({"file": stem, "error": "delegation limit exceeded"})
+            break
+        resolved.add(stem)
+        candidates = []
+        for ext in sorted(CODE_EXTS):
+            rel = stem + ext
+            if not _analysis_candidate(rel):
+                continue
+            try:
+                src = _checked_analysis_source(root, rel)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as exc:
+                read_errors.append({"file": rel, "error": str(exc)})
+                continue
+            if API_ROUTE_PREFIX_RE.match(rel) and ROUTE_FILE_RE.fullmatch(rel.rsplit("/", 1)[-1]):
+                if rel not in entries:
+                    inspect(rel, src)
+            else:
+                candidates.append((rel, src))
+        if len(candidates) == 1:
+            siblings[stem] = candidates[0]
+
+    items = [entries[k] for k in sorted(entries)]
+    _resolve_sibling_delegations(items, siblings)
+    _resolve_delegations(items)
+    items = [item for item in items if item["file"] in names]
+    items.sort(key=lambda item: (item["kind"] != "api-route", item["route"], item["file"]))
+    return {"entries": items, "incomplete": bool(read_errors), "read_errors": read_errors}
+
+
 def _fmt_entry(e: dict) -> str:
     m = ",".join(e["methods"]) if e["methods"] else f"actions:{len(e['exported_actions'])}"
     sr = " [SERVICE_ROLE]" if e["uses_service_role"] else ""
@@ -3972,11 +4078,14 @@ def main() -> int:
     sa.add_argument("--root", default=os.environ.get("TSGO_LSP_ROOT") or os.getcwd())
     sa.add_argument("--json", action="store_true")
     sa.add_argument("--no-cache", action="store_true")
-    for name in ("status", "rebuild"):
+    for name in ("status", "rebuild", "analyze-files"):
         sp = sub.add_parser(name)
         sp.add_argument("--root", default=os.environ.get("TSGO_LSP_ROOT") or os.getcwd())
         sp.add_argument("--json", action="store_true")
         sp.add_argument("--no-cache", action="store_true")
+        if name == "analyze-files":
+            sp.add_argument("--files-from", choices=("-",), required=True,
+                            help="NUL-terminated repo-relative route/action paths on stdin (up to 50)")
     args, extra = ap.parse_known_args()
     if extra:
         parser = sub.choices[args.cmd]
@@ -3993,14 +4102,17 @@ def main() -> int:
 
     no_cache = bool(args.no_cache or os.environ.get("ROUTE_AUTH_MAP_NO_CACHE") == "1")
     raw_root = args.root
-    check_cleanroom(raw_root=raw_root)
     root = Path(raw_root)
     check_cleanroom(root=root, raw_root=raw_root)
     if not root.is_dir():
         sys.stderr.write(f"route-auth-map: root not found: {raw_root}\n")
         return 1
 
-    idx, cache_hit = _load_or_build(root, force_rebuild=(args.cmd == "rebuild"), no_cache=no_cache)
+    if args.cmd == "analyze-files":
+        idx = _analyze_files(root.resolve(), sys.stdin.buffer.read(ANALYZE_MAX_INPUT + 1))
+        cache_hit = False
+    else:
+        idx, cache_hit = _load_or_build(root, force_rebuild=(args.cmd == "rebuild"), no_cache=no_cache)
 
     if args.cmd in ("status", "rebuild"):
         summary = {
@@ -4044,6 +4156,8 @@ def main() -> int:
     elif args.cmd == "table":
         q = args.target.lower()
         hits = [e for e in entries if any(t.lower() == q for t in e["tables"])]
+    elif args.cmd == "analyze-files":
+        hits = entries
     else:
         hits = list(entries)
         if args.unclassified:
