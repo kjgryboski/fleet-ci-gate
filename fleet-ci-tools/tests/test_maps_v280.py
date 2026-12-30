@@ -81,6 +81,15 @@ class RuntimeWindows(RepoCase):
             result = self.overlay(data, **flags)
             self.assertFalse(result["window_sufficient"] or result["route_window_sufficient"])
 
+    def test_overlapping_buckets_block_only_http_verdicts(self):
+        data = {**self.snapshot, **self.counters, "http_overlap_conflict": True}
+        for window in ({}, {"http_window_days": 90}):
+            result = self.overlay({**data, **window})
+            self.assertTrue(result["window_sufficient"])
+            self.assertFalse(result["route_window_sufficient"] or result["zero_hit_routes"])
+            self.assertIn("http_overlap_conflict: overlapping HTTP buckets cannot be summed safely",
+                          result["warning"])
+
     def test_http_only_cli_and_unobserved_database(self):
         data = {"window_mode": "http_only", "routes": self.counters["routes"]}
         for days in (60, 30):
@@ -181,6 +190,46 @@ func check() {
         ])
         self.assertTrue(all(c["kind"] == "http" for c in calls))
         self.assertNotRegex(json.dumps(calls), r"https?://|private|hidden|localhost")
+
+    def test_localhost_fallback_with_path_keeps_fleet_env_anchor(self):
+        self.write("daemon.ts", """
+            const base = process.env.KOMPLEX_API_URL || "http://localhost:4030/v1";
+            fetch(base + "/api/agent/snapshot");
+        """)
+        self.commit()
+        graph = self.graph()
+        self.assertEqual(graph["stats"]["ts_parser"], "typescript-ast")
+        self.assertEqual(graph["nodes"]["external_http_calls"], [
+            call("komplex", "/api/agent/snapshot", "daemon.ts", method="GET"),
+        ])
+
+    def test_python_literal_cannot_forge_env_marker(self):
+        self.write("source.py", r'''
+requests.get("\x00env:PROPVAULT_EXPORT_URL/api/forged")
+requests.get(f"\x00env:PROPVAULT_EXPORT_URL/api/forged/{name}")
+requests.get(os.environ["PROPVAULT_EXPORT_URL"] + "/api/real")
+''')
+        self.commit()
+        self.assertEqual(self.graph()["nodes"]["external_http_calls"], [
+            call("propvault", "/api/real", "source.py", method="GET"),
+        ])
+
+    def test_swift_reassignment_binds_each_call_to_its_current_origin(self):
+        self.write("Switch.swift", f"""
+            func sync() {{
+                var base = URL(string: "{GRANDMA}")!
+                let session = base.appendingPathComponent("api/session")
+                base = FlywheelConfig.workerOrigin
+                let worker = base.appendingPathComponent("api/worker")
+                base = URL(string: "{FACILITY}")!
+                let snapshot = URL(string: "api/snapshot", relativeTo: base)
+            }}
+        """)
+        self.commit()
+        self.assertCountEqual(self.graph()["nodes"]["external_http_calls"], [
+            call("grandma-tv", "/api/session", "Switch.swift", "mobile"),
+            call("flywheel-facility", "/api/snapshot", "Switch.swift", "mobile"),
+        ])
 
     def test_same_file_has_unanchored_and_third_party_urls(self):
         self.write("client.ts", """
@@ -400,6 +449,31 @@ class CallCacheParity(RepoCase):
             self.assertEqual(indexed["nodes"]["external_http_calls"], cold["nodes"]["external_http_calls"])
         return cold["nodes"]["external_http_calls"]
 
+    def check_ps1_transition(self, before, after):
+        source = 'Invoke-RestMethod "$env:OPS_STEWARD_URL/api/events"'
+        for name in before | after:
+            self.write(name, source if name in before else 'Write-Host "idle"')
+        base = self.seed()
+        self.assertEqual(set(base["nodes"]["files"]), before)
+        for name in before | after:
+            self.write(name, source if name in after else 'Write-Host "idle"')
+        self.assert_parity()
+        live = self.cli("graph", "--live")
+        indexed = set(live["nodes"]["files"])
+        unindexed = set(live["analysis"]["unindexed"])
+        self.assertEqual(indexed, after)
+        self.assertEqual(unindexed, before - after)
+        self.assertEqual(len(indexed | unindexed), live["stats"]["tracked_files"])
+
+    def test_modified_powershell_becomes_indexed(self):
+        self.check_ps1_transition(set(), {"scripts/sync.ps1"})
+
+    def test_modified_powershell_becomes_unindexed(self):
+        self.check_ps1_transition({"scripts/sync.ps1"}, set())
+
+    def test_modified_powershell_swaps_membership_without_changing_count(self):
+        self.check_ps1_transition({"scripts/sync.ps1"}, {"scripts/other.ps1"})
+
     def test_dirty_factory_reprojects_existing_importers(self):
         self.write("client.ts", FACTORY)
         self.write("reader.ts", READER)
@@ -586,6 +660,14 @@ class FleetContracts(HydratedCase):
 
 
 class CleanRoomBoundaries(HydratedCase):
+    def test_connector_route_refuses_cleanroom_before_output(self):
+        for token in maps.CLEANROOM_TOKENS:
+            with self.subTest(token=token):
+                self.write("scripts/ai-capacity-web-connector.ps1",
+                           f'Send-Event -Path "/api/connector/{token}"')
+                self.commit()
+                self.cli("graph", "--no-cache", rc=2)
+
     def test_every_command_refuses_all_tokens_before_help_or_output(self):
         for token in maps.CLEANROOM_TOKENS:
             for cmd in ("", *maps.SUBCOMMANDS):

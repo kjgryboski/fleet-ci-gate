@@ -2,6 +2,7 @@ TS_GRAPH_NODE_SCRIPT = r"""
 const fs = require("fs");
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 const ts = require(input.ts_js_path);
+const fleetMounts = new Map(input.fleet_mounts);
 
 const SQL_INLINE_RE = /\b(?:FROM|INTO|UPDATE|JOIN)\s+(?:ONLY\s+)?(?:(?:["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\.)?["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?)/gi;
 const SQL_TBL_HELPER_RE = /\btbl\s*\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']\s*\)/g;
@@ -514,8 +515,13 @@ function collectClientCalls(sf, bare, rows, e2e, fleet = false) {
       if (ts.isBinaryExpression(node) && [ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken]
             .includes(node.operatorToken.kind)) {
         const a = value(node.left, scope, depth+1), b = value(node.right, scope, depth+1);
-        // Prefer a literal endpoint when the env setting is a complete URL.
-        if (a?.startsWith("\0env:") && /^https?:\/\/[^/]+\/[^/]/.test(b)) return b;
+        // Only a registered endpoint can replace the configured fleet origin.
+        const endpoint = a?.startsWith("\0env:") && /^(https?):\/\/([^/?#\s]+)(\/[^?#]+)/i.exec(b);
+        if (endpoint) {
+          const host = endpoint[2].toLowerCase().replace(endpoint[1].toLowerCase() === "https" ? /:443$/ : /:80$/, "");
+          const mount = fleetMounts.get(host);
+          if (mount !== undefined && (endpoint[3] === mount || endpoint[3].startsWith(mount + "/"))) return b;
+        }
         return a || b;
       }
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
@@ -2701,7 +2707,9 @@ def _extract_code_graph(
             if text and _external_source(rel, text):
                 clean = re.sub(r"(?ms)<#.*?#>|^[ \t]*#[^\n]*", "", text)
                 if ("/" + rel).endswith("/scripts/ai-capacity-web-connector.ps1"):
-                    client_api_refs[rel].update(re.findall(r"""['"](/api/connector/[\w/-]+)['"]""", clean))
+                    refs = re.findall(r"""['"](/api/connector/[\w/-]+)['"]""", clean)
+                    _check_cleanroom_strings(refs, "connector route")
+                    client_api_refs[rel].update(refs)
                 calls = requests_for(rel, _simple_requests(clean, powershell=True))
                 if calls or client_api_refs.get(rel):
                     lang_map[rel] = "powershell"
@@ -2829,11 +2837,13 @@ def _extract_code_graph(
                 cur_bytes += item_b
             if cur_chunk:
                 ts_chunks.append(cur_chunk)
+            fleet_mounts = [(host, FLEET_SERVICE_REGISTRY[svc].get("mount_prefix", ""))
+                            for host, svc in _HOST_SERVICE.items()]
             for chunk in ts_chunks:
                 try:
                     proc = subprocess.run(
                         [node_bin, "-e", TS_GRAPH_NODE_SCRIPT], cwd="/", env={"PATH": os.defpath},
-                        input=json.dumps({"ts_js_path": ts_js, "files": chunk}),
+                        input=json.dumps({"ts_js_path": ts_js, "files": chunk, "fleet_mounts": fleet_mounts}),
                         capture_output=True,
                         text=True,
                         timeout=45,

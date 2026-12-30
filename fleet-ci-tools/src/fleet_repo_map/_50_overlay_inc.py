@@ -604,7 +604,7 @@ def _apply_incremental_overlay(
             affected.update(_patch_client_links(graph, previous_clients))
         if dirty_rows is not None:
             dirty_rows.update(affected)
-        if added or deleted:
+        if added or deleted or any(p.endswith(".ps1") for p in touched):
             facts["unindexed"] = sorted(files - graph["nodes"]["files"].keys())
         stats.update(tracked_files=len(files), indexed_code_files=len(graph["nodes"]["files"]))
 

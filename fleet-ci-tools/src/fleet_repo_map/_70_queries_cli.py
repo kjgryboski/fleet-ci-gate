@@ -2660,6 +2660,9 @@ def _runtime_windows(tel: dict, graph: dict, min_window_days: int) -> dict:
             route_sufficient = complete and http_days >= min_window_days
             if http_days < min_window_days:
                 warnings.append(f"HTTP observation window ({http_days}d) < {min_window_days}d")
+    if tel.get("http_overlap_conflict") is True:
+        route_sufficient = False
+        warnings.append("http_overlap_conflict: overlapping HTTP buckets cannot be summed safely")
     return {
         "window_mode": mode,
         "window_start": tel.get("window_start"),

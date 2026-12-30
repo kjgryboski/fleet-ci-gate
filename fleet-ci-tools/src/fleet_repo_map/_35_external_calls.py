@@ -106,10 +106,12 @@ def _python_fleet_requests(tree) -> list:
 
     def string(node, names):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return node.value
+            return None if "\x00" in node.value else node.value
         if isinstance(node, ast.Name):
             return names.get(node.id)
         if isinstance(node, ast.JoinedStr):
+            if any(isinstance(n, ast.Constant) and "\x00" in n.value for n in node.values):
+                return None
             return "".join((string(n.value, names) or "*") if isinstance(n, ast.FormattedValue)
                            else n.value for n in node.values)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
@@ -290,8 +292,14 @@ def _simple_requests(text: str, powershell: bool = False) -> list:
     return rows
 
 
-_SWIFT_ORIGIN = re.compile(
-    r'\b(?:let|var)\s+(\w+)(?:\s*:\s*URL\??)?\s*=\s*(?:URL\s*\(\s*string\s*:\s*)?"(https?://[^"\n]+)"'
+_SWIFT_BINDING = r'\b(\w+)\s*(?::\s*URL\??)?\s*=\s*'
+_SWIFT_LITERAL = r'(?:URL\s*\(\s*string\s*:\s*)?"(https?://[^"\n]+)"'
+_SWIFT_ORIGIN = re.compile(r'\b(?:let|var)\s+' + _SWIFT_BINDING + _SWIFT_LITERAL)
+_SWIFT_ASSIGN = re.compile(
+    _SWIFT_BINDING + r'(?:' + _SWIFT_LITERAL + r'|ProcessInfo\.processInfo\.environment\["(\w+)"\]|(\w+\.\w+))'
+)
+_SWIFT_URL = re.compile(
+    r'\bURL\s*\(\s*string:\s*"((?:\\.|[^"\\])*)"(?:\s*,\s*relativeTo:\s*([\w.]+))?'
 )
 _SWIFT_TYPE = re.compile(r"\b(?:class|struct|enum|actor|extension)\s+(\w+)[^{\n]*\{")
 _SWIFT_FUNCTION = re.compile(r"\b(?:func\s+\w+|init[?!]?)\s*(?:<[^;{}]+>)?\s*\([^;{}]*\{")
@@ -332,25 +340,23 @@ def _swift_requests(text: str, constants: dict) -> list:
     rows = []
 
     def scan(body, origins):
-        for m in _SWIFT_ORIGIN.finditer(body):
-            origins[m[1]] = m[2]
-        for m in re.finditer(r'\b(\w+)\s*(?::\s*URL\??)?\s*=\s*(?:ProcessInfo\.processInfo\.environment\["(\w+)"\]|(\w+\.\w+))', body):
-            if m[2]:
-                origins[m[1]] = _ENV_MARK + m[2]
-            elif m[3] in constants or m[3].endswith(("Origin", ".origin", "URL")):
-                origins[m[1]] = constants.get(m[3], "")
-
         def append_url(origin, path):
             base = origins.get(origin.removeprefix("self."))
             if base:
                 rows.append((base.rstrip("/") + "/" + path.lstrip("/"), None))
 
-        for m in _SWIFT_APPEND.finditer(body):
-            parts = [p[1:-1].strip("/") if p.startswith('"') else "*"
-                     for p in _SWIFT_COMPONENT.findall(m[2])]
-            if any(p != "*" for p in parts):
-                append_url(m[1], "/".join(parts))
-        for m in re.finditer(r'\bURL\s*\(\s*string:\s*"((?:\\.|[^"\\])*)"(?:\s*,\s*relativeTo:\s*([\w.]+))?', body):
+        events = (m for pattern in (_SWIFT_ASSIGN, _SWIFT_APPEND, _SWIFT_URL) for m in pattern.finditer(body))
+        for m in sorted(events, key=lambda match: match.start()):
+            if m.re is _SWIFT_ASSIGN:
+                name, literal, env, ref = m.groups()
+                origins[name] = literal or (_ENV_MARK + env if env else constants.get(ref, ""))
+                continue
+            if m.re is _SWIFT_APPEND:
+                parts = [p[1:-1].strip("/") if p.startswith('"') else "*"
+                         for p in _SWIFT_COMPONENT.findall(m[2])]
+                if any(p != "*" for p in parts):
+                    append_url(m[1], "/".join(parts))
+                continue
             literal = m[1]
             if m[2]:
                 append_url(m[2], literal)
