@@ -4,7 +4,8 @@
 # `slice` and `blast-radius` Subcommands.
 # ===========================================================================
 GRAPH_SCHEMA_VERSION = 1
-LIVE_CACHE_VERSION = 6
+LIVE_CACHE_VERSION = 7
+
 def _safe_int_env(key: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(key, "").strip()
     if not raw:
@@ -203,8 +204,190 @@ def _evict_cache_dir_fd(
         return keep_count + len(entries), keep_bytes + sum(sz for _, _, sz in entries)
 
 
-def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: str) -> str | None:
-    """Fast (<20ms) working-tree fingerprint from git HEAD + status + dirty file stats."""
+DIRECT_DISCOVERY_EXACT = frozenset({
+    "package.json", "tsconfig.json", ".codex/context-manifest.json", "docs/INDEX.md",
+    "src/lib/api-route-manifest.generated.ts", "src/lib/runtime-migration-catalog.generated.ts",
+    "api/openapi/openapi.yaml", "api/SCHEMA_SNAPSHOT.sql", "Cargo.toml", "designs.json",
+    "vercel.json", "go.mod", "api/go.mod",
+})
+ROUTE_PRUNE = frozenset({
+    "node_modules", ".next", ".git", "dist", "build", "__tests__", "__mocks__", "coverage", "e2e-fixtures",
+})
+ROUTE_CODE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+DISCOVERY_ROOTS = (*SQL_MIGRATION_ROOT_PREFIXES, ".github/workflows/")
+
+
+def _discovery_path(rel: str) -> bool:
+    """Classify a Git path. A trailing slash denotes a collapsed directory."""
+    clean = rel.replace("\\", "/").rstrip("/")
+    if not clean:
+        return False
+    if _match_cleanroom(clean):
+        return True
+    parts = clean.split("/")
+    is_dir = rel.endswith("/")
+    dirs = parts if is_dir else parts[:-1]
+    if any(_prune_dir(seg) for seg in dirs):
+        return False
+    if clean in DIRECT_DISCOVERY_EXACT or clean.startswith(DISCOVERY_ROOTS):
+        return True
+    if any(clean == prefix.rstrip("/") or (is_dir and prefix.startswith(clean + "/"))
+           for prefix in DISCOVERY_ROOTS):
+        return True
+    if any(clean.startswith(path + "/") or (is_dir and path.startswith(clean + "/"))
+           for path in DIRECT_DISCOVERY_EXACT):
+        return True
+    if (parts[-1].startswith(".env") or clean.endswith((".log", ".tsbuildinfo"))
+            or fnmatch.fnmatchcase(parts[-1], "..gitignore.*.replaced")
+            or any(seg in {".vercel", ".supabase", ".playwright-mcp", ".claude", "tmp", "logs"} for seg in dirs)):
+        return False
+    if parts[0] not in ("src", "app", "lib", "web", "apps"):
+        return False
+    if parts[0] in ("web", "apps") and len(parts) >= 3 and parts[2] not in ("src", "app", "lib", "vercel.json"):
+        return False
+    return not any(seg in ROUTE_PRUNE for seg in dirs)
+
+
+def _status_records(raw: bytes):
+    """Porcelain -z has an extra, unprefixed OLD path after a rename/copy."""
+    tokens = iter(raw.split(b"\0"))
+    for entry in tokens:
+        if not entry:
+            continue
+        if len(entry) < 4 or entry[2:3] != b" ":
+            raise ValueError("malformed git status")
+        xy = entry[:2].decode("ascii")
+        old = None
+        if "R" in xy or "C" in xy:
+            old = os.fsdecode(next(tokens, b""))
+            if not old:
+                raise ValueError("missing rename source")
+        yield xy, os.fsdecode(entry[3:]), old
+
+
+class _GitState:
+    """One immutable index/status snapshot per call. Resolve the merge base only on a CI miss."""
+
+    def __init__(self, root: Path, info: _GitInfo, ls_files: bytes, status_z: bytes):
+        self.root = root
+        self.info = info
+        self.head_sha = info.head_sha
+        self.ls_files = ls_files
+        self.status_z = status_z
+        self.changes = []
+        self.ignored = []
+        for xy, rel, old in _status_records(status_z):
+            if xy == "!!":
+                self.ignored.append(rel)
+            else:
+                self.changes.append((xy, rel, old))
+        self._merge_base: str | None = None
+        self._looked_up_base = False
+
+    @property
+    def merge_base_main(self) -> str | None:
+        if not self._looked_up_base:
+            self._looked_up_base = True
+            refs = ("origin/main", "main") if self.info.origin_main else ("main",)
+            for ref in refs:
+                try:
+                    r = subprocess.run(
+                        _git_cmd(self.root, ["merge-base", "HEAD", ref]), env=_sanitized_git_env(),
+                        capture_output=True, timeout=10,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    return None
+                if r.returncode == 0 and re.fullmatch(rb"[0-9a-f]{40}", r.stdout.strip()):
+                    self._merge_base = r.stdout.strip().decode("ascii")
+                    break
+        return self._merge_base
+
+
+def _collect_git_state(root_res: Path, info: _GitInfo | None = None) -> _GitState | None:
+    """Share HEAD, index, porcelain and ignored entries between all cache decisions."""
+    env = _sanitized_git_env()
+
+    def read(args: list[str]) -> bytes:
+        return subprocess.run(_git_cmd(root_res, args), env=env, capture_output=True, timeout=15,
+                              check=True).stdout
+
+    try:
+        if info is None:
+            # Library callers may not have the CLI's already validated checkout metadata.
+            info = _parse_git_info(root_res, os.fsdecode(read(_git_info_args())))
+            info.sparse = bool(info.sparse_path and os.path.lexists(info.sparse_path))
+        # --ignored=matching collapses ignored trees while preserving individual paths
+        # matched within tracked directories. Never feed !! records to diff-impact.
+        status_z = read(["-c", "core.trustctime=true", "status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"])
+        ls_files = read(["ls-files", "-v", "-s", "-z"])
+        return _GitState(root_res, info, ls_files, status_z)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _has_gitignored_discovery_files(root_res: Path, state: _GitState | None = None) -> bool:
+    if state is not None:
+        return any(_discovery_path(rel) for rel in state.ignored)
+    try:
+        # --directory can collapse a non-ignored parent containing only local
+        # clutter (e.g. supabase/.temp) into the migration parent itself.
+        r = subprocess.run(
+            _git_cmd(root_res, ["-c", "core.trustctime=true", "status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"]),
+            capture_output=True, env=_sanitized_git_env(), timeout=15,
+        )
+        return r.returncode != 0 or any(
+            _discovery_path(rel) for xy, rel, _ in _status_records(r.stdout) if xy == "!!"
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return True
+
+
+def _fingerprint_migrations(root: Path, digest) -> bool:
+    """Validate before filtering extensions, including ignored non-SQL symlinks."""
+    for prefix in SQL_MIGRATION_ROOT_PREFIXES:
+        cur = root
+        try:
+            for seg in prefix.rstrip("/").split("/"):
+                cur /= seg
+                mode = cur.lstat().st_mode
+                if stat.S_ISLNK(mode):
+                    return False
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if not stat.S_ISDIR(mode):
+            return False
+        stack = [(os.fspath(cur), prefix)]
+        while stack:
+            directory, rel_dir = stack.pop()
+            with os.scandir(directory) as it:
+                entries = sorted(it, key=lambda ent: ent.name)
+            for ent in entries:
+                if ent.is_symlink() or _match_cleanroom(ent.name):
+                    return False
+                rel = rel_dir + ent.name
+                if ent.is_dir(follow_symlinks=False):
+                    stack.append((ent.path, rel + "/"))
+                elif ent.name.lower().endswith(".sql"):
+                    if not ent.is_file(follow_symlinks=False):
+                        return False
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                    fd = os.open(ent.path, flags)
+                    try:
+                        st = os.fstat(fd)
+                    finally:
+                        os.close(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        return False
+                    digest.update(os.fsencode(
+                        f"sql:{rel}:{st.st_mode}:{st.st_uid}:{st.st_gid}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}\n"
+                    ))
+    return True
+
+
+def _compute_live_fingerprint(
+    root_res: Path, kind: str, mode: str, target_rel: str, state: _GitState | None = None,
+) -> str | None:
+    """Fingerprint one checkout, including discovery inputs outside the index."""
     h = hashlib.sha256()
     env_cfg = os.environ.get('FLEET_CI_TOOLS_NODE_MODULES', '')
     h.update(os.fsencode(f"v{VERSION}|c{LIVE_CACHE_VERSION}|g{GRAPH_SCHEMA_VERSION}|{kind}|{mode}|{target_rel}|{root_res}|{env_cfg}\n"))
@@ -230,157 +413,43 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                 h.update(os.fsencode(f"tool:{tool_name}:{st.st_size}:{st.st_mtime_ns}\n"))
             except OSError:
                 pass
+    state = state or _collect_git_state(root_res)
+    if state is None:
+        return None
     try:
-        r_top = subprocess.run(_git_cmd(root_res, ["rev-parse", "--show-toplevel"]), env=_sanitized_git_env(), capture_output=True, text=True, errors="surrogateescape", timeout=5)
-        git_top = Path(r_top.stdout.strip()).resolve() if (r_top.returncode == 0 and r_top.stdout.strip()) else root_res
-        r_head = subprocess.run(_git_cmd(root_res, ["rev-parse", "HEAD"]), env=_sanitized_git_env(), capture_output=True, text=True, timeout=5)
-        head = r_head.stdout.strip() if r_head.returncode == 0 else "no-head"
-        r_sparse = subprocess.run(_git_cmd(root_res, ["config", "--bool", "core.sparseCheckout"]), env=_sanitized_git_env(), capture_output=True, text=True, timeout=5)
-        if r_sparse.returncode not in (0, 1):
+        git_top = state.info.top
+        h.update(os.fsencode(f"head:{state.head_sha}\nsparse:{state.info.sparse}\norigin:{state.info.origin}\n"))
+        sp_path = state.info.sparse_path
+        if state.info.sparse and sp_path and sp_path.exists():
+            _check_path_cleanroom(str(sp_path), "git:sparse-checkout")
+            if sp_path.is_symlink():
+                return None
+            h.update(b"sparsefile:" + sp_path.read_bytes() + b"\n")
+        if b" 120000 " in state.ls_files:
+            # A tracked link can change destination without a status change.
             return None
-        is_sparse = r_sparse.returncode == 0 and r_sparse.stdout.strip().lower() == "true"
-        h.update(f"sparse:{int(is_sparse)}\n".encode("utf-8"))
-        if is_sparse:
-            r_sp = subprocess.run(_git_cmd(root_res, ["rev-parse", "--git-path", "info/sparse-checkout"]), env=_sanitized_git_env(), capture_output=True, text=True, errors="surrogateescape", timeout=5)
-            if r_sp.returncode != 0:
+        h.update(state.ls_files)
+        for xy, rel, old in state.changes:
+            if _match_cleanroom(rel) or (old and _match_cleanroom(old)):
                 return None
-            sp_raw = r_sp.stdout.strip()
-            if sp_raw:
-                sp_path = Path(sp_raw)
-                if not sp_path.is_absolute():
-                    sp_path = root_res / sp_path
-                try:
-                    if sp_path.exists():
-                        h.update(b"sparsefile:" + sp_path.read_bytes() + b"\n")
-                except OSError:
+            h.update(os.fsencode(f"st:{xy}:{rel}\0{old or ''}\0"))
+            p, err = _check_contained_path(git_top, rel, allow_missing=True, allow_edge_whitespace=True)
+            if err or p is None:
+                return None
+            try:
+                lst = os.lstat(p)
+                if stat.S_ISLNK(lst.st_mode):
                     return None
-        r_ls = subprocess.run(_git_cmd(root_res, ["ls-files", "-v", "-s", "-z"]), env=_sanitized_git_env(), capture_output=True, timeout=10)
-        if r_ls.returncode != 0:
+                h.update(os.fsencode(
+                    f"stat:{lst.st_mode}:{lst.st_uid}:{lst.st_gid}:{lst.st_size}:{lst.st_mtime_ns}:{lst.st_ctime_ns}:{lst.st_ino}\n"
+                ))
+            except FileNotFoundError:
+                h.update(b"stat:missing\n")
+        if not _fingerprint_migrations(root_res, h):
             return None
-        for raw_ent in r_ls.stdout.split(b"\0"):
-            if not raw_ent:
-                continue
-            hdr = raw_ent.split(b"\t", 1)[0]
-            hparts = hdr.split(b" ")
-            if len(hparts) >= 2 and hparts[1] == b"120000":
-                # Repository contains a committed Git symlink -> disable live cache reuse so
-                # `_check_contained_path` always validates current resolved destinations fresh!
-                return None
-        h.update(b"lsfiles:" + hashlib.sha256(r_ls.stdout).hexdigest().encode("utf-8") + b"\n")
-        r_st = subprocess.run(_git_cmd(root_res, ["status", "--porcelain=v1", "-z", "-uall"]), env=_sanitized_git_env(), capture_output=True, timeout=10)
-        if r_st.returncode != 0:
-            return None
-        h.update(f"head:{head}\n".encode("utf-8"))
-        raw = os.fsdecode(r_st.stdout)
-        if raw:
-            toks = raw.split("\0")
-            i = 0
-            while i < len(toks):
-                ent = toks[i]
-                i += 1
-                if not ent or len(ent) < 4:
-                    continue
-                xy = ent[:2]
-                rel = ent[3:]
-                if xy[0] in ("R", "C") and i < len(toks):
-                    i += 1  # skip old path in rename
-                if _match_cleanroom(rel):
-                    # Dirty/type-changed clean-room-named path (e.g. symlink replacement) must run fresh!
-                    return None
-                h.update(os.fsencode(f"st:{xy}:{rel}\n"))
-                p = git_top / rel
-                try:
-                    lst = os.lstat(p)
-                    if stat.S_ISLNK(lst.st_mode):
-                        return None
-                    h.update(f"stat:{lst.st_mode}:{lst.st_uid}:{lst.st_gid}:{lst.st_size}:{lst.st_mtime_ns}:{lst.st_ctime_ns}:{lst.st_ino}\n".encode("utf-8"))
-                except OSError:
-                    h.update(b"stat:missing\n")
-        # Validate EVERY ancestor segment of each migration root with os.lstat before walking.
-        # Any symlinked/inaccessible ancestor or child disables live cache reuse (returns None) so
-        # strict containment / clean-room / incomplete reporting ALWAYS runs fresh via sql-rpc-map.
-        for mr in SQL_MIGRATION_ROOT_PREFIXES:
-            cur = root_res
-            reached = True
-            for seg in Path(mr.rstrip("/")).parts:
-                cur = cur / seg
-                try:
-                    st = os.lstat(str(cur))
-                except FileNotFoundError:
-                    reached = False
-                    break
-                except OSError as exc:
-                    if exc.errno == errno.ENOTDIR:
-                        reached = False
-                        break
-                    return None
-                if stat.S_ISLNK(st.st_mode):
-                    return None
-            if not reached:
-                continue
-            if not stat.S_ISDIR(st.st_mode):
-                return None
-            walk_failed = False
-
-            def _on_walk_err(_exc: OSError) -> None:
-                nonlocal walk_failed
-                walk_failed = True
-
-            for cur_d, dnames, fnames in os.walk(cur, followlinks=False, onerror=_on_walk_err):
-                if walk_failed:
-                    return None
-                keep_dirs: list[str] = []
-                for d in sorted(dnames):
-                    if _match_cleanroom(d):
-                        return None
-                    dp = Path(cur_d) / d
-                    try:
-                        dst = os.lstat(str(dp))
-                    except OSError:
-                        return None
-                    if stat.S_ISLNK(dst.st_mode):
-                        return None
-                    keep_dirs.append(d)
-                dnames[:] = keep_dirs
-                for fn in sorted(fnames):
-                    if _match_cleanroom(fn):
-                        return None
-                    fp_ent = Path(cur_d) / fn
-                    try:
-                        lst = os.lstat(str(fp_ent))
-                    except OSError:
-                        return None
-                    # Check symlink status BEFORE `.sql` filtering so ignored non-SQL symlinks
-                    # (e.g. `supabase/migrations/notes.txt -> cleanroom`) ALWAYS invalidate live cache!
-                    if stat.S_ISLNK(lst.st_mode):
-                        return None
-                    if not fn.lower().endswith(".sql"):
-                        continue
-                    if not stat.S_ISREG(lst.st_mode):
-                        return None
-                    # Verify real readability via O_NOFOLLOW|O_NONBLOCK and hash uid/gid/ctime parity.
-                    oflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-                    try:
-                        fd = os.open(str(fp_ent), oflags)
-                        try:
-                            fst = os.fstat(fd)
-                        finally:
-                            os.close(fd)
-                    except OSError:
-                        return None
-                    if not stat.S_ISREG(fst.st_mode):
-                        return None
-                    rel_sql = str(fp_ent.relative_to(root_res)).replace("\\", "/")
-                    h.update(
-                        os.fsencode(f"sql:{rel_sql}:{fst.st_mode}:{fst.st_uid}:{fst.st_gid}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}\n")
-                    )
-            if walk_failed:
-                return None
         # Route-discovery clean-room & readability parity with `route-auth-map`
         # whenever the live cache entry involves route discovery (`graph` or `full` map mode).
         if kind == "graph" or mode == "full":
-            route_prune = frozenset({"node_modules", ".next", ".git", "dist", "build", "__tests__", "__mocks__", "coverage", "e2e-fixtures"})
-            route_code_exts = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
             route_test_re = re.compile(r"(?:^|/)(?:__tests__|__mocks__|e2e-fixtures)/|\.(?:test|spec|fixture)\.[cm]?[jt]sx?$")
             fp_route_roots: list[str] = ["src", "app", "lib"]
             for mroot in ("web", "apps"):
@@ -407,7 +476,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                         return None
                     if stat.S_ISLNK(sst.st_mode):
                         return None
-                    if sname in route_prune or sname.startswith(".") or _match_cleanroom(sname):
+                    if sname in ROUTE_PRUNE or sname.startswith(".") or _match_cleanroom(sname):
                         continue
                     if not stat.S_ISDIR(sst.st_mode):
                         continue
@@ -446,12 +515,12 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                         rel_e = f"{rel_dir}/{ent.name}".replace("\\", "/")
                         if is_d:
                             if _match_cleanroom(rel_e):
-                                return None
-                            if ent.name in route_prune:
+                                continue
+                            if ent.name in ROUTE_PRUNE:
                                 continue
                             stack.append((ent.path, rel_e))
                             continue
-                        if not ent.name.endswith(route_code_exts) or route_test_re.search(rel_e):
+                        if not ent.name.endswith(ROUTE_CODE_EXTS) or route_test_re.search(rel_e):
                             continue
                         if _match_cleanroom(rel_e):
                             continue
@@ -467,22 +536,7 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
         # Direct fixed config/manifest/schema paths read outside git ls-files (ancestor-checked!).
         # Any symlinked/unreadable ancestor or target (e.g. ignored `tsconfig.json -> cleanroom`)
         # returns None so fresh execution runs `_check_contained_path` and exits 2!
-        direct_paths = (
-            "package.json",
-            "tsconfig.json",
-            ".codex/context-manifest.json",
-            "docs/INDEX.md",
-            "src/lib/api-route-manifest.generated.ts",
-            "src/lib/runtime-migration-catalog.generated.ts",
-            "api/openapi/openapi.yaml",
-            "api/SCHEMA_SNAPSHOT.sql",
-            "Cargo.toml",
-            "designs.json",
-            "vercel.json",
-            "go.mod",
-            "api/go.mod",
-        )
-        dyn_direct: list[str] = list(direct_paths)
+        dyn_direct = sorted(DIRECT_DISCOVERY_EXACT)
         # Include workspace (web|apps)/*/vercel.json and top-level .github/workflows/*.{yml,yaml}
         # with ancestor lstat + readability + ctime_ns checks so chmod 000 / timestamp-preserving swaps
         # never serve stale cron_callers from live cache.
@@ -584,11 +638,11 @@ def _compute_live_fingerprint(root_res: Path, kind: str, mode: str, target_rel: 
                         if _prune_dir(ent.name):
                             continue
                         if _match_cleanroom(rel_e):
-                            return None
+                            continue
                         nstack.append(ep)
                         continue
                     if _match_cleanroom(rel_e):
-                        return None
+                        continue
                     try:
                         fst = ent.stat(follow_symlinks=False)
                     except OSError:
@@ -630,7 +684,13 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
                 with os.fdopen(fd, "rb") as fh:
                     fd = -1
                     with gzip.GzipFile(fileobj=fh, mode="rb") as gzf:
-                        raw = gzf.read(LIVE_CACHE_MAX_DECOMPRESSED + 1)
+                        # The sorted envelope puts the fingerprint before the graph.
+                        # Reject a stale entry without decoding thousands of file nodes.
+                        prefix = gzf.read(160)
+                        match = re.search(rb'"_fingerprint":"([0-9a-f]{64})"', prefix)
+                        if match and match[1].decode("ascii") != fp:
+                            continue
+                        raw = prefix + gzf.read(LIVE_CACHE_MAX_DECOMPRESSED + 1 - len(prefix))
                 if len(raw) > LIVE_CACHE_MAX_DECOMPRESSED:
                     continue
                 data = json.loads(raw.decode("utf-8"))
@@ -757,16 +817,6 @@ CI_CACHE_MAX_FILES = 24
 CI_CACHE_MAX_BYTES = 50 * 1024 * 1024
 CI_CACHE_TTL_S = 14 * 86400
 CI_GRAPH_MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
-INCREMENTAL_MAX_DIRTY = 25
-INCREMENTAL_INVALIDATOR_EXACT = frozenset({
-    "package.json",
-    "pnpm-workspace.yaml",
-    "go.mod",
-    "Cargo.toml",
-    ".codex/context-manifest.json",
-    ".doc-hygiene.json",
-    "docs/INDEX.md",
-})
 DEFAULT_OVERLAY_SAFELIST = (
     "tax_*",
     "*1099*",
@@ -997,52 +1047,17 @@ def _ci_cache_save(repo_name: str, head_sha: str, graph: dict) -> Path | None:
         os.close(dfd)
 
 
-def _git_head_and_dirty(root_res: Path, *, include_worktree_status: bool = True) -> tuple[str | None, list[str] | None]:
-    """Return (head_sha, dirty_rel_paths) or (None, None) if not a clean-inspectable git checkout."""
+def _git_head(root_res: Path) -> str | None:
     if not (root_res / ".git").exists():
-        return None, None
-    genv = _sanitized_git_env()
+        return None
     try:
-        r_head = subprocess.run(
-            _git_cmd(root_res, ["rev-parse", "HEAD"]),
-            capture_output=True,
-            text=True,
-            env=genv,
-            timeout=10,
-        )
-        if r_head.returncode != 0:
-            return None, None
-        head_sha = r_head.stdout.strip()
-        if not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
-            return None, None
-        if not include_worktree_status:
-            return head_sha, None
-        r_st = subprocess.run(
-            _git_cmd(root_res, ["status", "--porcelain=v1", "-z", "-uall"]),
-            capture_output=True,
-            env=genv,
-            timeout=15,
-        )
-        if r_st.returncode != 0:
-            return head_sha, None
-        dirty: list[str] = []
-        raw_parts = r_st.stdout.split(b"\x00")
-        i = 0
-        while i < len(raw_parts):
-            entry = raw_parts[i]
-            i += 1
-            if not entry or len(entry) < 4:
-                continue
-            code = entry[:2].decode("utf-8", errors="replace")
-            rel = os.fsdecode(entry[3:]).replace("\\", "/")
-            if any(ch in code for ch in ("D", "R", "C", "U", "T")):
-                return head_sha, None
-            dirty.append(rel)
-            if code[0] in ("R", "C") and i < len(raw_parts):
-                i += 1
-        return head_sha, dirty
+        r = subprocess.run(_git_cmd(root_res, ["rev-parse", "HEAD"]), capture_output=True,
+                           env=_sanitized_git_env(), timeout=10)
+        if r.returncode == 0 and re.fullmatch(rb"[0-9a-f]{40}", r.stdout.strip()):
+            return r.stdout.strip().decode("ascii")
     except (OSError, subprocess.TimeoutExpired):
-        return None, None
+        pass
+    return None
 
 
 HYDRATION_CAP_ENV_KEYS = (
@@ -1060,101 +1075,62 @@ HYDRATION_CAP_ENV_KEYS = (
 )
 
 
-def _is_default_full_checkout(root_res: Path) -> bool:
-    """Return True only if checkout is non-sparse and uses default analysis limits (exact CI equivalence)."""
-    for k in HYDRATION_CAP_ENV_KEYS:
-        if os.environ.get(k, "").strip():
-            return False
-    genv = _sanitized_git_env()
-    try:
-        r_sp = subprocess.run(
-            _git_cmd(root_res, ["config", "--bool", "--get", "core.sparseCheckout"]),
-            capture_output=True,
-            text=True,
-            env=genv,
-            timeout=5,
-        )
-        if r_sp.returncode == 0 and r_sp.stdout.strip().lower() == "true":
-            return False
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return True
+def _ci_eligible(root: Path, state: _GitState) -> bool:
+    return bool(
+        state.head_sha and state.info.top == root and (root / ".git").exists()
+        and not state.info.sparse and not any(os.environ.get(key, "").strip() for key in HYDRATION_CAP_ENV_KEYS)
+        and not _has_gitignored_discovery_files(root, state)
+        and all(xy != "??" or not _discovery_path(rel) for xy, rel, _ in state.changes)
+    )
 
 
-def _has_gitignored_discovery_files(root_res: Path) -> bool:
-    """Return True if ANY non-pruned gitignored file exists (universal equivalence across configs/manifests/SQL/code).
-
-    Uses `--directory` so heavy ignored directories (`node_modules/`, `.next/`, `target/`, etc.)
-    collapse to a single top-level entry in <5ms without negative pathspec compatibility issues.
-    """
-    genv = _sanitized_git_env()
-    try:
-        r = subprocess.run(
-            _git_cmd(root_res, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]),
-            capture_output=True,
-            env=genv,
-            timeout=15,
-        )
-        if r.returncode != 0:
-            return True
-        for raw_p in r.stdout.split(b"\x00"):
-            if not raw_p:
-                continue
-            rel = os.fsdecode(raw_p).replace("\\", "/")
-            if not rel:
-                continue
-            if _match_cleanroom(rel):
-                return True
-            if any(_prune_dir(seg) for seg in rel.split("/")[:-1]):
-                continue
-            # Any non-pruned ignored entry (manifest, CLAUDE.md, tsconfig, SQL, source, etc.)
-            # may affect local graph discovery -> conservatively rebuild for exact cold equivalence!
-            return True
-        return False
-    except (OSError, subprocess.TimeoutExpired):
+def _ci_parser_matches(root: Path, parser: str) -> bool:
+    if parser == "none":
         return True
+    return parser == ("typescript-ast" if _resolve_ts_runtime_trusted(root) else "regex-fallback")
 
 
-def _try_hydrated_graph(root_res: Path, fp: str | None) -> dict | None:
-    """Unified clean-tree-only hydration fast-path (100% equivalent to fresh cold build on HEAD).
-
-    Only activates when `_compute_live_fingerprint` succeeded (`fp` is non-None), working tree
-    has zero dirty/untracked/deleted/typechanged entries, no gitignored discovery files exist,
-    and the hydrated graph's embedded `git_head` + `tool_version` + `repo` match exact `HEAD`.
-    Dirty branches fall through to a fresh full build (cached under `fp` in live LRU cache).
-    """
+def _try_hydrated_graph(root_res: Path, fp: str | None, state: _GitState | None = None) -> dict | None:
+    """Prefer an exact artifact, then a bounded delta against the main merge base."""
     if not fp:
         return None
-    if not _is_default_full_checkout(root_res):
+    state = state or _collect_git_state(root_res)
+    if state is None or not _ci_eligible(root_res, state):
         return None
-    head_sha, dirty = _git_head_and_dirty(root_res)
-    if not head_sha or dirty is None or len(dirty) > 0:
+    repo = _repo_name(root_res, state.info)
+    if _match_cleanroom(repo) or not _safe_repo_token(repo):
         return None
-    if _has_gitignored_discovery_files(root_res):
-        return None
-    repo_name = _repo_name(root_res)
-    if _match_cleanroom(repo_name):
-        return None
-    base_graph = _ci_cache_load(repo_name, head_sha)
-    if base_graph is None:
-        return None
-    # Require embedded git_head match AND matching TS parser availability for exact cold-vs-warm equivalence
-    if str(base_graph.get("git_head") or "").lower() != head_sha.lower():
-        return None
-    ci_ts_parser = str((base_graph.get("stats") or {}).get("ts_parser") or "none")
-    if ci_ts_parser == "partial-regex-fallback":
-        return None
-    if ci_ts_parser not in ("none", "typescript-ast", "regex-fallback"):
-        return None
-    if ci_ts_parser != "none":
-        local_ts_ast = _resolve_ts_runtime_trusted(root_res) is not None
-        expected_parser = "typescript-ast" if local_ts_ast else "regex-fallback"
-        if ci_ts_parser != expected_parser:
+    sha = state.head_sha
+    graph = _ci_cache_load(repo, sha)
+    if graph is None:
+        if not os.path.lexists(_ci_cache_dir()):
             return None
-    base_graph["hydrated_from_ci"] = True
-    base_graph["hydrated_sha"] = head_sha
-    _live_cache_save(root_res, "graph", "full", "", fp, base_graph)
-    return base_graph
+        sha = state.merge_base_main
+        if not sha or sha == state.head_sha:
+            return None
+        graph = _ci_cache_load(repo, sha)
+    if not graph or graph.get("git_head") != sha or graph.get("incremental_overlay"):
+        return None
+    stats = graph.get("stats")
+    if (not isinstance(stats, dict) or stats.get("truncated_files") != 0 or stats.get("skipped_large_files") != 0
+            or not _ci_parser_matches(root_res, stats.get("ts_parser"))
+            or not isinstance(graph["nodes"].get("files"), dict)
+            or not isinstance(graph["nodes"].get("routes"), list)):
+        return None
+    if stats.get("ts_parser") == "none" and any(
+            row.get("lang") in ("js", "ts") for row in graph["nodes"]["files"].values() if isinstance(row, dict)):
+        return None
+    if sha != state.head_sha or state.changes:
+        try:
+            if not _apply_incremental_overlay(root_res, state, sha, graph):
+                return None
+        except (KeyError, ValueError, TypeError, AttributeError, IndexError, OSError, subprocess.SubprocessError):
+            # An unusable artifact or an uninspectable delta must not suppress a cold scan.
+            return None
+    graph["hydrated_from_ci"] = True
+    graph["hydrated_sha"] = sha
+    _live_cache_save(root_res, "graph", "full", "", fp, graph)
+    return graph
 
 
 def _resolve_repo_slug(root_res: Path) -> str | None:
@@ -1203,7 +1179,7 @@ def _hydrate_ci_graph(
 
     target_sha = sha
     if not target_sha and root_res:
-        target_sha, _ = _git_head_and_dirty(root_res)
+        target_sha = _git_head(root_res)
     if target_sha and not re.fullmatch(r"[0-9a-fA-F]{7,40}", target_sha):
         return {"ok": False, "error": f"invalid sha: {target_sha!r}"}
 

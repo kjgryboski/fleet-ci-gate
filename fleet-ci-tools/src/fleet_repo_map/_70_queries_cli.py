@@ -540,7 +540,8 @@ def _read_changed_files(root_res: Path, source: str) -> list[str]:
 
 
 def _git_changed_files(
-    root_res: Path, base_ref: str = "origin/main", staged: bool = False, include_worktree_status: bool = True
+    root_res: Path, base_ref: str = "origin/main", staged: bool = False, include_worktree_status: bool = True,
+    state: _GitState | None = None,
 ) -> tuple[list[str], str | None]:
     if not (root_res / ".git").exists():
         return [], "not a git repository"
@@ -574,28 +575,22 @@ def _git_changed_files(
         if any(_match_cleanroom(f) for f in changed):
             _refuse("git diff path matched clean-room token")
         if not staged and include_worktree_status:
-            r2 = subprocess.run(
-                _git_cmd(root_res, ["status", "--porcelain=v1", "-z", "-uall"]),
-                capture_output=True,
-                env=genv,
-                timeout=15,
-            )
-            if r2.returncode != 0:
-                return [], f"git status failed rc={r2.returncode}: {r2.stderr.decode('utf-8', errors='replace').strip()[:160]}"
-            raw_parts = r2.stdout.split(b"\x00")
-            i = 0
-            while i < len(raw_parts):
-                ent = raw_parts[i]
-                i += 1
-                if len(ent) >= 4:
-                    rel = os.fsdecode(ent[3:]).replace("\\", "/")
-                    if _match_cleanroom(rel):
-                        _refuse("git status path matched clean-room token")
-                    changed.add(rel)
-                    if ent[:1] in (b"R", b"C") and i < len(raw_parts):
-                        if _match_cleanroom(os.fsdecode(raw_parts[i])):
-                            _refuse("git status rename matched clean-room token")
-                        i += 1
+            if state is not None:
+                changes = state.changes
+            else:
+                r2 = subprocess.run(
+                    _git_cmd(root_res, ["-c", "core.trustctime=true", "status", "--porcelain=v1", "-z", "-uall"]),
+                    capture_output=True, env=genv, timeout=15,
+                )
+                if r2.returncode != 0:
+                    return [], f"git status failed rc={r2.returncode}: {r2.stderr.decode('utf-8', errors='replace').strip()[:160]}"
+                changes = list(_status_records(r2.stdout))
+            for xy, rel, old in changes:
+                if _match_cleanroom(rel) or (old and _match_cleanroom(old)):
+                    _refuse("git status path matched clean-room token")
+                changed.add(rel.replace("\\", "/"))
+    except ValueError as exc:
+        return [], str(exc)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return [], str(exc)
     return sorted(changed), None
@@ -2633,11 +2628,13 @@ def collect_snapshot(
     no_cache: bool = False,
     mode: str = "full",
     use_live_cache: bool = False,
+    info: _GitInfo | None = None,
 ) -> dict:
     root_res = root.resolve()
     fp: str | None = None
-    if use_live_cache and not no_cache:
-        fp = _compute_live_fingerprint(root_res, "snapshot", mode, target_rel or "")
+    state = _collect_git_state(root_res, info) if use_live_cache and not no_cache else None
+    if state:
+        fp = _compute_live_fingerprint(root_res, "snapshot", mode, target_rel or "", state)
         if fp:
             cached = _live_cache_load(root_res, "snapshot", mode, target_rel or "", fp)
             if isinstance(cached, dict) and cached.get("repo") and not cached.get("is_sparse") and not cached.get("incomplete"):
@@ -2649,7 +2646,7 @@ def collect_snapshot(
                 ):
                     return cached
 
-    files, materialized_files, top_counts, used_git, sparse_info, skip_worktree = _walk_repo_files(root_res, exclude_rel=target_rel)
+    files, materialized_files, top_counts, used_git, sparse_info, skip_worktree = _walk_repo_files(root_res, exclude_rel=target_rel, state=state)
     is_sparse = sparse_info is not None
     stacks = _detect_stacks(root_res, files)
     workflows = _parse_workflows(root_res, materialized_files)
@@ -2670,7 +2667,7 @@ def collect_snapshot(
     docs_subdirs = sorted({f.split("/")[1] for f in files if f.startswith("docs/") and len(f.split("/")) > 2})
 
     snap: dict = {
-        "repo": _repo_name(root_res),
+        "repo": _repo_name(root_res, info),
         "mode": mode,
         "is_sparse": is_sparse,
         "stacks": stacks,
@@ -3179,7 +3176,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     args = _parse_args(ap, rest)
 
     raw_root = args.root
-    check_cleanroom(raw_root=raw_root)
+    root = Path(raw_root)
+    info = check_cleanroom(root=root, raw_root=raw_root)
     if cmd in ("slice", "blast-radius") and _match_cleanroom(args.target):
         _refuse(f"target {args.target!r} matched clean-room token")
     if cmd in ("brief", "tests-for", "pack"):
@@ -3200,8 +3198,6 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         _check_path_cleanroom(args.telemetry, "telemetry")
         if args.safelist:
             _check_path_cleanroom(args.safelist, "safelist")
-    root = Path(raw_root)
-    check_cleanroom(root=root, raw_root=raw_root)
     if not root.is_dir():
         sys.stderr.write(f"fleet-repo-map: root not found: {raw_root}\n")
         return 1
@@ -3227,6 +3223,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         return 0
 
     include_status = not getattr(args, "no_worktree_status", False)
+    use_live = include_status and not args.no_cache and (args.live or cmd != "graph")
+    state = _collect_git_state(root_res, info) if use_live and not getattr(args, "staged", False) else None
     diff_files: list[str] | None = None
     if getattr(args, "files_from", None) is not None:
         diff_files = _read_changed_files(root_res, args.files_from)
@@ -3238,7 +3236,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         or (cmd == "tests-for" and (args.staged or not args.targets))
     ):
         diff_files, gerr = _git_changed_files(
-            root_res, base_ref=args.base, staged=args.staged, include_worktree_status=include_status
+            root_res, base_ref=args.base, staged=args.staged, include_worktree_status=include_status, state=state
         )
         if gerr:
             sys.stderr.write(f"fleet-repo-map {cmd}: {gerr}\n")
@@ -3253,11 +3251,9 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
                     return 3
                 return _run_graph_query(cmd, args, snap_dir, snap_g, False, diff_files)
 
-    # Fingerprinting and CI hydration both require checking the dirty worktree.
-    use_live = include_status and not args.no_cache and (
-        args.live or cmd in ("slice", "blast-radius", "diff-impact", "brief", "overlay", "health", "tests-for", "pack", "risk-rank")
+    graph, cache_hit = build_repo_graph(
+        root_res, no_cache=args.no_cache, use_live_cache=use_live and state is not None, state=state, info=info,
     )
-    graph, cache_hit = build_repo_graph(root_res, no_cache=args.no_cache, use_live_cache=use_live)
     return _run_graph_query(cmd, args, root_res, graph, cache_hit, diff_files)
 
 
@@ -3551,9 +3547,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(ap, raw_argv)
 
     raw_root = args.root
-    check_cleanroom(raw_root=raw_root)
     root = Path(raw_root)
-    check_cleanroom(root=root, raw_root=raw_root)
+    info = check_cleanroom(root=root, raw_root=raw_root)
     if not root.is_dir():
         sys.stderr.write(f"fleet-repo-map: root not found: {raw_root}\n")
         return 1
@@ -3574,6 +3569,7 @@ def main(argv: list[str] | None = None) -> int:
         no_cache=bool(args.no_cache),
         mode=args.mode,
         use_live_cache=bool(args.live),
+        info=info,
     )
     if args.json and not args.write and not args.check:
         print(json.dumps(snap, indent=2, sort_keys=True))

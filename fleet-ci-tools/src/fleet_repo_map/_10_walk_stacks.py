@@ -1,5 +1,5 @@
 def _walk_repo_files(
-    root_res: Path, exclude_rel: str | None = None
+    root_res: Path, exclude_rel: str | None = None, *, state: _GitState | None = None
 ) -> tuple[list[str], list[str], dict[str, int], bool, dict | None, set[str]]:
     """Return (tracked_files, materialized_files, top_counts, used_git, sparse_info, skip_worktree).
 
@@ -14,35 +14,40 @@ def _walk_repo_files(
     top_counts: dict[str, int] = collections.Counter()
     if os.path.lexists(root_res / ".git"):
         genv = _sanitized_git_env()
-        is_sparse_cfg = False
-        try:
-            rs = subprocess.run(
-                _git_cmd(root_res, ["config", "--bool", "core.sparseCheckout"]),
-                env=genv,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if rs.returncode == 0 and rs.stdout.strip().lower() == "true":
-                is_sparse_cfg = True
-        except (OSError, subprocess.TimeoutExpired):
+        if state is not None:
+            is_sparse_cfg = state.info.sparse
+            ls_files = state.ls_files
+        else:
             is_sparse_cfg = False
-        try:
-            r = subprocess.run(
-                _git_cmd(root_res, ["ls-files", "-v", "-s", "-z"]),
-                env=genv,
-                capture_output=True,
-                timeout=15,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            sys.stderr.write(f"fleet-repo-map: git ls-files failed ({type(exc).__name__})\n")
-            raise SystemExit(3)
-        if r.returncode != 0:
-            sys.stderr.write(f"fleet-repo-map: git ls-files exited {r.returncode}\n")
-            raise SystemExit(3)
+            try:
+                rs = subprocess.run(
+                    _git_cmd(root_res, ["config", "--bool", "core.sparseCheckout"]),
+                    env=genv,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if rs.returncode == 0 and rs.stdout.strip().lower() == "true":
+                    is_sparse_cfg = True
+            except (OSError, subprocess.TimeoutExpired):
+                is_sparse_cfg = False
+            try:
+                r = subprocess.run(
+                    _git_cmd(root_res, ["ls-files", "-v", "-s", "-z"]),
+                    env=genv,
+                    capture_output=True,
+                    timeout=15,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                sys.stderr.write(f"fleet-repo-map: git ls-files failed ({type(exc).__name__})\n")
+                raise SystemExit(3)
+            if r.returncode != 0:
+                sys.stderr.write(f"fleet-repo-map: git ls-files exited {r.returncode}\n")
+                raise SystemExit(3)
+            ls_files = r.stdout
         seen_tracked: set[str] = set()
         skip_worktree: set[str] = set()
-        for raw in r.stdout.split(b"\x00"):
+        for raw in ls_files.split(b"\x00"):
             if not raw:
                 continue
             tab_idx = raw.find(b"\t")

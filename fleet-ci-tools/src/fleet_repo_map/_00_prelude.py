@@ -50,7 +50,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-TOOL_VERSION = "2.4.1"
+TOOL_VERSION = "2.5.0"
 VERSION = TOOL_VERSION
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 FENCE_START = "<!-- fleet-repo-map:start -->"
@@ -154,15 +154,46 @@ def _git_cmd(root: Path, args: list[str]) -> list[str]:
     return ["git", "-c", "safe.directory=*", "-c", "core.fsmonitor=false", "-C", str(root), *args]
 
 
-def _check_git_cleanroom(root: Path) -> None:
+class _GitInfo:
+    """Metadata obtained while checking this checkout's existing Git boundaries."""
+
+    def __init__(self, root: Path):
+        self.top = root
+        self.sparse = False
+        self.sparse_path: Path | None = None
+        self.head_sha: str | None = None
+        self.origin = ""
+        self.origin_main = False
+
+
+def _git_info_args() -> list[str]:
+    # --revs-only also allows a newly initialized repository with an unborn HEAD.
+    return ["rev-parse", "--git-common-dir", "--show-toplevel", "--git-path", "info/sparse-checkout",
+            "--revs-only", "HEAD", "refs/remotes/origin/main"]
+
+
+def _parse_git_info(root: Path, raw: str) -> _GitInfo:
+    info = _GitInfo(root)
+    lines = raw.splitlines()
+    if len(lines) >= 3:
+        info.top = Path(lines[1]).resolve()
+        info.sparse_path = root / lines[2]
+    if len(lines) in (4, 5) and re.fullmatch(r"[0-9a-f]{40}", lines[3]):
+        info.head_sha = lines[3]
+        info.origin_main = len(lines) == 5
+    return info
+
+
+def _check_git_cleanroom(root: Path) -> _GitInfo | None:
     if not root.is_dir():
         return
     has_git = os.path.lexists(root / ".git")
     git_discovered = False
+    info = _GitInfo(root)
     env = _sanitized_git_env()
     try:
         r = subprocess.run(
-            _git_cmd(root, ["rev-parse", "--git-common-dir", "--show-toplevel"]),
+            _git_cmd(root, _git_info_args()),
             env=env,
             capture_output=True,
             text=True,
@@ -173,6 +204,7 @@ def _check_git_cleanroom(root: Path) -> None:
             git_discovered = True
             for ln in r.stdout.splitlines():
                 _check_path_cleanroom(ln, "git:rev-parse")
+            info = _parse_git_info(root, r.stdout)
         elif has_git:
             _refuse("git:rev-parse failed on git repository")
     except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
@@ -181,7 +213,7 @@ def _check_git_cleanroom(root: Path) -> None:
     if not has_git and not git_discovered:
         return
     for args in (
-        ["config", "--get-regexp", r"^remote\..*\.url$"],
+        ["config", "--get-regexp", r"^(remote\..*\.url|core\.sparsecheckout)$"],
         ["symbolic-ref", "--short", "-q", "HEAD"],
     ):
         try:
@@ -198,13 +230,20 @@ def _check_git_cleanroom(root: Path) -> None:
                     hit = _match_cleanroom(ln)
                     if hit:
                         _refuse(f"git:{args[0]} matched {hit!r}")
+                    if args[0] == "config":
+                        key, _, value = ln.partition(" ")
+                        if key == "core.sparsecheckout":
+                            info.sparse = value.lower() not in ("0", "false", "no", "off")
+                        elif key == "remote.origin.url":
+                            info.origin = value.strip()
             elif r.returncode not in (0, 1):
                 _refuse(f"git:{args[0]} unexpected exit {r.returncode}")
         except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
             _refuse(f"git:{args[0]} error ({type(exc).__name__})")
+    return info
 
 
-def check_cleanroom(root: Path | None = None, raw_root: str | None = None) -> None:
+def check_cleanroom(root: Path | None = None, raw_root: str | None = None) -> _GitInfo | None:
     for k, v in os.environ.items():
         if not v:
             continue
@@ -216,11 +255,12 @@ def check_cleanroom(root: Path | None = None, raw_root: str | None = None) -> No
         cwd = os.getcwd()
     except OSError:
         cwd = ""
+    info = None
     cwd_path: Path | None = None
     if cwd:
         _check_path_cleanroom(cwd, "cwd")
         cwd_path = Path(cwd)
-        _check_git_cleanroom(cwd_path)
+        info = _check_git_cleanroom(cwd_path)
     if root is not None:
         try:
             rr = str(root.resolve())
@@ -234,7 +274,8 @@ def check_cleanroom(root: Path | None = None, raw_root: str | None = None) -> No
         except OSError:
             same_as_cwd = False
         if not same_as_cwd:
-            _check_git_cleanroom(root)
+            info = _check_git_cleanroom(root)
+    return info
 
 
 def _validate_rel_spec(raw: str, *, allow_dot_files: bool = True, allow_edge_whitespace: bool = False) -> str | None:
@@ -497,8 +538,12 @@ def _tool_supports_no_cache(path: str) -> bool:
         return False
 
 
-def _repo_name(root: Path) -> str:
-    if os.path.lexists(root / ".git"):
+def _repo_name(root: Path, info: _GitInfo | None = None) -> str:
+    if info is not None:
+        match = re.search(r"[:/]([^/]+?)(?:\.git)?$", info.origin)
+        if match:
+            return match.group(1)
+    elif os.path.lexists(root / ".git"):
         try:
             r = subprocess.run(
                 _git_cmd(root, ["config", "--get", "remote.origin.url"]),

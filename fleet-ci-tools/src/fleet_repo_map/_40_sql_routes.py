@@ -477,6 +477,14 @@ def _extract_turso_tables(
     if not tables:
         return {}, {}, trunc_count, trunc_errors, turso_skipped_large
 
+    callers_by_key = _turso_route_callers(root_res, mat_set, routes_items, sym_to_tkey, tname_to_tkey)
+    return tables, callers_by_key, trunc_count, trunc_errors, turso_skipped_large
+
+
+def _turso_route_callers(
+    root_res: Path, mat_set: set[str], routes_items: list[dict],
+    sym_to_tkey: dict[str, str], tname_to_tkey: dict[str, str],
+) -> dict[str, list[dict]]:
     callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
     seen_rf: dict[str, set[str]] = collections.defaultdict(set)
     sql_ref_re = re.compile(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?\b", re.IGNORECASE)
@@ -522,8 +530,7 @@ def _extract_turso_tables(
             if rf not in seen_rf[tk]:
                 seen_rf[tk].add(rf)
                 callers_by_key[tk].append(summary)
-    return tables, callers_by_key, trunc_count, trunc_errors, turso_skipped_large
-
+    return callers_by_key
 
 
 SERVICE_FROM_RE = re.compile(
@@ -1301,7 +1308,7 @@ def _propagate_transitive_sql_callers(
             elif is_wild_imp:
                 matched_syms = set(active_syms)
             else:
-                matched_syms = set(active_syms & caller_imps)
+                matched_syms = set(active_syms.intersection(caller_imps))
                 if is_star_reexp:
                     matched_syms.update(active_syms)
             if not matched_syms:
@@ -1507,176 +1514,7 @@ def _propagate_transitive_sql_callers(
     return trans_tbl, trans_rpc, route_trans_tbl, route_trans_rpc
 
 
-def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: bool = False, repo_name_override: str | None = None) -> tuple[dict, bool]:
-    """Build unified schema-v1 repo-graph.json stitching code graph + route-auth-map + sql-rpc-map."""
-    fp: str | None = None
-    if use_live_cache and not no_cache:
-        fp = _compute_live_fingerprint(root_res, "graph", "full", "")
-        if fp:
-            cached = _live_cache_load(root_res, "graph", "full", "", fp)
-            if isinstance(cached, dict) and cached.get("schema_version") == GRAPH_SCHEMA_VERSION and not cached.get("incomplete"):
-                return cached, True
-            hydrated = _try_hydrated_graph(root_res, fp)
-            if hydrated is not None:
-                return hydrated, True
-
-    files, materialized_files, _top_counts, used_git, sparse_info, _skip_wt = _walk_repo_files(root_res)
-    stacks = _detect_stacks(root_res, files)
-    workflows = _parse_workflows(root_res, materialized_files)
-    manifest_routes = _load_manifest_routes(root_res)
-    cg = _extract_code_graph(root_res, files, materialized_files)
-
-    incomplete = False
-    errors: list[str] = []
-    if cg.get("truncated_files", 0) > 0:
-        incomplete = True
-        errors.append(f"code graph truncated {cg['truncated_files']} file(s) due to file-count cap")
-    if cg.get("discovery_errors"):
-        incomplete = True
-        errors.extend(cg["discovery_errors"])
-
-    # Pull full route-auth-map v4 items for ALL Next.js / route / server-action repos
-    routes_items: list[dict] = []
-    ram = _find_sibling_tool("route-auth-map")
-    needs_ram = (
-        any(s.startswith("nextjs") for s in stacks)
-        or any("/api/" in f or f.startswith("app/api/") or f.endswith(("actions.ts", "actions.tsx")) or "/actions/" in f for f in files)
-    )
-    if needs_ram and not ram:
-        incomplete = True
-        errors.append("route-auth-map binary unavailable for Next.js/route repository")
-    if ram and needs_ram:
-        use_nc = no_cache and _tool_supports_no_cache(ram)
-        if no_cache and not use_nc:
-            incomplete = True
-            errors.append("route-auth-map skipped under --no-cache (missing --no-cache support)")
-        else:
-            cmd = [ram, "audit", "--root", str(root_res), "--json"]
-            if no_cache:
-                cmd.append("--no-cache")
-            try:
-                ra = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-                if ra.returncode == 2:
-                    _refuse("sibling route-auth-map refused repository (exit 2)")
-                elif ra.returncode == 0:
-                    ad = json.loads(ra.stdout)
-                    # The sibling also walks workspace roots independently of our pruned index.
-                    routes_items = [it for it in ad.get("items", []) if not _in_archive_snapshot(it["file"])]
-                    if ad.get("incomplete"):
-                        incomplete = True
-                        errors.append("route-auth-map reported incomplete scan")
-                else:
-                    incomplete = True
-                    errors.append(f"route-auth-map failed rc={ra.returncode}")
-            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
-                incomplete = True
-                errors.append(f"route-auth-map error: {exc}")
-
-    # Pull full sql-rpc-map dump across ALL supported migration roots with strict containment
-    sql_dump: dict = {"functions": {}, "tables": {}, "migration_count": 0}
-    srm = _find_sibling_tool("sql-rpc-map")
-    def _has_or_blocked_migration_root() -> bool:
-        for mr in SQL_MIGRATION_ROOT_PREFIXES:
-            cur = root_res
-            reached = True
-            for seg in Path(mr.rstrip("/")).parts:
-                cur = cur / seg
-                try:
-                    st = os.lstat(str(cur))
-                except FileNotFoundError:
-                    reached = False
-                    break
-                except OSError as exc:
-                    if exc.errno == errno.ENOTDIR:
-                        reached = False
-                        break
-                    # EACCES / ELOOP / etc.: delegate to sql-rpc-map so strict containment
-                    # and discovery errors are preserved rather than silently suppressed.
-                    return True
-                if stat.S_ISLNK(st.st_mode):
-                    return True
-            if reached:
-                return True
-        return False
-
-    needs_srm = (
-        "nextjs-supabase" in stacks
-        or any(f.startswith(SQL_MIGRATION_ROOT_PREFIXES) and f.lower().endswith(".sql") for f in files)
-        or _has_or_blocked_migration_root()
-    )
-    if needs_srm and not srm:
-        incomplete = True
-        errors.append("sql-rpc-map binary unavailable for SQL migration repository")
-    if srm and needs_srm:
-        use_nc = no_cache and _tool_supports_no_cache(srm)
-        if no_cache and not use_nc:
-            incomplete = True
-            errors.append("sql-rpc-map skipped under --no-cache (missing --no-cache support)")
-        else:
-            cmd = [srm, "dump", "--root", str(root_res), "--json"]
-            if no_cache:
-                cmd.append("--no-cache")
-            srm_env = dict(os.environ)
-            srm_env["SQL_RPC_MAP_STRICT_CONTAINMENT"] = "1"
-            try:
-                rs = subprocess.run(cmd, capture_output=True, text=True, env=srm_env, timeout=60)
-                if rs.returncode == 2:
-                    _refuse("sibling sql-rpc-map refused repository (exit 2)")
-                elif rs.returncode == 0:
-                    sd = json.loads(rs.stdout)
-                    if isinstance(sd, dict) and sd.get("ok"):
-                        sql_dump = sd
-                        if sd.get("incomplete"):
-                            incomplete = True
-                            errors.append("sql-rpc-map reported incomplete scan")
-                    else:
-                        incomplete = True
-                        errors.append("sql-rpc-map dump returned non-ok payload")
-                else:
-                    incomplete = True
-                    errors.append(f"sql-rpc-map dump failed rc={rs.returncode}")
-            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
-                incomplete = True
-                errors.append(f"sql-rpc-map error: {exc}")
-
-    # Merge Go + OpenAPI routes whenever repo has Go/OpenAPI surface (even in hybrid Go+Next.js monorepos)
-    if "go" in stacks or "openapi-postgres" in stacks:
-        go_routes, _go_hmap = _extract_go_openapi_routes(root_res, set(materialized_files), stacks)
-        if go_routes:
-            existing_rpaths = {r.get("route") for r in routes_items}
-            routes_items.extend(gr for gr in go_routes if gr.get("route") not in existing_rpaths)
-
-    route_tested_by: dict[str, set[str]] = collections.defaultdict(set)
-    for tfile, refs in cg["test_api_refs"].items():
-        for ar in refs:
-            route_tested_by[ar].add(tfile)
-
-    active_sql_funcs = {k: v for k, v in sorted(sql_dump.get("functions", {}).items()) if not v.get("dropped")}
-    active_sql_tables = {k: v for k, v in sorted(sql_dump.get("tables", {}).items()) if not v.get("dropped")}
-    turso_tables, turso_callers, turso_trunc, turso_errors, turso_skipped_large = _extract_turso_tables(
-        root_res, files, set(materialized_files), stacks, routes_items
-    )
-    if turso_trunc > 0 or turso_errors or turso_skipped_large:
-        incomplete = True
-        errors.extend(turso_errors)
-    for tkey, trec in turso_tables.items():
-        if tkey not in active_sql_tables:
-            active_sql_tables[tkey] = trec
-    rpc_callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    rpc_seen_files: dict[str, set[str]] = collections.defaultdict(set)
-    rpc_ambig_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    rpc_ambig_seen: dict[str, set[str]] = collections.defaultdict(set)
-    table_callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    table_seen_files: dict[str, set[str]] = collections.defaultdict(set)
-    table_ambig_by_key: dict[str, list[dict]] = collections.defaultdict(list)
-    table_ambig_seen: dict[str, set[str]] = collections.defaultdict(set)
-    file_to_route: dict[str, dict] = {}
-    for tkey, tlist_c in turso_callers.items():
-        for rec_c in tlist_c:
-            rf = rec_c.get("file", "")
-            if rf not in table_seen_files[tkey]:
-                table_seen_files[tkey].add(rf)
-                table_callers_by_key[tkey].append(rec_c)
+def _attach_turso_routes(routes_items: list[dict], turso_callers: dict) -> None:
     # Attach direct SQLite/Turso tables back onto matching route items so forward diff-impact sees them
     rf_to_sqlite_tks: dict[str, set[str]] = collections.defaultdict(set)
     for tkey, clist in turso_callers.items():
@@ -1693,6 +1531,19 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
                 if tk not in cur_t:
                     cur_t.append(tk)
             it_r["tables"] = cur_t
+
+
+def _route_sql_links(routes_items: list[dict], active_sql_tables: dict, active_sql_funcs: dict) -> tuple:
+    """Compute direct route caller summaries, keeping ambiguous refs separate."""
+    rpc_callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
+    rpc_seen_files: dict[str, set[str]] = collections.defaultdict(set)
+    rpc_ambig_by_key: dict[str, list[dict]] = collections.defaultdict(list)
+    rpc_ambig_seen: dict[str, set[str]] = collections.defaultdict(set)
+    table_callers_by_key: dict[str, list[dict]] = collections.defaultdict(list)
+    table_seen_files: dict[str, set[str]] = collections.defaultdict(set)
+    table_ambig_by_key: dict[str, list[dict]] = collections.defaultdict(list)
+    table_ambig_seen: dict[str, set[str]] = collections.defaultdict(set)
+    file_to_route: dict[str, dict] = {}
     for it in routes_items:
         f = it.get("file", "")
         rpath = it.get("route", "")
@@ -1744,187 +1595,19 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             if hf and hf != rf:
                 file_to_routes_multi[hf].append(it)
 
-    # Extract service-layer & Go SQL refs + propagate 1..3 hops transitively to API routes/actions
-    next_route_files = {
-        it.get("file", "")
-        for it in routes_items
-        if it.get("source") not in ("openapi", "go-chi") and it.get("file")
-    }
-    svc_file_tables, svc_file_rpcs = _extract_service_and_go_sql_refs(
-        root_res,
-        set(materialized_files),
-        cg["lang"],
-        active_sql_tables,
-        active_sql_funcs,
-        next_route_files,
-        ts_sym_info=cg.get("ts_sym_info"),
-    )
-    trans_tbl_callers, trans_rpc_callers, route_trans_tbl, route_trans_rpc = _propagate_transitive_sql_callers(
-        root_res,
-        svc_file_tables,
-        svc_file_rpcs,
-        cg.get("runtime_imported_by", cg["imported_by"]),
-        cg["lang"],
-        file_to_routes_multi,
-        table_seen_files,
-        rpc_seen_files,
-        active_sql_tables=active_sql_tables,
-        active_sql_funcs=active_sql_funcs,
-        files_set=set(materialized_files),
-        ts_ctx=cg.get("ts_ctx"),
-        ts_sym_info=cg.get("ts_sym_info"),
-        max_hops=3,
-    )
-    # Invert service files per table/RPC for blast-radius visibility
-    svc_files_by_table: dict[str, list[str]] = collections.defaultdict(list)
-    for sf, tks in sorted(svc_file_tables.items()):
-        for tk in sorted(tks):
-            svc_files_by_table[tk].append(sf)
-    svc_files_by_rpc: dict[str, list[str]] = collections.defaultdict(list)
-    for sf, rks in sorted(svc_file_rpcs.items()):
-        for rk in sorted(rks):
-            svc_files_by_rpc[rk].append(sf)
-    # Attach transitive_tables / transitive_rpcs onto route items
-    for it in routes_items:
-        rf = it.get("file", "")
-        rpath = it.get("route", "")
-        tt = sorted(route_trans_tbl.get((rf, rpath), set()))
-        tr = sorted(route_trans_rpc.get((rf, rpath), set()))
-        if tt:
-            it["transitive_tables"] = tt
-        if tr:
-            it["transitive_rpcs"] = tr
+    direct = (table_callers_by_key, rpc_callers_by_key, table_ambig_by_key, rpc_ambig_by_key)
+    return file_to_route, file_to_routes_multi, table_seen_files, rpc_seen_files, direct
 
-    # Top-Half Lineage (V2.4): stitch UI/Mobile client callers & Cron/Scheduled workflow callers onto API routes
-    cron_callers_all = _extract_cron_callers(root_res, files, set(materialized_files))
-    client_refs_by_path: dict[str, set[str]] = collections.defaultdict(set)
-    for cfile, crefs in (cg.get("client_api_refs") or {}).items():
-        for cr in crefs:
-            client_refs_by_path[cr].add(cfile)
-    exact_client_refs = {k: sorted(v) for k, v in client_refs_by_path.items() if "*" not in k}
-    wild_client_refs = [(k, sorted(v)) for k, v in sorted(client_refs_by_path.items()) if "*" in k]
-    file_calls_routes: dict[str, set[str]] = collections.defaultdict(set)
-    def _ws_prefix(rel_p: str) -> str | None:
-        m_ws = re.match(r"^((?:web|apps)/[^/]+)/", rel_p)
-        return m_ws.group(1) if m_ws else None
 
-    exact_static_routes: set[str] = set()
-    for it_s in routes_items:
-        if it_s.get("kind") != "api-route":
-            continue
-        rp_s = str(it_s.get("route") or "").split("?")[0].split("#")[0].rstrip("/")
-        if rp_s and "[" not in rp_s and "{" not in rp_s and ":" not in rp_s:
-            exact_static_routes.add(rp_s)
-
-    ui_linked_routes_cnt = 0
-    cron_linked_routes_cnt = 0
-    top_half_edge_cnt = 0
-    for it in routes_items:
-        if it.get("kind") != "api-route":
-            continue
-        rpath = str(it.get("route") or "")
-        if not rpath:
-            continue
-        r_norm = rpath.split("?")[0].split("#")[0].rstrip("/")
-        r_ws = _ws_prefix(str(it.get("file") or ""))
-        self_files = {it.get("file", "")} | set(it.get("handler_files") or [])
-        matched_ui: set[str] = set()
-        if r_norm in exact_client_refs:
-            matched_ui.update(exact_client_refs[r_norm])
-        r_has_dyn = ("[" in r_norm) or ("{" in r_norm) or (":" in r_norm)
-        if r_has_dyn:
-            for cand_ref, cfiles in exact_client_refs.items():
-                if cand_ref in exact_static_routes:
-                    continue
-                if cand_ref != r_norm and _route_matches_client_ref(rpath, cand_ref):
-                    matched_ui.update(cfiles)
-        for cand_ref, cfiles in wild_client_refs:
-            if _route_matches_client_ref(rpath, cand_ref):
-                matched_ui.update(cfiles)
-        matched_ui.difference_update(self_files)
-        # Scope workspace-local UI callers when BOTH caller and route live in distinct web/*/apps/* workspaces
-        if r_ws:
-            matched_ui = {cf for cf in matched_ui if (c_ws := _ws_prefix(cf)) is None or c_ws == r_ws}
-        matched_ui_sorted = sorted(matched_ui)
-        if matched_ui_sorted:
-            it["ui_callers"] = matched_ui_sorted[:40]
-            it["ui_caller_count"] = len(matched_ui_sorted)
-            ui_linked_routes_cnt += 1
-            top_half_edge_cnt += len(matched_ui_sorted)
-            for cf_u in matched_ui_sorted:
-                file_calls_routes[cf_u].add(rpath)
-
-        matched_crons: list[dict] = []
-        seen_cr: set[tuple[str, str, str]] = set()
-        for cc in cron_callers_all:
-            c_ws = _ws_prefix(cc["source"])
-            if c_ws and r_ws and c_ws != r_ws:
-                continue
-            if r_has_dyn and cc["path"] in exact_static_routes:
-                continue
-            if _route_matches_client_ref(rpath, cc["path"]):
-                ck = (cc["source"], cc["schedule"], cc["path"])
-                if ck not in seen_cr:
-                    seen_cr.add(ck)
-                    matched_crons.append(cc)
-        matched_crons.sort(key=lambda x: (x["path"], x["source"], x["schedule"]))
-        if matched_crons:
-            it["cron_callers"] = matched_crons[:20]
-            cron_linked_routes_cnt += 1
-            top_half_edge_cnt += len(matched_crons)
-
-    all_files_set = set(files)
-    has_manifest_always = any(r.get("name") == "always" for r in manifest_routes)
-    file_nodes: dict[str, dict] = {}
-    for rel in sorted(files):
-        if _match_cleanroom(rel):
-            continue
-        kind = _classify_file_kind(rel)
-        if rel not in cg["lang"] and rel not in file_to_route and rel not in file_to_routes_multi and kind not in ("sql-migration", "workflow", "api-route"):
-            continue
-        tlist = set(cg["tested_by"].get(rel, []))
-        rinfo = file_to_route.get(rel)
-        if rinfo:
-            rurl = rinfo.get("route", "")
-            for cand_ref, tset in route_tested_by.items():
-                if _route_matches_test_ref(rurl, cand_ref):
-                    tlist.update(tset)
-        node: dict = {"kind": kind}
-        if rel in cg["lang"]:
-            node["lang"] = cg["lang"][rel]
-        if rel in cg["imports"]:
-            node["imports"] = cg["imports"][rel]
-        if rel in cg.get("type_imports", {}):
-            node["type_imports"] = cg["type_imports"][rel]
-        if rel in cg.get("external_pkg_imports", {}):
-            node["external_pkg_imports"] = cg["external_pkg_imports"][rel]
-        if rel in cg["imported_by"]:
-            node["imported_by"] = cg["imported_by"][rel]
-        if rel in cg["exports"]:
-            node["exports"] = cg["exports"][rel]
-        if rel in svc_file_tables:
-            node["sql_tables"] = sorted(svc_file_tables[rel])
-        if rel in svc_file_rpcs:
-            node["sql_rpcs"] = sorted(svc_file_rpcs[rel])
-        if rel in file_calls_routes:
-            node["calls_routes"] = sorted(file_calls_routes[rel])[:24]
-        if tlist:
-            node["tested_by"] = sorted(tlist)
-        # Merge nearest-ancestor module CLAUDE.md/AGENTS.md + context-manifest docs (incl. "always")
-        gdocs = _resolve_ancestor_docs(rel, all_files_set, has_manifest_always)
-        for md in _match_manifest_docs_for_path(rel, manifest_routes):
-            if md not in gdocs:
-                gdocs.append(md)
-        if gdocs:
-            node["governing_docs"] = gdocs
-        file_nodes[rel] = node
-
-    # End-to-end SQL-to-SQL lineage: Route -> RPC -> (helper RPC*) -> SQL Table + Triggers + Views + FKs
-    sql_views_out: dict[str, dict] = {
-        vk: vrec
-        for vk, vrec in sorted((sql_dump.get("views") or {}).items())
-        if isinstance(vrec, dict)
-    }
+def _sql_lineage(
+    active_sql_tables: dict, active_sql_funcs: dict, direct: tuple,
+    trans_tbl_callers: dict, trans_rpc_callers: dict, svc_files_by_table: dict, svc_files_by_rpc: dict,
+) -> tuple[dict, dict]:
+    """Project direct and transitive service/route links through the SQL catalog."""
+    table_callers_by_key, rpc_callers_by_key, table_ambig_by_key, rpc_ambig_by_key = direct
+    for refs in (trans_tbl_callers, trans_rpc_callers):
+        for callers in refs.values():
+            callers.sort(key=lambda row: (row["hops"], row["via"][::-1], row["route"], row["file"]))
     rpc_called_by: dict[str, set[str]] = collections.defaultdict(set)
     for rk_p, rrec_p in active_sql_funcs.items():
         for rk_c in rrec_p.get("referenced_rpcs") or []:
@@ -2085,11 +1768,398 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
         for tkey, rec in active_sql_tables.items()
     }
 
-    head_sha_cur, _ = _git_head_and_dirty(root_res, include_worktree_status=False)
+    return sql_tables_out, sql_rpcs_out
+
+
+def _attach_client_lineage(routes_items: list[dict], client_api_refs: dict, cron_callers_all: list[dict]) -> tuple:
+    """Project the sparse set of client references and cron paths onto route URLs."""
+    for item in routes_items:
+        for field in ("ui_callers", "ui_caller_count", "cron_callers"):
+            item.pop(field, None)
+    client_refs_by_path: dict[str, set[str]] = collections.defaultdict(set)
+    for cfile, crefs in client_api_refs.items():
+        for cr in crefs:
+            client_refs_by_path[cr].add(cfile)
+    exact_client_refs = {k: sorted(v) for k, v in client_refs_by_path.items() if "*" not in k}
+    wild_client_refs = [(k, sorted(v)) for k, v in sorted(client_refs_by_path.items()) if "*" in k]
+    file_calls_routes: dict[str, set[str]] = collections.defaultdict(set)
+    def _ws_prefix(rel_p: str) -> str | None:
+        m_ws = re.match(r"^((?:web|apps)/[^/]+)/", rel_p)
+        return m_ws.group(1) if m_ws else None
+
+    exact_static_routes: set[str] = set()
+    for it_s in routes_items:
+        if it_s.get("kind") != "api-route":
+            continue
+        rp_s = str(it_s.get("route") or "").split("?")[0].split("#")[0].rstrip("/")
+        if rp_s and "[" not in rp_s and "{" not in rp_s and ":" not in rp_s:
+            exact_static_routes.add(rp_s)
+
+    ui_linked_routes_cnt = 0
+    cron_linked_routes_cnt = 0
+    top_half_edge_cnt = 0
+    for it in routes_items:
+        if it.get("kind") != "api-route":
+            continue
+        rpath = str(it.get("route") or "")
+        if not rpath:
+            continue
+        r_norm = rpath.split("?")[0].split("#")[0].rstrip("/")
+        r_ws = _ws_prefix(str(it.get("file") or ""))
+        self_files = {it.get("file", "")} | set(it.get("handler_files") or [])
+        matched_ui: set[str] = set()
+        if r_norm in exact_client_refs:
+            matched_ui.update(exact_client_refs[r_norm])
+        r_has_dyn = ("[" in r_norm) or ("{" in r_norm) or (":" in r_norm)
+        if r_has_dyn:
+            for cand_ref, cfiles in exact_client_refs.items():
+                if cand_ref in exact_static_routes:
+                    continue
+                if cand_ref != r_norm and _route_matches_client_ref(rpath, cand_ref):
+                    matched_ui.update(cfiles)
+        for cand_ref, cfiles in wild_client_refs:
+            if _route_matches_client_ref(rpath, cand_ref):
+                matched_ui.update(cfiles)
+        matched_ui.difference_update(self_files)
+        # Scope workspace-local UI callers when BOTH caller and route live in distinct web/*/apps/* workspaces
+        if r_ws:
+            matched_ui = {cf for cf in matched_ui if (c_ws := _ws_prefix(cf)) is None or c_ws == r_ws}
+        matched_ui_sorted = sorted(matched_ui)
+        if matched_ui_sorted:
+            it["ui_callers"] = matched_ui_sorted[:40]
+            it["ui_caller_count"] = len(matched_ui_sorted)
+            ui_linked_routes_cnt += 1
+            top_half_edge_cnt += len(matched_ui_sorted)
+            for cf_u in matched_ui_sorted:
+                file_calls_routes[cf_u].add(rpath)
+
+        matched_crons: list[dict] = []
+        seen_cr: set[tuple[str, str, str]] = set()
+        for cc in cron_callers_all:
+            c_ws = _ws_prefix(cc["source"])
+            if c_ws and r_ws and c_ws != r_ws:
+                continue
+            if r_has_dyn and cc["path"] in exact_static_routes:
+                continue
+            if _route_matches_client_ref(rpath, cc["path"]):
+                ck = (cc["source"], cc["schedule"], cc["path"])
+                if ck not in seen_cr:
+                    seen_cr.add(ck)
+                    matched_crons.append(cc)
+        matched_crons.sort(key=lambda x: (x["path"], x["source"], x["schedule"]))
+        if matched_crons:
+            it["cron_callers"] = matched_crons[:20]
+            cron_linked_routes_cnt += 1
+            top_half_edge_cnt += len(matched_crons)
+
+    return file_calls_routes, ui_linked_routes_cnt, cron_linked_routes_cnt, top_half_edge_cnt
+
+
+def _analysis_facts(cg: dict, has_sql: bool, cron_callers: list[dict]) -> dict:
+    """Keep sparse, uncapped extractor facts needed to patch the public projections.
+
+    No source bodies are retained. In particular a route's capped UI preview and
+    a file's tested_by union cannot reconstruct the original URL references.
+    """
+    facts = {key: cg[key] for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "use_server", "ts_literals")}
+    facts["cron_callers"] = cron_callers
+    if has_sql:
+        # Normalize sets/tuples once so fresh graphs and JSON artifacts use identical values.
+        symbols = {
+            rel: {key: value for key, value in rec.items() if value} or {"parsed": True}
+            for rel, rec in cg["ts_sym_info"].items() if any(rec.values()) or rel in cg["imports"]
+        }
+        facts["ts_symbols"] = json.loads(json.dumps(symbols, default=sorted))
+    return facts
+
+
+def _code_file_node(
+    rel: str, cg: dict, all_files_set: set[str], manifest_routes: list[dict], has_manifest_always: bool,
+) -> dict:
+    node = {"kind": _classify_file_kind(rel)}
+    for field in ("lang", "imports", "type_imports", "external_pkg_imports", "exports"):
+        if rel in cg[field]:
+            node[field] = cg[field][rel]
+    # Merge nearest-ancestor module CLAUDE.md/AGENTS.md + context-manifest docs (incl. "always")
+    gdocs = _resolve_ancestor_docs(rel, all_files_set, has_manifest_always)
+    for md in _match_manifest_docs_for_path(rel, manifest_routes):
+        if md not in gdocs:
+            gdocs.append(md)
+    if gdocs:
+        node["governing_docs"] = gdocs
+    return node
+
+
+def build_repo_graph(
+    root_res: Path, *, no_cache: bool = False, use_live_cache: bool = False,
+    repo_name_override: str | None = None, state: _GitState | None = None,
+    info: _GitInfo | None = None,
+) -> tuple[dict, bool]:
+    """Build unified schema-v1 repo-graph.json stitching code, routes and SQL."""
+    fp: str | None = None
+    if use_live_cache and not no_cache:
+        if state is None and info is None:
+            info = _check_git_cleanroom(root_res)
+        state = state or _collect_git_state(root_res, info)
+        if state is not None:
+            fp = _compute_live_fingerprint(root_res, "graph", "full", "", state)
+        if fp:
+            cached = _live_cache_load(root_res, "graph", "full", "", fp)
+            if isinstance(cached, dict) and cached.get("schema_version") == GRAPH_SCHEMA_VERSION and not cached.get("incomplete"):
+                return cached, True
+            hydrated = _try_hydrated_graph(root_res, fp, state)
+            if hydrated is not None:
+                return hydrated, not hydrated.get("incremental_overlay", False)
+
+    files, materialized_files, _top_counts, used_git, sparse_info, _skip_wt = _walk_repo_files(root_res, state=state)
+    stacks = _detect_stacks(root_res, files)
+    workflows = _parse_workflows(root_res, materialized_files)
+    manifest_routes = _load_manifest_routes(root_res)
+    cg = _extract_code_graph(root_res, files, materialized_files)
+
+    incomplete = False
+    errors: list[str] = []
+    if cg.get("truncated_files", 0) > 0:
+        incomplete = True
+        errors.append(f"code graph truncated {cg['truncated_files']} file(s) due to file-count cap")
+    if cg.get("discovery_errors"):
+        incomplete = True
+        errors.extend(cg["discovery_errors"])
+
+    # Pull full route-auth-map v4 items for ALL Next.js / route / server-action repos
+    routes_items: list[dict] = []
+    ram = _find_sibling_tool("route-auth-map")
+    needs_ram = (
+        any(s.startswith("nextjs") for s in stacks)
+        or any("/api/" in f or f.startswith("app/api/") or f.endswith(("actions.ts", "actions.tsx")) or "/actions/" in f for f in files)
+    )
+    if needs_ram and not ram:
+        incomplete = True
+        errors.append("route-auth-map binary unavailable for Next.js/route repository")
+    if ram and needs_ram:
+        use_nc = no_cache and _tool_supports_no_cache(ram)
+        if no_cache and not use_nc:
+            incomplete = True
+            errors.append("route-auth-map skipped under --no-cache (missing --no-cache support)")
+        else:
+            cmd = [ram, "audit", "--root", str(root_res), "--json"]
+            if no_cache:
+                cmd.append("--no-cache")
+            try:
+                ra = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                if ra.returncode == 2:
+                    _refuse("sibling route-auth-map refused repository (exit 2)")
+                elif ra.returncode == 0:
+                    ad = json.loads(ra.stdout)
+                    # The sibling also walks workspace roots independently of our pruned index.
+                    routes_items = [it for it in ad.get("items", []) if not _in_archive_snapshot(it["file"])]
+                    if ad.get("incomplete"):
+                        incomplete = True
+                        errors.append("route-auth-map reported incomplete scan")
+                else:
+                    incomplete = True
+                    errors.append(f"route-auth-map failed rc={ra.returncode}")
+            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+                incomplete = True
+                errors.append(f"route-auth-map error: {exc}")
+
+    # Pull full sql-rpc-map dump across ALL supported migration roots with strict containment
+    sql_dump: dict = {"functions": {}, "tables": {}, "migration_count": 0}
+    srm = _find_sibling_tool("sql-rpc-map")
+    def _has_or_blocked_migration_root() -> bool:
+        for mr in SQL_MIGRATION_ROOT_PREFIXES:
+            cur = root_res
+            reached = True
+            for seg in Path(mr.rstrip("/")).parts:
+                cur = cur / seg
+                try:
+                    st = os.lstat(str(cur))
+                except FileNotFoundError:
+                    reached = False
+                    break
+                except OSError as exc:
+                    if exc.errno == errno.ENOTDIR:
+                        reached = False
+                        break
+                    # EACCES / ELOOP / etc.: delegate to sql-rpc-map so strict containment
+                    # and discovery errors are preserved rather than silently suppressed.
+                    return True
+                if stat.S_ISLNK(st.st_mode):
+                    return True
+            if reached:
+                return True
+        return False
+
+    needs_srm = (
+        "nextjs-supabase" in stacks
+        or any(f.startswith(SQL_MIGRATION_ROOT_PREFIXES) and f.lower().endswith(".sql") for f in files)
+        or _has_or_blocked_migration_root()
+    )
+    if needs_srm and not srm:
+        incomplete = True
+        errors.append("sql-rpc-map binary unavailable for SQL migration repository")
+    if srm and needs_srm:
+        use_nc = no_cache and _tool_supports_no_cache(srm)
+        if no_cache and not use_nc:
+            incomplete = True
+            errors.append("sql-rpc-map skipped under --no-cache (missing --no-cache support)")
+        else:
+            cmd = [srm, "dump", "--root", str(root_res), "--json"]
+            if no_cache:
+                cmd.append("--no-cache")
+            srm_env = dict(os.environ)
+            srm_env["SQL_RPC_MAP_STRICT_CONTAINMENT"] = "1"
+            try:
+                rs = subprocess.run(cmd, capture_output=True, text=True, env=srm_env, timeout=60)
+                if rs.returncode == 2:
+                    _refuse("sibling sql-rpc-map refused repository (exit 2)")
+                elif rs.returncode == 0:
+                    sd = json.loads(rs.stdout)
+                    if isinstance(sd, dict) and sd.get("ok"):
+                        sql_dump = sd
+                        if sd.get("incomplete"):
+                            incomplete = True
+                            errors.append("sql-rpc-map reported incomplete scan")
+                    else:
+                        incomplete = True
+                        errors.append("sql-rpc-map dump returned non-ok payload")
+                else:
+                    incomplete = True
+                    errors.append(f"sql-rpc-map dump failed rc={rs.returncode}")
+            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+                incomplete = True
+                errors.append(f"sql-rpc-map error: {exc}")
+
+    # Merge Go + OpenAPI routes whenever repo has Go/OpenAPI surface (even in hybrid Go+Next.js monorepos)
+    if "go" in stacks or "openapi-postgres" in stacks:
+        go_routes, _go_hmap = _extract_go_openapi_routes(root_res, set(materialized_files), stacks)
+        if go_routes:
+            existing_rpaths = {r.get("route") for r in routes_items}
+            routes_items.extend(gr for gr in go_routes if gr.get("route") not in existing_rpaths)
+
+    route_tested_by: dict[str, set[str]] = collections.defaultdict(set)
+    for tfile, refs in cg["test_api_refs"].items():
+        for ar in refs:
+            route_tested_by[ar].add(tfile)
+
+    active_sql_funcs = {k: v for k, v in sorted(sql_dump.get("functions", {}).items()) if not v.get("dropped")}
+    active_sql_tables = {k: v for k, v in sorted(sql_dump.get("tables", {}).items()) if not v.get("dropped")}
+    turso_tables, turso_callers, turso_trunc, turso_errors, turso_skipped_large = _extract_turso_tables(
+        root_res, files, set(materialized_files), stacks, routes_items
+    )
+    if turso_trunc > 0 or turso_errors or turso_skipped_large:
+        incomplete = True
+        errors.extend(turso_errors)
+    for tkey, trec in turso_tables.items():
+        if tkey not in active_sql_tables:
+            active_sql_tables[tkey] = trec
+    _attach_turso_routes(routes_items, turso_callers)
+    file_to_route, file_to_routes_multi, table_seen_files, rpc_seen_files, direct = _route_sql_links(
+        routes_items, active_sql_tables, active_sql_funcs,
+    )
+
+    # Extract service-layer & Go SQL refs + propagate 1..3 hops transitively to API routes/actions
+    next_route_files = {
+        it.get("file", "")
+        for it in routes_items
+        if it.get("source") not in ("openapi", "go-chi") and it.get("file")
+    }
+    svc_file_tables, svc_file_rpcs = _extract_service_and_go_sql_refs(
+        root_res,
+        set(materialized_files),
+        cg["lang"],
+        active_sql_tables,
+        active_sql_funcs,
+        next_route_files,
+        ts_sym_info=cg.get("ts_sym_info"),
+    )
+    trans_tbl_callers, trans_rpc_callers, route_trans_tbl, route_trans_rpc = _propagate_transitive_sql_callers(
+        root_res,
+        svc_file_tables,
+        svc_file_rpcs,
+        cg.get("runtime_imported_by", cg["imported_by"]),
+        cg["lang"],
+        file_to_routes_multi,
+        table_seen_files,
+        rpc_seen_files,
+        active_sql_tables=active_sql_tables,
+        active_sql_funcs=active_sql_funcs,
+        files_set=set(materialized_files),
+        ts_ctx=cg.get("ts_ctx"),
+        ts_sym_info=cg.get("ts_sym_info"),
+        max_hops=3,
+    )
+    # Invert service files per table/RPC for blast-radius visibility
+    svc_files_by_table: dict[str, list[str]] = collections.defaultdict(list)
+    for sf, tks in sorted(svc_file_tables.items()):
+        for tk in sorted(tks):
+            svc_files_by_table[tk].append(sf)
+    svc_files_by_rpc: dict[str, list[str]] = collections.defaultdict(list)
+    for sf, rks in sorted(svc_file_rpcs.items()):
+        for rk in sorted(rks):
+            svc_files_by_rpc[rk].append(sf)
+    # Attach transitive_tables / transitive_rpcs onto route items
+    for it in routes_items:
+        rf = it.get("file", "")
+        rpath = it.get("route", "")
+        tt = sorted(route_trans_tbl.get((rf, rpath), set()))
+        tr = sorted(route_trans_rpc.get((rf, rpath), set()))
+        if tt:
+            it["transitive_tables"] = tt
+        if tr:
+            it["transitive_rpcs"] = tr
+
+    # Top-Half Lineage (V2.4): stitch UI/Mobile client callers & Cron/Scheduled workflow callers onto API routes
+    cron_callers_all = _extract_cron_callers(root_res, files, set(materialized_files))
+    file_calls_routes, ui_linked_routes_cnt, cron_linked_routes_cnt, top_half_edge_cnt = _attach_client_lineage(
+        routes_items, cg["client_api_refs"], cron_callers_all,
+    )
+
+    all_files_set = set(files)
+    has_manifest_always = any(r.get("name") == "always" for r in manifest_routes)
+    file_nodes: dict[str, dict] = {}
+    for rel in sorted(files):
+        if _match_cleanroom(rel):
+            continue
+        kind = _classify_file_kind(rel)
+        if rel not in cg["lang"] and rel not in file_to_route and rel not in file_to_routes_multi and kind not in ("sql-migration", "workflow", "api-route"):
+            continue
+        tlist = set(cg["tested_by"].get(rel, []))
+        rinfo = file_to_route.get(rel)
+        if rinfo:
+            rurl = rinfo.get("route", "")
+            for cand_ref, tset in route_tested_by.items():
+                if _route_matches_test_ref(rurl, cand_ref):
+                    tlist.update(tset)
+        node = _code_file_node(rel, cg, all_files_set, manifest_routes, has_manifest_always)
+        if rel in cg["imported_by"]:
+            node["imported_by"] = cg["imported_by"][rel]
+        if rel in svc_file_tables:
+            node["sql_tables"] = sorted(svc_file_tables[rel])
+        if rel in svc_file_rpcs:
+            node["sql_rpcs"] = sorted(svc_file_rpcs[rel])
+        if rel in file_calls_routes:
+            node["calls_routes"] = sorted(file_calls_routes[rel])[:24]
+        if tlist:
+            node["tested_by"] = sorted(tlist)
+        file_nodes[rel] = node
+
+    # End-to-end SQL-to-SQL lineage: Route -> RPC -> (helper RPC*) -> SQL Table + Triggers + Views + FKs
+    sql_views_out: dict[str, dict] = {
+        vk: vrec
+        for vk, vrec in sorted((sql_dump.get("views") or {}).items())
+        if isinstance(vrec, dict)
+    }
+    sql_tables_out, sql_rpcs_out = _sql_lineage(
+        active_sql_tables, active_sql_funcs, direct, trans_tbl_callers, trans_rpc_callers,
+        svc_files_by_table, svc_files_by_rpc,
+    )
+
+    head_sha_cur = (info.head_sha if info is not None else _git_head(root_res)) if used_git else None
     graph: dict = {
         "schema_version": GRAPH_SCHEMA_VERSION,
         "tool_version": VERSION,
-        "repo": repo_name_override or _repo_name(root_res),
+        "repo": repo_name_override or _repo_name(root_res, info),
         **({"git_head": head_sha_cur} if head_sha_cur else {}),
         "stacks": stacks,
         "used_git_ls_files": used_git,
@@ -2126,11 +2196,13 @@ def build_repo_graph(root_res: Path, *, no_cache: bool = False, use_live_cache: 
             "workflows": workflows,
             "context_manifest_routes": manifest_routes,
         },
+        "analysis": _analysis_facts(cg, bool(sql_tables_out or sql_rpcs_out), cron_callers_all),
         "hubs": cg["hubs"],
         "schema_type_files": cg.get("schema_type_files", []),
         "cycles": cg["cycles"],
         "type_cycles": cg.get("type_cycles", []),
     }
+    graph["analysis"]["unindexed"] = sorted(all_files_set - file_nodes.keys())
     if "designs.json" in set(materialized_files):
         dj_obj = _safe_read_json_rel(root_res, "designs.json")
         if isinstance(dj_obj, list) and dj_obj and isinstance(dj_obj[0], dict) and "id" in dj_obj[0]:

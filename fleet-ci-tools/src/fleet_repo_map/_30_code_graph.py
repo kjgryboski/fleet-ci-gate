@@ -338,7 +338,18 @@ for (const item of input.files) {
   }
 
   // Walk AST for dynamic imports, require(), DDL, and test/client `/api/...` + `/v[1-9]/...` refs
+  // Only the trusted TypeScript parser identifies literal boundaries. The graph
+  // never observes decimal integer values or the value of a boolean expression.
+  const literalSpans = [];
+  const recordLiterals = !sf.parseDiagnostics.length && /^[\x00-\x7f]*$/.test(src);
   function walkGlobal(node, parent) {
+    if (recordLiterals && literalSpans.length < 128 && (ts.isNumericLiteral(node) ||
+        node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword)) {
+      const begin = node.getStart(sf);
+      if (/^(?:0|[1-9]\d{0,14}|true|false)$/.test(src.slice(begin, node.end))) {
+        literalSpans.push([begin, node.end, ts.isNumericLiteral(node) ? "n" : "b"]);
+      }
+    }
     if (ts.isCallExpression(node) && node.arguments && node.arguments.length >= 1) {
       const a0 = node.arguments[0];
       if (ts.isStringLiteral(a0) || ts.isNoSubstitutionTemplateLiteral(a0)) {
@@ -588,6 +599,7 @@ for (const item of input.files) {
       rec.is_ddl_bootstrap = true;
     }
   }
+  if (recordLiterals && literalSpans.length) rec.literal_spans = literalSpans;
   out[rel] = rec;
 }
 process.stdout.write(JSON.stringify(out));
@@ -1100,34 +1112,34 @@ def _is_generated_type_file(rel: str) -> bool:
     ) or low.endswith((".generated.ts", ".gen.ts", "database.types.ts"))
 
 
-def _tarjan_cycles(nodes: list[str], adj: dict[str, list[str]]) -> list[list[str]]:
+def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
     index_counter = 0
-    indices: dict[str, int] = {}
-    lowlink: dict[str, int] = {}
-    on_stack: set[str] = set()
-    tarjan_stack: list[str] = []
+    indices = [-1] * len(nodes)
+    lowlink = [0] * len(nodes)
+    on_stack = bytearray(len(nodes))
+    tarjan_stack: list[int] = []
     cycles: list[list[str]] = []
-    for start in nodes:
-        if start in indices:
+    for start in range(len(nodes)):
+        if indices[start] >= 0:
             continue
-        call_stack: list[tuple[str, int]] = [(start, 0)]
+        call_stack: list[tuple[int, int]] = [(start, 0)]
         indices[start] = lowlink[start] = index_counter
         index_counter += 1
         tarjan_stack.append(start)
-        on_stack.add(start)
+        on_stack[start] = 1
         while call_stack:
             v, idx_i = call_stack[-1]
-            nbrs = adj.get(v, [])
+            nbrs = adj[v]
             if idx_i < len(nbrs):
                 call_stack[-1] = (v, idx_i + 1)
                 w = nbrs[idx_i]
-                if w not in indices:
+                if indices[w] < 0:
                     indices[w] = lowlink[w] = index_counter
                     index_counter += 1
                     tarjan_stack.append(w)
-                    on_stack.add(w)
+                    on_stack[w] = 1
                     call_stack.append((w, 0))
-                elif w in on_stack:
+                elif on_stack[w]:
                     if indices[w] < lowlink[v]:
                         lowlink[v] = indices[w]
             else:
@@ -1140,14 +1152,72 @@ def _tarjan_cycles(nodes: list[str], adj: dict[str, list[str]]) -> list[list[str
                     comp: list[str] = []
                     while True:
                         w = tarjan_stack.pop()
-                        on_stack.discard(w)
-                        comp.append(w)
+                        on_stack[w] = 0
+                        comp.append(nodes[w])
                         if w == v:
                             break
                     if len(comp) >= 2:
                         cycles.append(sorted(comp))
     cycles.sort(key=lambda c: (len(c), c[0]))
     return cycles
+
+
+def _compute_hubs_and_cycles(
+    languages: dict[str, str], imports: dict, type_imports: dict, exports: dict,
+) -> dict:
+    """Rank in lexicographic order, retaining the original IEEE-754 accumulation order."""
+    names = sorted(f for f in languages if not _is_test_file(f))
+    n = len(names)
+    ids = {name: i for i, name in enumerate(names)}
+    schemas = {f for f in names if _is_generated_type_file(f)}
+    outgoing: list[list[int]] = []
+    incoming = [0] * n
+    runtime: list[list[int]] = []
+    for name in names:
+        out = sorted(ids[t] for t in imports.get(name, ()) if t != name and t in ids)
+        outgoing.append(out)
+        for target in out:
+            incoming[target] += 1
+        types = type_imports.get(name)
+        runtime.append([t for t in out if names[t] not in types] if types else out)
+
+    hubs = []
+    if n:
+        d = 0.85
+        rank = [1.0 / n] * n
+        sinks = [i for i, targets in enumerate(outgoing) if not targets]
+        links = [(i, targets, len(targets)) for i, targets in enumerate(outgoing) if targets]
+        for _ in range(25):
+            sink_mass = sum(rank[i] for i in sinks)
+            nxt = [(1.0 - d) / n + d * sink_mass / n] * n
+            for i, targets, degree in links:
+                share = d * rank[i] / degree
+                for target in targets:
+                    nxt[target] += share
+            rank = nxt
+        ranked = sorted(
+            (i for i, name in enumerate(names) if name not in schemas),
+            key=lambda i: (-round(rank[i], 8), -incoming[i], i),
+        )
+        for i in ranked[:30]:
+            name = names[i]
+            if not incoming[i] and not outgoing[i] and not exports.get(name):
+                continue
+            hubs.append({
+                "file": name, "pagerank": round(rank[i], 6), "in_degree": incoming[i],
+                "out_degree": len(outgoing[i]), "exports": exports.get(name, [])[:8],
+            })
+
+    cycles = _tarjan_cycles(names, runtime)
+    type_cycles = []
+    if runtime != outgoing:
+        seen = {tuple(c) for c in cycles}
+        type_cycles = [c for c in _tarjan_cycles(names, outgoing) if tuple(c) not in seen]
+    return {
+        "hubs": hubs, "schema_type_files": sorted(schemas),
+        "cycles": cycles[:20], "cycle_count": len(cycles),
+        "type_cycles": type_cycles[:20], "type_cycle_count": len(type_cycles),
+    }
 
 
 def _strip_ts_comments_preserve_strings(src: str) -> str:
@@ -1381,10 +1451,54 @@ def _extract_go_pkg_string_consts(h_src: str) -> dict[str, str]:
     return consts
 
 
-def _extract_code_graph(root_res: Path, files: list[str], materialized_files: list[str]) -> dict:
+def _ts_literal_signature(text: str, spans: list) -> str:
+    """Hash all source bytes except AST-certified integer and boolean literal values.
+
+    Gaps are relative to the previous token's end. A length-changing replacement
+    preserves the gaps, while a different token class or any edit to an identifier,
+    comment, quoted string, delimiter or surrounding code invalidates the signature.
+    """
+    prev = 0
+    gaps = []
+    digest = hashlib.sha256()
+    for start, end, kind in spans:
+        if start < prev:
+            return ""
+        digest.update(text[prev:start].encode("ascii"))
+        gaps.append(str(start - prev) + kind)
+        prev = end
+    digest.update(text[prev:].encode("ascii"))
+    return digest.hexdigest() + "," + ",".join(gaps)
+
+
+def _same_ts_projection(text: str, signature: str) -> bool:
+    if not signature or not text.isascii():
+        return False
+    spans = []
+    pos = 0
+    for slot in signature.split(",")[1:]:
+        pos += int(slot[:-1])
+        pat = r"(?:0|[1-9][0-9]{0,14})(?![0-9])" if slot[-1] == "n" else r"(?:true|false)"
+        match = re.compile(pat).match(text, pos)
+        if not match:
+            return False
+        spans.append((pos, match.end(), slot[-1]))
+        pos = match.end()
+    return _ts_literal_signature(text, spans) == signature
+
+
+def _extract_code_graph(
+    root_res: Path, files: list[str] | set[str], materialized_files: list[str] | set[str], *,
+    only: set[str] | None = None, previous: dict | None = None, prior_nodes: dict | None = None,
+) -> dict:
     """Extract polyglot module import graph, top exported symbols, and test->source/route refs."""
-    files_set = set(files)
-    mat_set = set(materialized_files)
+    files_set = files if isinstance(files, set) else set(files)
+    mat_set = materialized_files if isinstance(materialized_files, set) else set(materialized_files)
+    previous = previous or {}
+    go_symbols: dict[str, list[str]] = {}
+    use_server: set[str] = set()
+    ts_literals: dict[str, str] = {}
+    pending: dict[str, set[str]] = collections.defaultdict(set)
     edges: dict[str, set[str]] = collections.defaultdict(set)
     runtime_edges: dict[str, set[str]] = collections.defaultdict(set)
     type_edges: dict[str, set[str]] = collections.defaultdict(set)
@@ -1402,7 +1516,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
     py_files: list[str] = []
     rs_files: list[str] = []
     swift_files: list[str] = []
-    for rel in sorted(mat_set):
+    for rel in sorted(mat_set if only is None else only):
         if _match_cleanroom(rel):
             continue
         if rel.endswith(".d.ts") or rel.startswith(("vendor/", "public/", ".next/", "dist/", "build/")):
@@ -1467,6 +1581,27 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                 skipped_large_paths.add(rel)
                 continue
             if err or txt is None:
+                continue
+            if "use server" in txt and re.search(r"""['"]use server['"]""", _strip_ts_comments_preserve_strings(txt)):
+                use_server.add(rel)
+            # A token-value-only change can reuse the verified AST projection.
+            # Changes to module membership always rerun resolution.
+            signature = previous.get("ts_literals", {}).get(rel)
+            if prior_nodes is not None and signature and _same_ts_projection(txt, signature):
+                ts_parser = "typescript-ast"
+                ts_literals[rel] = signature
+                old = prior_nodes[rel]
+                if old.get("imports"):
+                    edges[rel].update(old["imports"])
+                    type_edges[rel].update(old.get("type_imports", ()))
+                    runtime_edges[rel].update(edges[rel] - type_edges[rel])
+                for key, field in (("exports", exports_map), ("external_pkg_imports", ext_pkg_imports)):
+                    if key in old:
+                        field[rel] = old[key]
+                for key, field in (("test_api_refs", test_api_refs), ("client_api_refs", client_api_refs),
+                                   ("pending", pending), ("ts_symbols", ts_sym_info)):
+                    if rel in previous.get(key, {}):
+                        field[rel] = previous[key][rel]
                 continue
             ts_sources[rel] = txt
             is_t_rel = _is_test_file(rel)
@@ -1541,6 +1676,10 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
         for rel, txt in ts_sources.items():
             if rel in ts_parsed:
                 rec = ts_parsed[rel]
+                if rec.get("literal_spans"):
+                    sig = _ts_literal_signature(txt, rec["literal_spans"])
+                    if sig:
+                        ts_literals[rel] = sig
                 specs = rec.get("specs", [])
                 type_specs = rec.get("type_specs", [])
                 epkgs = rec.get("ext_pkgs", [])
@@ -1583,12 +1722,16 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                 if tgt:
                     edges[rel].add(tgt)
                     runtime_edges[rel].add(tgt)
+                if not tgt or not sp.startswith("."):
+                    pending[rel].add(sp)
             for sp in type_specs:
                 tgt = _resolve_ts_spec(rel, sp, files_set, ts_ctx)
                 if tgt:
                     edges[rel].add(tgt)
                     if tgt not in runtime_edges[rel]:
                         type_edges[rel].add(tgt)
+                if not tgt or not sp.startswith("."):
+                    pending[rel].add(sp)
             for ar in api_refs:
                 test_api_refs[rel].add(ar)
             for cr in c_api_refs:
@@ -1654,7 +1797,10 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                     go_mod_prefixes.append((mm.group(1), base_dir))
         go_mod_prefixes.sort(key=lambda pair: -len(pair[0]))
         go_pkg_rep: dict[str, str] = {}
-        for rel in sorted(go_files):
+        all_go = sorted(go_files) if only is None else sorted(
+            f for f in mat_set if f.endswith(".go") and not f.startswith(("vendor/", "public/", ".next/", "dist/", "build/"))
+        )
+        for rel in all_go:
             if rel.endswith("_test.go"):
                 continue
             d = str(Path(rel).parent).replace("\\", "/")
@@ -1673,18 +1819,12 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                 continue
             go_sources[rel] = txt
             d = str(Path(rel).parent).replace("\\", "/")
-            if not rel.endswith("_test.go"):
-                go_dir_non_test[d].append(rel)
-                for fm in go_func_all_re.finditer(txt):
-                    fn_name = fm.group(1)
-                    if len(fn_name) >= 4:
-                        go_sym_to_file.setdefault((d, fn_name), rel)
             exps = list(dict.fromkeys(m.group(1) for m in GO_EXPORT_RE.finditer(txt)))[:16]
             if exps:
                 exports_map[rel] = exps
-                if not rel.endswith("_test.go"):
-                    for ex_sym in exps:
-                        go_sym_to_file.setdefault((d, ex_sym), rel)
+            if not rel.endswith("_test.go"):
+                names = {m.group(1) for m in go_func_all_re.finditer(txt) if len(m.group(1)) >= 4}
+                go_symbols[rel] = sorted(names.union(exps))
             imps = [m.group(1) for m in GO_IMPORT_SINGLE_RE.finditer(txt)]
             for blk in GO_IMPORT_BLOCK_RE.finditer(txt):
                 imps.extend(m.group(1) for m in GO_STR_RE.finditer(blk.group(1)))
@@ -1697,6 +1837,16 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                         if tgt and tgt != rel:
                             edges[rel].add(tgt)
                             runtime_edges[rel].add(tgt)
+        prior_symbols = previous.get("go_symbols", {})
+        for rel in all_go:
+            if rel.endswith("_test.go"):
+                continue
+            syms = go_symbols.get(rel, prior_symbols.get(rel))
+            if syms is not None:
+                d = os.path.dirname(rel) or "."
+                go_dir_non_test[d].append(rel)
+                for name in syms:
+                    go_sym_to_file.setdefault((d, name), rel)
         # Same-package Go *_test.go linkage (stem match + prefix match + direct symbol call match)
         go_dir_stems: dict[str, list[tuple[str, str]]] = {
             d: sorted(((Path(f).stem, f) for f in flist), key=lambda kv: (-len(kv[0]), kv[0]))
@@ -1740,7 +1890,11 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
     # 3. Python extraction (stdlib ast)
     if py_files:
         py_mod_to_file: dict[str, str] = {}
-        for rel in py_files:
+        all_py = py_files if only is None else sorted(
+            (f for f in mat_set if f.endswith(".py") and not f.startswith(("vendor/", "public/", ".next/", "dist/", "build/"))),
+            key=lambda p: (_is_test_file(p), p),
+        )
+        for rel in all_py:
             mod = rel[:-3].replace("/", ".")
             if mod.endswith(".__init__"):
                 mod = mod[:-9]
@@ -1773,6 +1927,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for al in node.names:
+                        pending[rel].add(al.name)
                         tgt = py_mod_to_file.get(al.name)
                         if tgt and tgt != rel:
                             edges[rel].add(tgt)
@@ -1784,11 +1939,13 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
                         cand_mod = ".".join(up + ([mod] if mod else []))
                     else:
                         cand_mod = mod
+                    pending[rel].add(cand_mod)
                     tgt = py_mod_to_file.get(cand_mod)
                     if tgt and tgt != rel:
                         edges[rel].add(tgt)
                     for al in node.names:
                         sub_mod = f"{cand_mod}.{al.name}" if cand_mod else al.name
+                        pending[rel].add(sub_mod)
                         stgt = py_mod_to_file.get(sub_mod)
                         if stgt and stgt != rel:
                             edges[rel].add(stgt)
@@ -1868,57 +2025,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
         if lang_map.get(f) in ("python", "rust", "swift"):
             runtime_edges[f].update(tgts)
 
-    # Rank production hubs with damped PageRank (excluding pure generated schema type files)
-    prod_nodes = sorted({f for f in lang_map if not _is_test_file(f)})
-    schema_type_files = sorted(f for f in prod_nodes if _is_generated_type_file(f))
-    schema_type_set = set(schema_type_files)
-    prod_set = set(prod_nodes)
-    prod_out: dict[str, list[str]] = {}
-    prod_rt_out: dict[str, list[str]] = {}
-    prod_in_deg: dict[str, int] = {f: 0 for f in prod_nodes}
-    for f in prod_nodes:
-        outs = sorted(t for t in edges.get(f, ()) if t in prod_set and t != f)
-        rt_outs = sorted(t for t in runtime_edges.get(f, ()) if t in prod_set and t != f)
-        prod_out[f] = outs
-        prod_rt_out[f] = rt_outs
-        for t in outs:
-            prod_in_deg[t] = prod_in_deg.get(t, 0) + 1
-
-    hubs: list[dict] = []
-    n = len(prod_nodes)
-    if n > 0:
-        d = 0.85
-        pr = {f: 1.0 / n for f in prod_nodes}
-        for _ in range(25):
-            sink_mass = sum(pr[f] for f in prod_nodes if not prod_out[f])
-            nxt = {f: (1.0 - d) / n + d * sink_mass / n for f in prod_nodes}
-            for f in prod_nodes:
-                outs = prod_out[f]
-                if outs:
-                    share = d * pr[f] / len(outs)
-                    for t in outs:
-                        nxt[t] += share
-            pr = nxt
-        ranked = sorted(
-            (f for f in prod_nodes if f not in schema_type_set),
-            key=lambda f: (-round(pr[f], 8), -prod_in_deg[f], f),
-        )
-        for f in ranked[:30]:
-            if prod_in_deg[f] == 0 and len(prod_out[f]) == 0 and not exports_map.get(f):
-                continue
-            hubs.append({
-                "file": f,
-                "pagerank": round(pr[f], 6),
-                "in_degree": prod_in_deg[f],
-                "out_degree": len(prod_out[f]),
-                "exports": exports_map.get(f, [])[:8],
-            })
-
-    # Iterative Tarjan SCC on RUNTIME edges only (eliminates `import type` false positives)
-    cycles = _tarjan_cycles(prod_nodes, prod_rt_out)
-    all_cycles = _tarjan_cycles(prod_nodes, prod_out)
-    rt_cycle_tuples = {tuple(c) for c in cycles}
-    type_cycles = [c for c in all_cycles if tuple(c) not in rt_cycle_tuples]
+    ranking = _compute_hubs_and_cycles(lang_map, edges, type_edges, exports_map) if only is None else {}
 
     # Build reverse import (all + runtime-only) & test linkage maps
     imported_by: dict[str, list[str]] = collections.defaultdict(list)
@@ -1948,12 +2055,7 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
         "tested_by": {k: sorted(set(v)) for k, v in sorted(tested_by.items())},
         "test_api_refs": {k: sorted(v) for k, v in sorted(test_api_refs.items()) if v},
         "client_api_refs": {k: sorted(v) for k, v in sorted(client_api_refs.items()) if v},
-        "hubs": hubs,
-        "schema_type_files": schema_type_files,
-        "cycles": cycles[:20],
-        "cycle_count": len(cycles),
-        "type_cycles": type_cycles[:20],
-        "type_cycle_count": len(type_cycles),
+        **ranking,
         "truncated_files": truncated_files,
         "skipped_large_files": len(skipped_large_paths),
         "skipped_large_paths": sorted(skipped_large_paths),
@@ -1961,4 +2063,8 @@ def _extract_code_graph(root_res: Path, files: list[str], materialized_files: li
         "discovery_errors": discovery_errors,
         "ts_ctx": ts_ctx,
         "ts_sym_info": ts_sym_info,
+        "go_symbols": go_symbols,
+        "ts_literals": ts_literals,
+        "use_server": sorted(use_server),
+        "pending": {k: sorted(v) for k, v in pending.items()},
     }

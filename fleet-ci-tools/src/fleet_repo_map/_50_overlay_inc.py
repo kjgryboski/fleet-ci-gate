@@ -1,1 +1,511 @@
-# Incremental overlays on hydrated repository graphs.
+# Incremental overlays on hydrated repository graphs. A failed precondition
+# discards the private, freshly decoded artifact and takes the normal cold path.
+INCREMENTAL_MAX_DIRTY = 50
+INCREMENTAL_INVALIDATOR_BASENAMES = frozenset({
+    "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "package-lock.json", "yarn.lock",
+    "go.mod", "go.sum", "Cargo.toml", "Cargo.lock", "vercel.json", "designs.json", "CLAUDE.md",
+    "AGENTS.md", "ARCHITECTURE.md", "CONSTITUTION.md", "openapi.yaml", "openapi.yml", "openapi.json",
+    "swagger.yaml", "swagger.json", "pyproject.toml", "Package.swift", "project.pbxproj",
+    "next.config.ts", "next.config.js", "next.config.mjs",
+})
+INCREMENTAL_INVALIDATOR_EXACT = frozenset({
+    ".codex/context-manifest.json", ".doc-hygiene.json", "docs/INDEX.md", "docs/repo-map.md",
+    "docs/generated/REPO-MAP.md", "REPO-MAP.md", "src/lib/api-route-manifest.generated.ts",
+    "src/lib/runtime-migration-catalog.generated.ts", "api/openapi/openapi.yaml", "api/SCHEMA_SNAPSHOT.sql",
+})
+
+
+def _invalidates_graph(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return bool(
+        _match_cleanroom(path) or _validate_rel_spec(path) != path
+        or name in INCREMENTAL_INVALIDATOR_BASENAMES or path in INCREMENTAL_INVALIDATOR_EXACT
+        or path.startswith((*DISCOVERY_ROOTS, "api/openapi/"))
+        or fnmatch.fnmatchcase(name, "tsconfig*.json") or path.lower().endswith((".sql", ".d.ts"))
+        or _is_generated_type_file(path)
+        or (path.startswith(("src/db/", "db/")) and "schema" in name.lower())
+        or (path.endswith(".go") and not path.endswith("_test.go") and ("httpapi/" in path or name in ("router.go", "routes.go")))
+        or (path.startswith("requirements") and path.endswith(".txt"))
+        or any(_prune_dir(part) for part in path.split("/")[:-1])
+        # Swift symbol discovery is global and Rust module declarations can shadow one another.
+        or path.endswith((".swift", ".rs"))
+    )
+
+
+def _tracked_delta(state: _GitState, base_sha: str) -> tuple[set[str], set[str], set[str]] | None:
+    """Net added/modified/deleted paths from a CI commit to the current worktree."""
+    added, modified, deleted = set(), set(), set()
+    for xy, rel, old in state.changes:
+        if xy == "??":
+            if _discovery_path(rel):
+                return None
+            continue
+        if "T" in xy or "U" in xy or xy in ("AA", "DD") or not set(xy) <= set(" AMDRC"):
+            return None
+        if old and _invalidates_graph(old):
+            return None
+        if old and "R" in xy:
+            deleted.add(old)
+        if xy.endswith("D") and xy[0] in "ARC":
+            continue  # staged addition removed in the worktree
+        if "D" in xy:
+            deleted.add(rel)
+        elif "A" in xy or old:
+            added.add(rel)
+        else:
+            modified.add(rel)
+    if base_sha != state.head_sha:
+        # One raw, no-renames diff composes the branch, index and unstaged changes,
+        # including paths added on the branch and subsequently removed locally.
+        r = subprocess.run(
+            _git_cmd(state.root, ["diff", "--no-renames", "--no-ext-diff", "--raw", "-z", base_sha, "--"]),
+            env=_sanitized_git_env(), capture_output=True, timeout=15,
+        )
+        if r.returncode:
+            return None
+        added.clear()
+        modified.clear()
+        deleted.clear()
+        records = iter(r.stdout.split(b"\0"))
+        for header in records:
+            if not header:
+                continue
+            fields = header.removeprefix(b":").split()
+            path = os.fsdecode(next(records, b""))
+            if (not path or len(fields) != 5 or fields[-1] not in (b"A", b"M", b"D")
+                    or any(mode not in (b"100644", b"100755", b"000000") for mode in fields[:2])):
+                return None
+            {b"A": added, b"M": modified, b"D": deleted}[fields[-1]].add(path)
+    delta = added | modified | deleted
+    if len(delta) > INCREMENTAL_MAX_DIRTY or any(_invalidates_graph(path) for path in delta):
+        return None
+    return added, modified, deleted
+
+
+def _overlay_files(state: _GitState, graph: dict, added: set[str], deleted: set[str]) -> set[str] | None:
+    """Apply index membership changes to the complete artifact's verified file set."""
+    raw = state.ls_files
+    if raw and (not raw.startswith(b"H 100") or raw.count(b"\0H 100") + 1 != raw.count(b"\0")):
+        return None  # sparse, assume-unchanged, submodule, symlink or conflict
+    files = set(graph["nodes"]["files"])
+    files.update(graph["analysis"]["unindexed"])
+    if not deleted <= files or added & files:
+        return None
+    files.difference_update(deleted)
+    files.update(added)
+    return files
+
+
+def _module_shadow(path: str, files: set[str]) -> bool:
+    if not path.endswith(ROUTE_CODE_EXTS):
+        return False
+    stem = path.rsplit(".", 1)[0]
+    base = stem.removesuffix("/index")
+    return any(candidate != path and candidate in files
+               for prefix in (base, base + "/index")
+               for ext in ROUTE_CODE_EXTS for candidate in (prefix + ext,))
+
+
+def _overlay_reparse_set(
+    root: Path, graph: dict, files: set[str], added: set[str], modified: set[str], deleted: set[str],
+) -> set[str] | None:
+    nodes = graph["nodes"]["files"]
+    facts = graph["analysis"]
+    delta = added | modified | deleted
+    if not (added | modified) <= files:
+        return None
+    if any(row.get("file") in delta for row in graph["nodes"]["sql_tables"].values()):
+        return None
+    candidates = files | deleted if deleted else files
+    if any(path in facts["use_server"] or NEXT_API_ROUTE_RE.match(path)
+           or _module_shadow(path, candidates) for path in added | deleted):
+        return None
+    if graph.get("design_catalog") and any(p.startswith("pieces/") for p in added | deleted):
+        return None
+    membership_changes = added | deleted
+    for r in graph["nodes"]["routes"]:
+        if r.get("source") in ("go-chi", "openapi"):
+            if r["file"] in delta or delta.intersection(r.get("handler_files") or ()):
+                return None
+        elif r["file"] in membership_changes:
+            return None
+
+    reparse = added | modified
+    for path in deleted:
+        nd = nodes.get(path, {})
+        reparse.update(nd.get("imported_by", ()))
+        reparse.update(nd.get("tested_by", ()))
+
+    # New modules can resolve formerly missing imports. Recheck only the recorded
+    # non-relative or unresolved references, including workspaces and Python aliases.
+    if added and facts["pending"]:
+        ctx = _load_monorepo_ts_context(root, files, files)
+        py_names = set()
+        for path in added:
+            if path.endswith(".py"):
+                module = path[:-3].replace("/", ".")
+                py_names.add(module.removesuffix(".__init__"))
+                if path.startswith(("src/", "lib/", "scripts/")):
+                    py_names.add(module.split(".", 1)[1])
+        for rel, specs in facts["pending"].items():
+            if rel in deleted:
+                continue
+            if rel.endswith(".py"):
+                if py_names.intersection(specs):
+                    reparse.add(rel)
+            elif any(_resolve_ts_spec(rel, spec, files, ctx) in added for spec in specs):
+                reparse.add(rel)
+
+    packages = {os.path.dirname(p) for p in delta if p.endswith(".go")}
+    if packages:
+        for directory in packages:
+            members = {p for p in files if p.endswith(".go") and os.path.dirname(p) == directory}
+            reparse.update(p for p in members if p.endswith("_test.go"))
+            old = (members - added) | {p for p in deleted if p.endswith(".go") and os.path.dirname(p) == directory}
+            if (min((p for p in old if not p.endswith("_test.go")), default=None) !=
+                    min((p for p in members if not p.endswith("_test.go")), default=None)):
+                return None
+        for path in (added | modified):
+            if path.endswith(".go") and not path.endswith("_test.go"):
+                text, error = _safe_read_text_rel(root, path, max_bytes=SOURCE_FILE_MAX_BYTES)
+                if error or any(rx.search(text or "") for rx in (GO_HANDLER_DEF_RE, GO_CHI_METHOD_RE,
+                               GO_CHI_ROUTE_RE, GO_CHI_GROUP_RE, GO_REGISTER_DEF_RE, GO_REGISTER_CALL_RE)):
+                    return None
+    reparse.difference_update(deleted)
+    if len(reparse) > INCREMENTAL_MAX_DIRTY or not reparse <= files:
+        return None
+    return reparse
+
+
+def _refresh_routes(root: Path, graph: dict, touched: set[str], files: set[str]) -> set[str] | None:
+    routes = graph["nodes"]["routes"]
+    next_routes = {r["file"]: r for r in routes if r.get("source") not in ("go-chi", "openapi")}
+    if not next_routes:
+        return set()
+    selected = touched.intersection(next_routes)
+    nodes = graph["nodes"]["files"]
+    for path in touched:
+        selected.update(next_routes.keys() & set(nodes.get(path, {}).get("imported_by", ())))
+    # A route alias can depend on a route that delegates to a one-hop helper.
+    stems = {p.rsplit(".", 1)[0] for p in touched | selected}
+    while True:
+        more = {rel for rel, route in next_routes.items() if rel not in selected
+                and any(tag.split(":", 1)[0] in stems for tag in route.get("delegated_from", ()))}
+        if not more:
+            break
+        selected.update(more)
+        stems.update(p.rsplit(".", 1)[0] for p in more)
+        if len(selected) > INCREMENTAL_MAX_DIRTY:
+            return None
+    if not selected:
+        return selected
+    ram = _find_sibling_tool("route-auth-map")
+    if not ram or len(selected) > INCREMENTAL_MAX_DIRTY:
+        return None
+    result = subprocess.run(
+        [ram, "analyze-files", "--root", str(root), "--files-from", "-", "--json"],
+        input=b"".join(os.fsencode(f) + b"\0" for f in sorted(selected)),
+        capture_output=True, timeout=20,
+    )
+    if result.returncode == 2:
+        _refuse("sibling route-auth-map refused analysis")
+    if result.returncode:
+        return None
+    reply = json.loads(result.stdout)
+    if not reply.get("ok") or reply.get("incomplete"):
+        return None
+    actual = {r["file"]: r for r in reply["items"]}
+    if actual.keys() != selected or any(
+        (r["route"], r["kind"]) != (next_routes[f]["route"], next_routes[f]["kind"]) for f, r in actual.items()
+    ):
+        return None
+    sqlite = {k: t for k, t in graph["nodes"]["sql_tables"].items() if t.get("dialect") == "sqlite"}
+    if sqlite:
+        syms = {t["symbol"]: k for k, t in sqlite.items() if t.get("symbol")}
+        names = {t["name"]: k for k, t in sqlite.items()}
+        _attach_turso_routes(reply["items"], _turso_route_callers(root, files, reply["items"], syms, names))
+    for i, route in enumerate(routes):
+        if route["file"] in actual:
+            routes[i] = actual[route["file"]]
+    return selected
+
+
+def _set_links(obj: dict, key: str, values) -> None:
+    if values:
+        obj[key] = sorted(values)
+    else:
+        obj.pop(key, None)
+
+
+def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str]) -> None:
+    nodes = graph["nodes"]["files"]
+    manifest = graph["nodes"]["context_manifest_routes"]
+    always = any(r.get("name") == "always" for r in manifest)
+    affected = set(touched)
+    needs_rank = False
+
+    def rank_input(node: dict):
+        if node.get("lang"):
+            return node.get("imports", []), node.get("type_imports", []), node.get("exports", [])[:8]
+        return None
+
+    for rel in sorted(touched):
+        previous = nodes.pop(rel, {})
+        affected.update(previous.get("imports", ()))
+        fresh = {}
+        if rel in cg["lang"]:
+            fresh = _code_file_node(rel, cg, files, manifest, always)
+            affected.update(fresh.get("imports", ()))
+            for field in ("tested_by", "imported_by", "calls_routes"):
+                if field in previous:
+                    fresh[field] = previous[field]
+            nodes[rel] = fresh
+        if not _is_test_file(rel) and rank_input(previous) != rank_input(fresh):
+            needs_rank = True
+
+    routes = {r["file"]: r["route"] for r in graph["nodes"]["routes"]}
+    if any(_is_test_file(p) for p in touched):
+        affected.update(routes)
+    for target in affected:
+        node = nodes.get(target)
+        if node is None:
+            continue
+        for field in ("imported_by", "tested_by"):
+            reverse = set(node.get(field, ())) - touched
+            reverse.update(cg[field].get(target, ()))
+            if field == "tested_by" and target in routes:
+                for test, refs in cg["test_api_refs"].items():
+                    if any(_route_matches_test_ref(routes[target], ref) for ref in refs):
+                        reverse.add(test)
+            _set_links(node, field, reverse)
+
+    if needs_rank:
+        ranking = _compute_hubs_and_cycles(
+            {f: n["lang"] for f, n in nodes.items() if "lang" in n},
+            {f: n["imports"] for f, n in nodes.items() if "imports" in n},
+            {f: n["type_imports"] for f, n in nodes.items() if "type_imports" in n},
+            {f: n["exports"] for f, n in nodes.items() if "exports" in n},
+        )
+        for field in ("hubs", "schema_type_files", "cycles", "type_cycles"):
+            graph[field] = ranking[field]
+        graph["stats"].update(hubs=len(ranking["hubs"]), cycles=ranking["cycle_count"],
+                              type_cycles=ranking["type_cycle_count"])
+
+
+def _patch_client_links(graph: dict, before: set[str]) -> None:
+    facts = graph["analysis"]
+    nodes = graph["nodes"]
+    calls, ui, cron, count = _attach_client_lineage(
+        nodes["routes"], facts["client_api_refs"], facts["cron_callers"],
+    )
+    for f in before | calls.keys():
+        if f in nodes["files"]:
+            _set_links(nodes["files"][f], "calls_routes", sorted(calls.get(f, ()))[:24])
+    graph["stats"].update(ui_linked_routes=ui, cron_linked_routes=cron, top_half_edges=count)
+
+
+def _sql_cone(nodes: dict, changed: set[str], routes_by_file: dict) -> tuple | None:
+    """Find affected endpoints, then all alternative <=3-hop paths to each endpoint.
+
+    Removed edges are covered because the deleted file's importers are reparsed.
+    Go callers target a package representative, so consider its siblings too.
+    """
+    go_packages: dict[str, list[str]] = collections.defaultdict(list)
+    if any(f.endswith(".go") for f in changed) or any(f.endswith(".go") for f in routes_by_file):
+        for f in nodes:
+            if f.endswith(".go") and not _is_test_file(f):
+                go_packages[os.path.dirname(f)].append(f)
+
+    def package(f: str):
+        return go_packages.get(os.path.dirname(f), ()) if f.endswith(".go") else ()
+
+    def runtime_imports(f: str):
+        row = nodes.get(f, {})
+        return [t for t in row.get("imports", ()) if t not in row.get("type_imports", ())]
+
+    visited = set(changed)
+    wave = changed
+    for _ in range(3):
+        upstream = set()
+        for f in wave:
+            for target in package(f) or (f,):
+                for source in nodes.get(target, {}).get("imported_by", ()):
+                    if source not in visited and target in runtime_imports(source):
+                        upstream.add(source)
+        visited.update(upstream)
+        if len(visited) > INCREMENTAL_MAX_DIRTY:
+            return None
+        wave = upstream
+
+    affected = {(r["file"], r["route"]) for f in visited for r in routes_by_file.get(f, ())}
+    frontier = {f for f, routes in routes_by_file.items()
+                if any((r["file"], r["route"]) in affected for r in routes)}
+    cone = set(frontier)
+    for _ in range(3):
+        new = set()
+        for caller in frontier:
+            for target in runtime_imports(caller):
+                new.update(package(target) or (target,))
+        frontier = new - cone
+        cone.update(frontier)
+        if len(visited | cone) > INCREMENTAL_MAX_DIRTY:
+            return None
+    rev: dict[str, list[str]] = collections.defaultdict(list)
+    for caller in sorted(cone):
+        if not _is_test_file(caller):
+            for target in runtime_imports(caller):
+                if target in cone:
+                    rev[target].append(caller)
+    return cone, rev, affected
+
+
+def _patch_sql(
+    graph: dict, root: Path, files: set[str], cg: dict, touched: set[str], refreshed: set[str],
+    old_edges: dict, old_symbols: dict,
+) -> bool:
+    records = graph["nodes"]
+    tables = records["sql_tables"]
+    rpcs = records["sql_rpcs"]
+    if not tables and not rpcs:
+        return True
+    nodes = records["files"]
+    routes = records["routes"]
+    candidates = {f for f in touched if not _is_test_file(f) and f.endswith((*ROUTE_CODE_EXTS, ".go"))}
+    if not candidates and not refreshed:
+        return True
+    skip = {r["file"] for r in routes if r.get("source") not in ("go-chi", "openapi")}
+    services = _extract_service_and_go_sql_refs(
+        root, candidates & files, cg["lang"], tables, rpcs, skip, ts_sym_info=cg["ts_sym_info"],
+    )
+    changed = set(refreshed)
+    for f in candidates:
+        row = nodes.get(f, {})
+        before = old_edges.get(f, {})
+        if (any(before.get(field) != row.get(field) for field in ("imports", "type_imports"))
+                or old_symbols.get(f) != graph["analysis"]["ts_symbols"].get(f)):
+            changed.add(f)
+        for field, refs in zip(("sql_tables", "sql_rpcs"), services):
+            _set_links(row, field, refs.get(f))
+            if row.get(field) != before.get(field):
+                changed.add(f)
+    if not changed:
+        return True
+
+    _, route_index, table_seen, rpc_seen, direct = _route_sql_links(routes, tables, rpcs)
+    region = _sql_cone(nodes, changed, route_index)
+    if region is None:
+        return False
+    cone, reverse, affected = region
+    scoped_routes = {f: [r for r in rs if (r["file"], r["route"]) in affected]
+                     for f, rs in route_index.items() if f in cone}
+    ctx = cg["ts_ctx"]
+    if not ctx.get("ordered_dirs") and any(r.get("delegated_reachable_imports") for r in routes):
+        ctx = _load_monorepo_ts_context(root, files, files)
+    trans_tables, trans_rpcs, route_tables, route_rpcs = _propagate_transitive_sql_callers(
+        root,
+        {f: set(nodes[f]["sql_tables"]) for f in cone if nodes.get(f, {}).get("sql_tables")},
+        {f: set(nodes[f]["sql_rpcs"]) for f in cone if nodes.get(f, {}).get("sql_rpcs")},
+        reverse, {f: nodes.get(f, {}).get("lang") for f in cone}, scoped_routes,
+        table_seen, rpc_seen, active_sql_tables=tables, active_sql_funcs=rpcs, files_set=files,
+        ts_ctx=ctx, ts_sym_info=graph["analysis"]["ts_symbols"], max_hops=3,
+    )
+    for route in routes:
+        key = (route["file"], route["route"])
+        if key in affected:
+            _set_links(route, "transitive_tables", route_tables.get(key))
+            _set_links(route, "transitive_rpcs", route_rpcs.get(key))
+
+    # Retain untouched transitive callers and service memberships. Drop stale derived
+    # keys before the shared projection reconstructs via-RPC links and trigger edges.
+    def merge(catalog: dict, trans: dict, fresh: dict) -> tuple[dict, dict]:
+        service_index = {}
+        raw = {}
+        for key, rec in catalog.items():
+            old = [r for r in rec.get("transitive_route_callers", ())
+                   if (r["file"], r["route"]) not in affected]
+            if old:
+                trans.setdefault(key, []).extend(old)
+            service_index[key] = set(rec.get("service_files", ())) - touched
+            raw[key] = {k: v for k, v in rec.items() if k not in (
+                "route_callers", "transitive_route_callers", "ambiguous_route_callers",
+                "rpc_route_callers", "service_files", "called_by_rpcs", "trigger_touches_tables",
+            )}
+        for file, keys in fresh.items():
+            for key in keys:
+                service_index[key].add(file)
+        return raw, {k: sorted(v) for k, v in service_index.items() if v}
+
+    raw_tables, table_services = merge(tables, trans_tables, services[0])
+    raw_rpcs, rpc_services = merge(rpcs, trans_rpcs, services[1])
+    records["sql_tables"], records["sql_rpcs"] = _sql_lineage(
+        raw_tables, raw_rpcs, direct, trans_tables, trans_rpcs, table_services, rpc_services,
+    )
+    graph["stats"]["sql_tables_via_rpc_linked"] = sum(
+        bool(t.get("rpc_route_callers")) for t in records["sql_tables"].values()
+    )
+    return True
+
+
+def _apply_incremental_overlay(root: Path, state: _GitState, base_sha: str, graph: dict) -> bool:
+    """Patch one private CI graph without a repository scan or a partial parser batch."""
+    delta = _tracked_delta(state, base_sha)
+    if delta is None or "analysis" not in graph:
+        return False
+    added, modified, deleted = delta
+    count = len(added | modified | deleted)
+    stats = graph["stats"]
+    if count:
+        files = _overlay_files(state, graph, added, deleted)
+        if files is None or len(files) != stats["tracked_files"] + len(added) - len(deleted):
+            return False
+        if added or deleted:
+            if _detect_stacks(root, sorted(files)) != graph["stacks"]:
+                return False
+            caps = ((ROUTE_CODE_EXTS, TS_MAX_FILES), (".go", GO_MAX_FILES), (".py", PY_MAX_FILES))
+            if any(sum(f.endswith(exts) for f in files) > cap for exts, cap in caps):
+                return False
+        reparse = _overlay_reparse_set(root, graph, files, added, modified, deleted)
+        if reparse is None:
+            return False
+        facts = graph["analysis"]
+        prior = graph["nodes"]["files"] if stats["ts_parser"] == "typescript-ast" and not added and not deleted else None
+        cg = _extract_code_graph(root, files, files, only=reparse, previous=facts, prior_nodes=prior)
+        if cg["truncated_files"] or cg["skipped_large_files"] or cg["discovery_errors"]:
+            return False
+        if cg["ts_parser"] != "none":
+            if stats["ts_parser"] == "none" and _ci_parser_matches(root, cg["ts_parser"]):
+                stats["ts_parser"] = cg["ts_parser"]
+            if cg["ts_parser"] != stats["ts_parser"]:
+                return False
+        if deleted and not any(f.endswith(ROUTE_CODE_EXTS) and not f.endswith(".d.ts") for f in files):
+            stats["ts_parser"] = "none"
+        touched = reparse | deleted
+        if set(facts["use_server"]).intersection(touched) != set(cg["use_server"]):
+            return False
+
+        refreshed = _refresh_routes(root, graph, touched, files)
+        if refreshed is None:
+            return False
+        old_edges = {p: graph["nodes"]["files"].get(p, {}) for p in touched}
+        old_symbols = {p: facts.get("ts_symbols", {}).get(p) for p in touched}
+        previous_clients = set(facts["client_api_refs"])
+        clients_changed = bool(touched & previous_clients or cg["client_api_refs"])
+        fresh = _analysis_facts(cg, "ts_symbols" in facts, facts["cron_callers"])
+        for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "ts_symbols", "ts_literals"):
+            if key not in fresh:
+                continue
+            for path in touched:
+                facts[key].pop(path, None)
+            facts[key].update(fresh[key])
+        _patch_code_nodes(graph, cg, files, touched)
+        if not _patch_sql(graph, root, files, cg, touched, refreshed, old_edges, old_symbols):
+            return False
+        if clients_changed or refreshed:
+            _patch_client_links(graph, previous_clients)
+        if added or deleted:
+            facts["unindexed"] = sorted(files - graph["nodes"]["files"].keys())
+        stats.update(tracked_files=len(files), indexed_code_files=len(graph["nodes"]["files"]))
+
+    graph.update(tool_version=VERSION, git_head=state.head_sha, hydrated_base_sha=base_sha,
+                 incremental_overlay=True, incremental_dirty_count=count)
+    return True
