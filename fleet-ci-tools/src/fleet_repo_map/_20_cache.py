@@ -141,7 +141,8 @@ DIRECT_DISCOVERY_EXACT = frozenset({
 ROUTE_PRUNE = frozenset({
     "node_modules", ".next", ".git", "dist", "build", "__tests__", "__mocks__", "coverage", "e2e-fixtures",
 })
-ROUTE_CODE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+ROUTE_CODE_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+TS_DECLARATION_EXTS = (".d.ts", ".d.mts", ".d.cts")
 ROUTE_TEST_SUFFIXES = tuple(mark + ext for mark in (".test", ".spec", ".fixture") for ext in ROUTE_CODE_EXTS)
 DISCOVERY_ROOTS = (*SQL_MIGRATION_ROOT_PREFIXES, ".github/workflows/")
 

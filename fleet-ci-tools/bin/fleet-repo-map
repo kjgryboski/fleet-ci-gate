@@ -433,7 +433,12 @@ def _check_contained_path(
     return full, None
 
 
-_EMBEDDED['_00_source'] = r'''def _is_test_file(rel: str) -> bool:
+_EMBEDDED['_00_source'] = r'''def _openapi_file(rel: str) -> bool:
+    return (rel.rsplit("/", 1)[-1] in {"openapi.yaml", "openapi.yml", "openapi.json"}
+            and not _match_cleanroom(rel) and not _is_test_file(rel))
+
+
+def _is_test_file(rel: str) -> bool:
     low = rel.lower()
     if low.startswith(("e2e/", "test/", "tests/", "__tests__/", "benchmarks/", "evals/")):
         return True
@@ -1014,7 +1019,7 @@ def _detect_stacks(root_res: Path, files: list[str]) -> list[str]:
 
     if "api/go.mod" in files or "go.mod" in files:
         stacks.append("go")
-    if "api/SCHEMA_SNAPSHOT.sql" in files or any(f.startswith("api/openapi/") for f in files):
+    if "api/SCHEMA_SNAPSHOT.sql" in files or any(f.startswith("api/openapi/") or _openapi_file(f) for f in files):
         stacks.append("openapi-postgres")
     if "Cargo.toml" in files:
         stacks.append("rust")
@@ -1544,7 +1549,8 @@ DIRECT_DISCOVERY_EXACT = frozenset({
 ROUTE_PRUNE = frozenset({
     "node_modules", ".next", ".git", "dist", "build", "__tests__", "__mocks__", "coverage", "e2e-fixtures",
 })
-ROUTE_CODE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+ROUTE_CODE_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+TS_DECLARATION_EXTS = (".d.ts", ".d.mts", ".d.cts")
 ROUTE_TEST_SUFFIXES = tuple(mark + ext for mark in (".test", ".spec", ".fixture") for ext in ROUTE_CODE_EXTS)
 DISCOVERY_ROOTS = (*SQL_MIGRATION_ROOT_PREFIXES, ".github/workflows/")
 
@@ -3247,6 +3253,178 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
 }
 
 
+// Use the already-parsed source for OpenAPI calls. A wrapper can establish
+// a path even when its HTTP method is unknown. Never infer GET for a wrapper.
+function collectClientCalls(sf, bare, rows, e2e) {
+  const queryVar = /^(?:qs|query|queryString|search|suffix|params)$/;
+  const http = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/;
+  const root = /^\/(?:v1|\.well-known|healthz|readyz|metrics|doctor)(?:\/|$)/;
+  const nameOf = n => n && (ts.isIdentifier(n) || ts.isStringLiteralLike(n)) ? n.text : "";
+  const member = n => ts.isPropertyAccessExpression(n) ? n.name.text : nameOf(n);
+  const literal = n => n && ts.isStringLiteralLike(n) ? n.text : null;
+  const helpers = new Map(), resolved = new WeakSet(), expansions = [];
+  function template(node, scope, depth) {
+    let path = node.head.text;
+    const spans = node.templateSpans;
+    for (const [i, sp] of spans.entries()) {
+      const id = nameOf(bare(sp.expression));
+      const trailing = i === spans.length - 1 && !sp.literal.text;
+      // A bound path prefix can itself contain a template. Only substitute it
+      // in URL position, never interpret an arbitrary ID as another route.
+      if (scope && id && (path === "" || path === "*")) {
+        const bound = value(scope.get(id), scope, depth + 1);
+        if (bound && root.test(bound.replace(/^\*/, ""))) {
+          path = bound + sp.literal.text;
+          continue;
+        }
+      }
+      if (trailing && i && !spans[i-1].literal.text && /^(?:sub|suffix|path)$/.test(id))
+        return {path, parameter:id};
+      if (trailing && !path.endsWith("/") && queryVar.test(id)) break;
+      if (scope && /^(?:sub|suffix|path)$/.test(id)) {
+        const segment = value(scope.get(id), scope, depth + 1);
+        if (!segment) return {path:null};
+        path += segment + sp.literal.text;
+        continue;
+      }
+      path += "*" + sp.literal.text;
+    }
+    return {path};
+  }
+  function register(name, fn) {
+    if (!name || !fn || !ts.isFunctionLike(fn) || !fn.body) return;
+    const body = bare(ts.isBlock(fn.body) ? fn.body.statements.find(ts.isReturnStatement)?.expression : fn.body);
+    if (!body || !ts.isTemplateExpression(body)) return;
+    const {path, parameter} = template(body);
+    if (!parameter || !root.test(path)) return;
+    const index = fn.parameters.findIndex(p => nameOf(p.name) === parameter);
+    if (index !== -1) helpers.set(name, {path, index});
+  }
+  for (const st of sf.statements) {
+    if (ts.isFunctionDeclaration(st)) register(nameOf(st.name), st);
+    if (ts.isVariableStatement(st)) for (const d of st.declarationList.declarations)
+      register(nameOf(d.name), bare(d.initializer));
+  }
+  function value(node, scope, depth = 0) {
+    node = bare(node);
+    if (!node || depth > 5) return null;
+    if (ts.isStringLiteralLike(node)) return node.text;
+    if (ts.isIdentifier(node)) return value(scope.get(node.text), scope, depth + 1);
+    if (ts.isTemplateExpression(node)) {
+      const {path, parameter} = template(node, scope, depth);
+      return parameter && parameter !== "suffix" ? null : path;
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const left = value(node.left, scope, depth + 1) ?? "*";
+      if (queryVar.test(nameOf(node.right)) && !left.endsWith("/")) return left;
+      const right = value(node.right, scope, depth + 1);
+      if (right == null && /^(?:sub|path)$/.test(nameOf(node.right))) return null;
+      return left + (right ?? "*");
+    }
+    if (ts.isCallExpression(node) && helpers.has(nameOf(node.expression))) {
+      const {path, index} = helpers.get(node.expression.text);
+      const sub = value(node.arguments[index], scope, depth + 1);
+      if (sub && sub.startsWith("/")) {
+        resolved.add(node);
+        return path + sub;
+      }
+    }
+    if (ts.isNewExpression(node) && nameOf(node.expression) === "URL")
+      return value(node.arguments?.[0], scope, depth + 1);
+    return null;
+  }
+  function candidates(node, scope, depth = 0) {
+    node = bare(node);
+    if (!node || depth > 6) return [];
+    if (ts.isIdentifier(node)) return candidates(scope.get(node.text), scope, depth + 1);
+    if (ts.isConditionalExpression(node))
+      return [...candidates(node.whenTrue, scope, depth + 1), ...candidates(node.whenFalse, scope, depth + 1)];
+    if (ts.isNewExpression(node) && nameOf(node.expression) === "URL")
+      return candidates(node.arguments?.[0], scope, depth + 1);
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "toString")
+      return candidates(node.expression.expression, scope, depth + 1);
+    return [value(node, scope)];
+  }
+  function requestMethod(node) {
+    const expr = node.expression;
+    if (!ts.isPropertyAccessExpression(expr)) return null;
+    const method = expr.name.text;
+    if (http.test(method)) return method;
+    // Playwright request clients make real calls. Do not count page.route
+    // matchers, route.fulfill fixtures or assertions as outbound requests.
+    if (member(expr.expression) === "request" && http.test(method.toUpperCase())) return method.toUpperCase();
+    return null;
+  }
+  function methodOf(node, scope) {
+    const name = member(node.expression);
+    const verb = requestMethod(node);
+    if (verb) return verb;
+    if (name !== "fetch") return null;
+    let options = bare(node.arguments[1]);
+    if (!options) return "GET";
+    if (ts.isIdentifier(options)) options = bare(scope.get(options.text));
+    if (!options || !ts.isObjectLiteralExpression(options)) return null;
+    let method = "GET";
+    for (const prop of options.properties) {
+      if (ts.isSpreadAssignment(prop) || (prop.name && ts.isComputedPropertyName(prop.name))) method = null;
+      if (nameOf(prop.name) === "method") {
+        const verb = value(prop.initializer || prop.name, scope);
+        method = verb && /^[a-z]+$/i.test(verb) ? verb.toUpperCase() : null;
+      }
+    }
+    return method;
+  }
+  function add(path, method, site, seen = new Set()) {
+    if (!path) return;
+    path = path.split(/[?#]/, 1)[0].replace(/^\*+(?=\/)/, "").replace(/\/+$/, "")
+      .replace(/\{[^/{}]+\}/g, "*").replace(/:[$\w]+/g, "*");
+    if (!root.test(path) || /\s/.test(path) || seen.has(path)) return;
+    seen.add(path);
+    rows.push({path, method, line:sf.getLineAndCharacterOfPosition(site.getStart(sf)).line + 1});
+  }
+  function walk(node, scope, inLiteralLoop = false) {
+    if (isTypeOnlyNode(node)) return;
+    if (!inLiteralLoop && ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)
+        && ts.isArrayLiteralExpression(node.expression)) {
+      const name = nameOf(node.initializer.declarations[0]?.name);
+      const values = node.expression.elements;
+      if (/^(?:sub|path|suffix)$/.test(name) && values.length && values.length <= 16
+          && values.every(v => literal(v) !== null)) {
+        // Expand one bounded literal suffix loop, never a Cartesian product.
+        for (const v of values) walk(node.statement, new Map(scope).set(name, v), true);
+        return;
+      }
+    }
+    if (ts.isSourceFile(node) || ts.isBlock(node) || ts.isFunctionLike(node)) {
+      scope = new Map(scope);
+      for (const param of node.parameters || []) scope.delete(nameOf(param.name));
+    }
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name))
+      scope.set(node.name.text, node.initializer);
+    if (ts.isNewExpression(node) && nameOf(node.expression) === "EventSource") {
+      for (const path of candidates(node.arguments?.[0], scope)) add(path, "GET", node);
+    }
+    if (ts.isCallExpression(node) && node.arguments.length) {
+      const name = member(node.expression);
+      const typed = requestMethod(node) || name === "fetch";
+      if (!e2e && helpers.has(nameOf(node.expression))) {
+        expansions.push([node, scope]);
+      } else if ((!e2e || typed) && !["require", "import", "match", "startsWith", "endsWith", "includes",
+                 "log", "warn", "debug", "info", "error", "route", "expect", "assert", "test"].includes(name)
+                 && node.expression.kind !== ts.SyntaxKind.ImportKeyword) {
+        const seen = new Set();
+        for (const arg of typed ? [node.arguments[0]] : node.arguments) {
+          for (const path of candidates(arg, scope)) add(path, typed ? methodOf(node, scope) : null, node, seen);
+        }
+      }
+    }
+    ts.forEachChild(node, child => walk(child, scope, inLiteralLoop));
+  }
+  walk(sf, new Map());
+  for (const [call, scope] of expansions) if (!resolved.has(call)) add(value(call, scope), null, call);
+}
+
+
 const out = {};
 for (const item of input.files) {
   const { rel, src } = item;
@@ -3259,12 +3437,39 @@ for (const item of input.files) {
   const specs = [];
   const typeSpecs = [];
   const extPkgs = [];
+  const externalSymbols = new Map();
+  const publicReexports = new Map();
   const exps = [];
+  const exportCap = item.package_entry ? Infinity : 512;
+  const exported = new Set();
+  const addExport = name => {
+    if (name && exps.length < exportCap && !exported.has(name)) {
+      exps.push(name);
+      exported.add(name);
+    }
+  };
   const apiRefs = [];
   const pushU = (arr, v, cap) => { if (v && !arr.includes(v) && arr.length < cap) arr.push(v); };
   const recordExt = (mod) => {
     if (mod && (mod.startsWith("@kj/") || mod.startsWith("@kjgryboski/"))) pushU(extPkgs, mod, 32);
   };
+  // Keep type-only contracts without turning type imports into runtime edges.
+  function recordContract(mod, bindings, defaultImport, reexport = false) {
+    const external = mod.startsWith("@kj/");
+    if (!external && !(reexport && item.package_entry && mod.startsWith("."))) return;
+    const entries = external ? externalSymbols : publicReexports;
+    if (!entries.has(mod)) entries.set(mod, new Set());
+    const names = entries.get(mod);
+    if (defaultImport) names.add("default");
+    if (bindings?.elements) {
+      for (const el of bindings.elements) {
+        names.add((external && el.propertyName ? el.propertyName : el.name).text);
+      }
+    } else if (!defaultImport || bindings) {
+      names.add(!external && bindings?.name ? bindings.name.text : "*");
+    }
+    if (!names.size) names.add("*");
+  }
 
   function hasModifier(node, syntaxKind) {
     return Boolean(node.modifiers && node.modifiers.some((m) => m.kind === syntaxKind));
@@ -3311,6 +3516,7 @@ for (const item of input.files) {
       const mod = st.moduleSpecifier.text;
       recordExt(mod);
       const ic = st.importClause;
+      recordContract(mod, ic?.namedBindings, ic?.name);
       const isTypeOnly = Boolean(
         ic && (
           ic.isTypeOnly ||
@@ -3348,6 +3554,7 @@ for (const item of input.files) {
       const mod = hasMod ? st.moduleSpecifier.text : null;
       if (mod) {
         recordExt(mod);
+        recordContract(mod, st.exportClause, false, true);
         const isTypeOnly = Boolean(
           st.isTypeOnly ||
           (st.exportClause && ts.isNamedExports(st.exportClause) &&
@@ -3376,7 +3583,7 @@ for (const item of input.files) {
       }
       if (st.exportClause && ts.isNamedExports(st.exportClause)) {
         for (const el of st.exportClause.elements) {
-          pushU(exps, el.name.text, 64);
+          addExport(el.name.text);
           if (wantSyms && !mod && !st.isTypeOnly && !el.isTypeOnly) {
             const localName = el.propertyName ? el.propertyName.text : el.name.text;
             const dKey = identToDeclKey.get(localName);
@@ -3390,14 +3597,13 @@ for (const item of input.files) {
           }
         }
       } else if (st.exportClause && ts.isNamespaceExport(st.exportClause)) {
-        pushU(exps, st.exportClause.name.text, 64);
+        addExport(st.exportClause.name.text);
       }
     } else if (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isEnumDeclaration(st)) {
       const isExp = hasExport(st);
       const isDef = hasModifier(st, ts.SyntaxKind.DefaultKeyword);
       if (isExp) {
-        if (st.name) pushU(exps, st.name.text, 64);
-        if (!st.name || isDef) pushU(exps, "default", 64);
+        addExport(isDef ? "default" : st.name?.text);
       }
       if (wantSyms) {
         const dKey = st.name ? st.name.text : `__def_${++declAnonCounter}`;
@@ -3410,12 +3616,15 @@ for (const item of input.files) {
         }
       }
     } else if ((ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) && hasExport(st)) {
-      if (st.name) pushU(exps, st.name.text, 64);
-      if (!st.name || hasModifier(st, ts.SyntaxKind.DefaultKeyword)) pushU(exps, "default", 64);
+      addExport(hasModifier(st, ts.SyntaxKind.DefaultKeyword) ? "default" : st.name?.text);
     } else if (ts.isVariableStatement(st)) {
       const isExp = hasExport(st);
       for (const vd of st.declarationList.declarations) {
-        if (isExp && ts.isIdentifier(vd.name)) pushU(exps, vd.name.text, 64);
+        if (isExp) {
+          const names = new Set();
+          collectBindingIdents(vd.name, names);
+          for (const name of names) addExport(name);
+        }
         if (wantSyms) {
           const idents = new Set();
           collectBindingIdents(vd.name, idents);
@@ -3450,7 +3659,7 @@ for (const item of input.files) {
         }
       }
     } else if (ts.isExportAssignment(st)) {
-      pushU(exps, "default", 64);
+      addExport("default");
       if (wantSyms) {
         const d = ensureDecl(`__expdef_${++declAnonCounter}`, false);
         d.nodes.push(st.expression);
@@ -3637,6 +3846,16 @@ for (const item of input.files) {
   const arithmeticLeaf = n => ts.isIdentifier(n) || ts.isNumericLiteral(n);
   function walkGlobal(node, parent, instances) {
     instances = factoryScope(node, instances);
+    if (ts.isImportTypeNode(node)) {
+      const mod = node.argument.literal?.text;
+      if (mod?.startsWith("@kj/")) {
+        let name = node.qualifier;
+        while (name && ts.isQualifiedName(name)) name = name.left;
+        if (!externalSymbols.has(mod)) externalSymbols.set(mod, new Set());
+        externalSymbols.get(mod).add(name?.text || "*");
+        pushU(typeSpecs, mod, 128);
+      }
+    }
     if (isClientCand && ts.isCallExpression(node)) noteFactoryCall(node, instances);
     if (recordSpans && projectionSpans.length < 128 && (ts.isNumericLiteral(node) ||
         node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword)) {
@@ -3665,6 +3884,8 @@ for (const item of input.files) {
             (ts.isIdentifier(node.expression) && node.expression.text === "require")) {
           pushU(specs, txt, 128);
           addImpSym(txt, "*");
+          recordExt(txt);
+          recordContract(txt);
         }
       }
       if (wantSyms && ts.isIdentifier(node.expression) && DB_BOOTSTRAP_CALLEES.has(node.expression.text)) {
@@ -3715,6 +3936,14 @@ for (const item of input.files) {
     client_api_refs: clientApiRefs,
     factory_calls: factoryCalls,
   };
+  for (const [name, entries] of [["external_pkg_symbols", externalSymbols], ["public_reexports", publicReexports]]) {
+    if (entries.size) rec[name] = Object.fromEntries([...entries].map(([mod, names]) => [mod, [...names].sort()]));
+  }
+  if (item.openapi_client) {
+    rec.client_route_calls = [];
+    collectClientCalls(sf, bare, rec.client_route_calls, item.is_test);
+    if (!item.is_test) for (const call of rec.client_route_calls) pushU(clientApiRefs, call.path, 512);
+  }
 
   if (wantSyms && item.is_client_candidate) collectSurfaces(sf, src, rec, localToImp, moduleTableConsts);
 
@@ -4331,7 +4560,8 @@ def _resolve_ts_spec(src_rel: str, spec: str, files_set: set[str], aliases_or_ct
                     candidates.append(os.path.normpath(tgt).replace("\\", "/"))
     if not candidates:
         return None
-    exts = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.mjs")
+    exts = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+            "/index.ts", "/index.tsx", "/index.js", "/index.mjs")
     for base in candidates:
         b = base.lstrip("./")
         # Strip explicit .js/.mjs ESM suffix pointing to .ts/.tsx source
@@ -4344,6 +4574,118 @@ def _resolve_ts_spec(src_rel: str, spec: str, files_set: set[str], aliases_or_ct
                 if cand in files_set and cand != src_rel:
                     return cand
     return None
+
+
+def _package_entrypoints(root: Path, files: set[str]) -> tuple[str, dict[str, str]]:
+    """Map the root package's public subpaths to tracked source, including dist aliases."""
+    if "package.json" not in files:
+        return "", {}
+    package = _safe_read_json_rel(root, "package.json")
+    name = package.get("name") if isinstance(package, dict) else None
+    if not isinstance(name, str) or not re.fullmatch(r"@kj/[\w.-]+", name):
+        return "", {}
+    if _match_cleanroom(name):
+        _refuse("package name matched clean-room token")
+
+    def targets(value, depth=0):
+        if depth > 12:
+            return
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, (dict, list)):
+            for child in value.values() if isinstance(value, dict) else value:
+                yield from targets(child, depth + 1)
+
+    def resolve(value):
+        for target in targets(value):
+            rel = target.removeprefix("./")
+            if not _validate_rel_spec(rel) or "*" in rel:
+                continue
+            if _match_cleanroom(rel):
+                _refuse("package export matched clean-room token")
+            # Build outputs need not exist in a source checkout. Use the target
+            # basename, since e.g. ./web-push/node is built from web-push-node.ts.
+            base = re.sub(r"(?:\.d)?\.[cm]?[jt]sx?$", "", rel)
+            candidates = [rel, base]
+            if base.startswith(("dist/", "build/", "lib/")):
+                candidates.insert(0, "src/" + base.split("/", 1)[1])
+            for candidate in candidates:
+                resolved = _resolve_ts_spec("package.json", "./" + candidate, files, [])
+                if resolved and resolved.endswith(ROUTE_CODE_EXTS) and not resolved.endswith(TS_DECLARATION_EXTS):
+                    return resolved
+        return ""
+
+    exports = package.get("exports", [package.get("source"), package.get("module"), package.get("main"), "./src/index"])
+    if not isinstance(exports, dict) or not any(key.startswith(".") for key in exports):
+        exports = {".": exports}
+    entries = {key: resolve(value) for key, value in exports.items()
+               if (key == "." or key.startswith("./")) and value is not None and "*" not in key}
+    return name, entries
+
+
+def _package_contract(name, entries, exports, reexports, files, ctx) -> dict:
+    """Read one re-export hop from the original rows, independent of file order."""
+    if not name:
+        return {}
+    public, sources = {}, {}
+    for subpath, entry in sorted(entries.items()):
+        if not entry:
+            public[subpath] = None  # distinction between unresolved and a known empty export list
+            continue
+        names = set(exports.get(entry, []))
+        origins = {entry: ["*"]}
+        for spec, symbols in reexports.get(entry, {}).items():
+            target = _resolve_ts_spec(entry, spec, files, ctx)
+            if not target:
+                continue
+            additional = set(symbols)
+            if "*" in additional:
+                additional.remove("*")
+                additional.update(s for s in exports.get(target, []) if s != "default")
+            names.update(additional)
+            origins[target] = sorted(set(origins.get(target, ())) | additional)
+        public[subpath] = sorted(names)
+        sources[subpath] = origins
+    return {"package_name": name, "package_exports": public, "package_export_sources": sources}
+
+
+_CONTRACT_DECL = re.compile(
+    r"""(?:^|(?<=[;\n]))\s*(import|export)\s+(?:type\s+)?"""
+    r"""(?:(?:([\w$]+)\s*,?\s*)?(\{[^{};]*\}|\*(?:\s+as\s+[\w$]+)?)?\s*from\s*)?"""
+    r"""['"]([^'"\n]+)['"]""", re.M,
+)
+
+
+def _fallback_contracts(text: str, entry: bool) -> tuple[dict, dict, list[str]]:
+    """Static ESM clauses for standalone installations without the TypeScript runtime."""
+    external = collections.defaultdict(set)
+    reexports = collections.defaultdict(set)
+    names = [m[1] for m in TS_EXPORT_FALLBACK_RE.finditer(text)]
+    if re.search(r"\bexport\s+default\b", text):
+        names.append("default")
+    for match in _CONTRACT_DECL.finditer(text):
+        kind, default, clause, mod = match.groups()
+        original, exported = set(), set()
+        if default:
+            original.add("default")
+        if clause and clause.startswith("{"):
+            for part in clause[1:-1].split(","):
+                pair = re.sub(r"^type\s+", "", part.strip()).split()
+                if pair:
+                    original.add(pair[0])
+                    exported.add(pair[-1])
+        elif clause:
+            original.add("*")
+            exported.add(clause.split()[-1])
+        if mod.startswith("@kj/"):
+            external[mod].update(original or {"*"})
+        elif entry and kind == "export" and mod.startswith("."):
+            reexports[mod].update(exported)
+    for clause in re.finditer(r"\bexport\s+(?:type\s+)?\{([^{};]*)\}", text):
+        names.extend(part.split()[-1] for part in clause[1].split(",") if part.strip())
+    for m in re.finditer(r"""\b(?:import|require)\s*\(\s*['"](@kj/[^'"]+)['"]\s*\)(?:\.([\w$]+))?""", text):
+        external[m[1]].add(m[2] if m[2] and m[2] not in ("then", "catch", "finally") else "*")
+    return ({k: sorted(v) for k, v in external.items()}, reexports, list(dict.fromkeys(names)))
 
 
 TS_IMPORT_FALLBACK_RE = re.compile(
@@ -4360,6 +4702,51 @@ GO_EXPORT_RE = re.compile(r'(?m)^(?:func\s+(?:\([^)]*\)\s*)?|(?:type|var|const)\
 RUST_USE_CRATE_RE = re.compile(r'(?m)^\s*(?:pub\s+)?use\s+crate::([A-Za-z0-9_:]+)')
 RUST_MOD_RE = re.compile(r'(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;')
 RUST_PUB_RE = re.compile(r'(?m)^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type)\s+([A-Za-z0-9_]+)')
+
+
+_OPENAPI_PREFIX = re.compile(r"/(?:v1|\.well-known|healthz|readyz|metrics|doctor)(?=[/?#\s$\"'`]|$)")
+
+
+def _client_call_key(row: dict):
+    return row["file"], row["line"], row["path"], row["method"] or ""
+
+
+def _fallback_client_calls(rel: str, text: str):
+    """Resolve literal calls and two-argument path factories when Node is unavailable."""
+    if not _OPENAPI_PREFIX.search(text):
+        return
+    factories = {}
+    for fn in re.finditer(
+        r"\b(?:function\s+|(?:const|let)\s+)([\w$]+)\s*(?:=\s*)?"
+        r"\([^,()]*,\s*(sub|path|suffix)(?:\s*:\s*[\w.]+)?\s*\)\s*"
+        r"(?::\s*string\s*)?(?:=>\s*)?(?:\{\s*return\s+)?"
+        r"`([^`\n]*\})\$\{\2\}`", text,
+    ):
+        if _OPENAPI_PREFIX.search(fn[3]):
+            factories[fn[1]] = fn[3]
+    if factories:
+        def expand(match):
+            prefix = factories.get(match[1])
+            return "`" + prefix + match[3] + "`" if prefix else match[0]
+
+        # Replacing only one-line calls preserves source line numbers.
+        text = re.sub(r"""\b([\w$]+)\([^\n,()]*,[ \t]*(['"`])(/[^'"`\n]*)\2[ \t]*\)""", expand, text)
+    literal = r"""(?P<quote>['"`])(?P<path>[^'"`\n]*)(?P=quote)"""
+    for match in re.finditer(r"(?:\.(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)|\b(fetch))\s*\(\s*" + literal, text):
+        path = re.sub(r"(?<!/)\$\{(?:qs|query|queryString|search|suffix|params)\}$", "", match["path"])
+        path = re.split(r"[?#]", path)[0].rstrip("/")
+        path = re.sub(r"\$?\{[^{}]*\}", "*", path).removeprefix("*")
+        if not _OPENAPI_PREFIX.match(path) or re.search(r"\s", path):
+            continue
+        method = match[1]
+        if match[2]:
+            rest = text[match.end():match.end() + 2048]
+            method = "GET" if re.match(r"\s*\)", rest) else None
+            options = re.match(r"\s*,\s*\{([^}]*)\}", rest)
+            if options:
+                verb = re.search(r"""\bmethod['"]?\s*:\s*['"]([a-zA-Z]+)['"]""", options[1])
+                method = verb[1].upper() if verb else None
+        yield {"path": path, "method": method, "file": rel, "line": text.count("\n", 0, match.start()) + 1}
 
 
 def _is_generated_type_file(rel: str) -> bool:
@@ -4978,6 +5365,12 @@ def _extract_code_graph(
     runtime_edges: dict[str, set[str]] = collections.defaultdict(set)
     type_edges: dict[str, set[str]] = collections.defaultdict(set)
     ext_pkg_imports: dict[str, list[str]] = {}
+    ext_pkg_symbols: dict[str, dict] = {}
+    package_name, entries = _package_entrypoints(root_res, mat_set)
+    entry_files = set(entries.values())
+    public_reexports = {}
+    openapi = any(_openapi_file(f) for f in mat_set)
+    client_calls = []
     exports_map: dict[str, list[str]] = {}
     lang_map: dict[str, str] = {}
     test_api_refs: dict[str, set[str]] = collections.defaultdict(set)
@@ -4989,7 +5382,7 @@ def _extract_code_graph(
     ts_sym_info: dict[str, dict] = {}
     truncated_files = 0
 
-    # Filter code files safely (skip cleanroom, d.ts, vendor, huge files >512KB)
+    # Declaration files contribute package contracts only, never runtime edges.
     ts_files: list[str] = []
     go_files: list[str] = []
     py_files: list[str] = []
@@ -4998,11 +5391,11 @@ def _extract_code_graph(
     for rel in sorted(mat_set if only is None else only):
         if _match_cleanroom(rel):
             continue
-        if rel.endswith(".d.ts") or rel.startswith(("vendor/", "public/", ".next/", "dist/", "build/")):
+        if rel.startswith(("vendor/", "public/", ".next/", "dist/", "build/")):
             continue
         if rel.endswith((*ROUTE_CODE_EXTS, ".astro")):
             ts_files.append(rel)
-            lang_map[rel] = "ts" if rel.endswith((".ts", ".tsx", ".astro")) else "js"
+            lang_map[rel] = "ts" if rel.endswith((".ts", ".tsx", ".mts", ".cts", ".astro")) else "js"
         elif rel.endswith(".go"):
             go_files.append(rel)
             lang_map[rel] = "go"
@@ -5056,6 +5449,8 @@ def _extract_code_graph(
         ts_sources: dict[str, str] = {}
         for rel in ts_files[:TS_MAX_FILES]:
             txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
+            if rel.endswith(TS_DECLARATION_EXTS) and (not txt or "@kj/" not in txt):
+                continue
             if err == "too-large":
                 skipped_large_paths.add(rel)
                 continue
@@ -5069,7 +5464,7 @@ def _extract_code_graph(
             # A token-value-only change can reuse the verified AST projection.
             # Changes to module membership always rerun resolution.
             signature = previous.get("ts_projection", {}).get(rel)
-            if prior_nodes is not None and signature and _same_ts_projection(txt, signature):
+            if prior_nodes is not None and signature and not openapi and _same_ts_projection(txt, signature):
                 ts_parser = "typescript-ast"
                 ts_projection[rel] = signature
                 old = prior_nodes[rel]
@@ -5077,7 +5472,8 @@ def _extract_code_graph(
                     edges[rel].update(old["imports"])
                     type_edges[rel].update(old.get("type_imports", ()))
                     runtime_edges[rel].update(edges[rel] - type_edges[rel])
-                for key, field in (("exports", exports_map), ("external_pkg_imports", ext_pkg_imports)):
+                for key, field in (("exports", exports_map), ("external_pkg_imports", ext_pkg_imports),
+                                   ("external_pkg_symbols", ext_pkg_symbols)):
                     if key in old:
                         field[rel] = old[key]
                 for key, field in (("test_api_refs", test_api_refs), ("client_api_refs", client_api_refs),
@@ -5097,7 +5493,11 @@ def _extract_code_graph(
                 and not rel_low.endswith((".d.ts", ".generated.ts", ".generated.js", ".generated.mjs", ".generated.cjs"))
                 and "api-route-manifest" not in rel_low
             )
-            ts_payload_files.append({"rel": rel, "src": txt, "is_test": is_t_rel, "is_client_candidate": is_client_cand})
+            ts_payload_files.append({"rel": rel, "src": txt, "is_test": is_t_rel, "is_client_candidate": is_client_cand,
+                                     "package_entry": rel in entry_files,
+                                     "openapi_client": openapi and (is_client_cand or rel.startswith("e2e/"))
+                                                       and not _is_generated_type_file(rel)
+                                                       and bool(_OPENAPI_PREFIX.search(txt))})
 
         ts_parsed: dict[str, dict] = {}
         rt = _resolve_ts_runtime_trusted(root_res)
@@ -5167,6 +5567,10 @@ def _extract_code_graph(
                 specs = rec.get("specs", [])
                 type_specs = rec.get("type_specs", [])
                 epkgs = rec.get("ext_pkgs", [])
+                symbols = rec.get("external_pkg_symbols")
+                if rec.get("public_reexports"):
+                    public_reexports[rel] = rec["public_reexports"]
+                client_calls.extend({"file": rel, **call} for call in rec.get("client_route_calls", []))
                 exps = rec.get("exports", [])
                 api_refs = rec.get("api_refs", [])
                 c_api_refs = rec.get("client_api_refs", [])
@@ -5177,7 +5581,11 @@ def _extract_code_graph(
                 txt_no_type = ts_inline_type_imp_fb_re.sub("", ts_type_imp_fb_re.sub("", txt_clean))
                 specs = [m.group(1) or m.group(2) for m in TS_IMPORT_FALLBACK_RE.finditer(txt_no_type)]
                 epkgs = sorted({x for x in (specs + type_specs) if x and (x.startswith("@kj/") or x.startswith("@kjgryboski/"))})
-                exps = list(dict.fromkeys(m.group(1) for m in TS_EXPORT_FALLBACK_RE.finditer(txt_clean)))[:32]
+                symbols, reexports, exps = _fallback_contracts(txt_clean, rel in entry_files)
+                if reexports:
+                    public_reexports[rel] = reexports
+                if rel not in entry_files:
+                    exps = exps[:512]
                 is_t_fb = _is_test_file(rel)
                 rel_low_fb = rel.lower()
                 is_c_fb = (
@@ -5197,6 +5605,15 @@ def _extract_code_graph(
                             raw_refs.append(norm_r)
                 api_refs = raw_refs[:32] if is_t_fb else []
                 c_api_refs = raw_refs[:64] if is_c_fb else []
+                if openapi and is_c_fb and not _is_generated_type_file(rel):
+                    client_calls.extend(_fallback_client_calls(rel, txt_clean))
+            if symbols:
+                ext_pkg_symbols[rel] = symbols
+                epkgs = [*epkgs, *symbols]
+            if rel.endswith(TS_DECLARATION_EXTS):
+                if symbols:
+                    ext_pkg_imports[rel] = sorted(symbols)
+                continue
             if exps:
                 exports_map[rel] = exps
             if epkgs:
@@ -5601,6 +6018,9 @@ def _extract_code_graph(
         "runtime_imported_by": {k: sorted(set(v)) for k, v in sorted(runtime_imported_by.items())},
         "type_imports": {k: sorted(v) for k, v in sorted(type_edges.items()) if v},
         "external_pkg_imports": ext_pkg_imports,
+        "external_pkg_symbols": ext_pkg_symbols,
+        "package_contract": _package_contract(package_name, entries, exports_map, public_reexports, files_set, ts_ctx),
+        "client_route_calls": sorted(client_calls, key=_client_call_key) if openapi else None,
         "imported_by": {k: sorted(set(v)) for k, v in sorted(imported_by.items())},
         "exports": exports_map,
         "tested_by": {k: sorted(set(v)) for k, v in sorted(tested_by.items())},
@@ -6248,10 +6668,7 @@ def _norm_route_template(path: str) -> str:
 
 def _parse_openapi_routes(root_res: Path, mat_set: set[str]) -> list[dict]:
     """Parse OpenAPI 3.x YAML paths, methods, operationIds, tags, and security posture."""
-    oa_files = sorted(
-        f for f in mat_set
-        if f.endswith(("openapi.yaml", "openapi.yml")) and not _match_cleanroom(f)
-    )
+    oa_files = sorted(f for f in mat_set if _openapi_file(f))
     if not oa_files:
         return []
     txt, err = _safe_read_text_rel(root_res, oa_files[0], max_bytes=2 * 1024 * 1024)
@@ -6296,6 +6713,21 @@ def _parse_openapi_routes(root_res: Path, mat_set: set[str]) -> list[dict]:
         cur_path = None
         cur_methods = {}
 
+    if oa_files[0].endswith(".json") or txt.lstrip().startswith("{"):
+        try:
+            document = json.loads(txt)
+        except (ValueError, RecursionError):
+            return []
+        paths = document.get("paths") if isinstance(document, dict) else None
+        if isinstance(paths, dict):
+            for key, value in sorted(paths.items()):
+                if key.startswith("/") and isinstance(value, dict):
+                    cur_path = key
+                    cur_methods = {k.upper(): {"op_id": v.get("operationId"), "public": v.get("security") == []}
+                                   for k, v in value.items() if k in HTTP_METHODS_LOWER and isinstance(v, dict)}
+                    _flush()
+        return routes
+
     for raw_ln in txt.splitlines():
         if not raw_ln.strip() or raw_ln.lstrip().startswith("#"):
             continue
@@ -6318,9 +6750,9 @@ def _parse_openapi_routes(root_res: Path, mat_set: set[str]) -> list[dict]:
                     _flush()
                     cur_path = cand_p
                     cur_method = None
-        elif indent == 4 and cur_path and stripped.endswith(":"):
-            cand = stripped[:-1].strip().lower()
-            if cand in ("get", "post", "put", "patch", "delete", "head", "options"):
+        elif indent == 4 and cur_path and ":" in stripped:
+            cand = stripped.split(":", 1)[0].strip().strip("\"'").lower()
+            if cand in HTTP_METHODS_LOWER:
                 cur_method = cand.upper()
                 cur_methods[cur_method] = {"op_id": "", "public": False}
             else:
@@ -6338,11 +6770,15 @@ def _extract_go_openapi_routes(
     root_res: Path,
     mat_set: set[str],
     stacks: list[str],
+    *, openapi_paths: dict | None = None,
 ) -> tuple[list[dict], dict[str, set[str]]]:
     """Extract Go Chi HTTP routes + merge with OpenAPI spec; returns (route_items, handler_file_to_routes)."""
     if "go" not in stacks and "openapi-postgres" not in stacks:
         return [], {}
     oa_routes = _parse_openapi_routes(root_res, mat_set)
+    if openapi_paths is not None:
+        # Go can implement more methods than are declared in the client contract.
+        openapi_paths.update({r["route"]: r["methods"] for r in oa_routes})
     go_http_files = sorted(
         f for f in mat_set
         if f.endswith(".go") and not f.endswith("_test.go") and not _match_cleanroom(f)
@@ -7688,7 +8124,7 @@ def _code_file_node(
     rel: str, cg: dict, all_files_set: set[str], manifest_routes: list[dict], has_manifest_always: bool,
 ) -> dict:
     node = {"kind": _classify_file_kind(rel)}
-    for field in ("lang", "imports", "type_imports", "external_pkg_imports", "exports"):
+    for field in ("lang", "imports", "type_imports", "external_pkg_imports", "external_pkg_symbols", "exports"):
         if rel in cg[field]:
             node[field] = cg[field][rel]
     # Merge nearest-ancestor module CLAUDE.md/AGENTS.md + context-manifest docs (incl. "always")
@@ -7826,8 +8262,10 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
                 errors.append(f"sql-rpc-map error: {exc}")
 
     # Merge Go + OpenAPI routes whenever repo has Go/OpenAPI surface (even in hybrid Go+Next.js monorepos)
+    openapi_paths = {}
     if "go" in stacks or "openapi-postgres" in stacks:
-        go_routes, _go_hmap = _extract_go_openapi_routes(root_res, set(materialized_files), stacks)
+        go_routes, _go_hmap = _extract_go_openapi_routes(root_res, set(materialized_files), stacks,
+                                                         openapi_paths=openapi_paths)
         if go_routes:
             existing_rpaths = {r.get("route") for r in routes_items}
             routes_items.extend(gr for gr in go_routes if gr.get("route") not in existing_rpaths)
@@ -7958,6 +8396,9 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
         "schema_version": GRAPH_SCHEMA_VERSION,
         "tool_version": VERSION,
         "repo": repo_name_override or _repo_name(root_res, info),
+        **cg["package_contract"],
+        **({"openapi_paths": openapi_paths, "client_route_calls": cg["client_route_calls"]}
+           if cg["client_route_calls"] is not None else {}),
         **({"git_head": head_sha_cur} if head_sha_cur else {}),
         "stacks": stacks,
         "used_git_ls_files": used_git,
@@ -8061,7 +8502,7 @@ def _invalidates_graph(path: str) -> bool:
         _match_cleanroom(path) or _validate_rel_spec(path) != path
         or name in INCREMENTAL_INVALIDATOR_BASENAMES or path in INCREMENTAL_INVALIDATOR_EXACT
         or path.startswith((*DISCOVERY_ROOTS, "api/openapi/"))
-        or fnmatch.fnmatchcase(name, "tsconfig*.json") or path.lower().endswith((".sql", ".d.ts"))
+        or fnmatch.fnmatchcase(name, "tsconfig*.json") or path.lower().endswith((".sql", *TS_DECLARATION_EXTS))
         or _is_generated_type_file(path)
         or SQLITE_SCHEMA_RE.match(path)
         or (path.endswith(".go") and not path.endswith("_test.go") and ("httpapi/" in path or name in ("router.go", "routes.go")))
@@ -8153,6 +8594,10 @@ def _overlay_reparse_set(
     facts = graph["analysis"]
     delta = added | modified | deleted
     if not (added | modified) <= files:
+        return None
+    # A provider edit can change both the public export set and the origins
+    # of aliases. A partial source batch cannot reconstruct these globally.
+    if graph.get("package_name") and any(p.endswith(ROUTE_CODE_EXTS) for p in delta):
         return None
     if any(row.get("file") in delta for row in graph["nodes"]["sql_tables"].values()):
         return None
@@ -8576,7 +9021,7 @@ def _apply_incremental_overlay(
                 stats["ts_parser"] = cg["ts_parser"]
             if cg["ts_parser"] != stats["ts_parser"]:
                 return False
-        if deleted and not any(f.endswith((*ROUTE_CODE_EXTS, ".astro")) and not f.endswith(".d.ts") for f in files):
+        if deleted and not any(f.endswith((*ROUTE_CODE_EXTS, ".astro")) and not f.endswith(TS_DECLARATION_EXTS) for f in files):
             stats["ts_parser"] = "none"
         touched = reparse | deleted
         directives = set(cg["use_server"])
@@ -8605,6 +9050,9 @@ def _apply_incremental_overlay(
                 facts[key].pop(path, None)
             facts[key].update(fresh[key])
         affected = _patch_code_nodes(graph, cg, files, touched)
+        if cg["client_route_calls"] is not None:
+            calls = [row for row in graph.get("client_route_calls", []) if row["file"] not in touched]
+            graph["client_route_calls"] = sorted(calls + cg["client_route_calls"], key=_client_call_key)
         if not _patch_sql(graph, root, files, cg, touched, refreshed, old_edges, old_symbols):
             return False
         if clients_changed or refreshed:
@@ -9052,6 +9500,7 @@ _load_section("_00_source")
 _INVARIANT_RULES = frozenset({
     "rls_disabled_exposed_table", "permissive_rls_write", "secdef_missing_search_path",
     "secdef_public_execute", "route_unguarded_method", "route_unclassified_auth",
+    "vault_core_symbol_drift", "openapi_client_route_drift",
 })
 _PUBLIC_ROLES = frozenset({"public", "anon", "authenticated"})
 _TENANT_COLUMNS = frozenset({"facility_id", "tenant_id", "workspace_id"})
@@ -9178,6 +9627,124 @@ def _security_findings(graph: dict, impact: dict | None, routes):
             yield _rule_finding("route_unclassified_auth", target, route, "Route auth is unclassified.", severity="warn")
 
 
+def _package_imports(graph: dict, package: str, paths: set[str] | None = None):
+    files = graph["nodes"].get("files", {})
+    for rel in sorted(files if paths is None else paths):
+        if _match_cleanroom(rel):
+            _refuse("consumer path matched clean-room token")
+        symbols = files.get(rel, {}).get("external_pkg_symbols", {})
+        for spec, names in sorted(symbols.items()):
+            if spec != package and not spec.startswith(package + "/"):
+                continue
+            if _match_cleanroom(spec):
+                _refuse("package specifier matched clean-room token")
+            subpath = "." + spec[len(package):]
+            for name in sorted(set(names)):
+                yield rel, subpath, name
+
+
+def _vault_core_findings(graph: dict, args, paths, checks: dict):
+    package = "@kj/vault-core"
+    imports = list(_package_imports(graph, package, paths))
+    if not imports:
+        return
+    local = getattr(args, "provider_root", None)
+    if local:
+        root = Path(local)
+        info = check_cleanroom(root, local)
+        provider, _ = build_repo_graph(root.resolve(), no_cache=True, info=info)
+        if provider.get("package_name") != package:
+            _invariant_input_error(f"--provider-root must provide {package}")
+        source = "provider-root"
+    else:
+        _load_section("_70_fleet")
+        topology = getattr(args, "topology_data", {})
+        repo = topology.get("providers", {}).get(package, "vault-core")
+        cached = _load_all_hydrated_graphs(only_repo=repo)
+        provider = cached.get(repo, ("", {}))[1]
+        source = "ci-cache"
+    summary = checks["vault_core"] = {
+        "source": source, "imports": len(imports), "checked": 0, "unchecked": 0,
+        "provider_head": provider.get("git_head"),
+    }
+    public = provider.get("package_exports")
+    if (not isinstance(public, dict) or provider.get("incomplete")
+            or provider.get("package_name", package) != package):
+        summary["unchecked"] = len(imports)
+        summary["status"] = "provider_unavailable"
+        return
+    for file, subpath, symbol in imports:
+        if subpath in public and not isinstance(public[subpath], list):
+            summary["unchecked"] += 1
+            continue
+        summary["checked"] += 1
+        if subpath in public and (symbol == "*" or symbol in public[subpath]):
+            continue
+        spec = package + subpath[1:]
+        reason = "subpath_not_exported" if subpath not in public else "symbol_not_exported"
+        yield _rule_finding("vault_core_symbol_drift", f"{file}:{spec}#{symbol}", {"file": file},
+                            "The provider does not export this import.", subpath=subpath, symbol=symbol, reason=reason)
+    summary["status"] = "partial" if summary["unchecked"] else "checked"
+
+
+def _impacted_consumers(graph: dict, paths: set[str]) -> tuple[bool, list[dict]]:
+    """An entrypoint affects its subpath. A re-export source affects only the names it provides."""
+    package = graph.get("package_name")
+    if not package:
+        return False, []
+    all_paths = "package.json" in paths
+    affected = {}
+    for subpath, origins in graph.get("package_export_sources", {}).items():
+        changed = paths.intersection(origins)
+        if changed:
+            affected[subpath] = {name for f in changed for name in origins[f]}
+    if not all_paths and not affected:
+        return False, []
+    _load_section("_70_fleet")
+    consumers = []
+    for repo, (_, consumer) in sorted(_load_all_hydrated_graphs().items()):
+        if repo == graph["repo"]:
+            continue
+        for file, subpath, symbol in _package_imports(consumer, package):
+            names = affected.get(subpath)
+            if all_paths or (names is not None and (symbol == "*" or "*" in names or symbol in names)):
+                consumers.append({"repo": repo, "file": file, "subpath": subpath, "symbol": symbol})
+    return True, consumers
+
+
+def _openapi_findings(graph: dict, paths, checks: dict):
+    if "client_route_calls" not in graph:
+        return
+    declared = graph.get("openapi_paths", {})
+    calls = graph["client_route_calls"]
+    if paths is not None and not any(Path(p).name in {"openapi.yaml", "openapi.yml", "openapi.json"} for p in paths):
+        calls = [row for row in calls if row["file"] in paths]
+    checks["openapi"] = {
+        "paths": len(declared), "calls": len(calls), "known_methods": sum(bool(c["method"]) for c in calls),
+        "status": "checked" if declared else "no_declared_paths",
+    }
+    if not declared:
+        return
+    templates = []
+    for path, methods in declared.items():
+        if "{" in path:
+            parts = re.split(r"\{[^/{}]+\}", path.rstrip("/"))
+            pattern = re.compile("[^/]+".join(map(re.escape, parts)))
+            templates.append((sum(map(len, parts)), pattern, methods))
+    templates.sort(key=lambda item: -item[0])
+    for call in calls:
+        path, method = call["path"], call["method"]
+        methods = declared.get(path)
+        if methods is None:
+            methods = next((verbs for _, pattern, verbs in templates if pattern.fullmatch(path)), None)
+        if methods is not None and (not method or method in methods):
+            continue
+        reason = "path_not_in_openapi" if methods is None else "method_not_in_openapi"
+        target = f"{method or 'ANY'} {path.replace('*', '{param}')}"
+        yield _rule_finding("openapi_client_route_drift", target, call, reason, reason=reason,
+                            path=path, method=method, declared_methods=methods or [])
+
+
 def _review_tokens(path: str) -> set[str]:
     # Split words at separators and camel-case boundaries. Never match arbitrary substrings.
     parts = re.findall(r"[a-z0-9]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", path).lower())
@@ -9192,6 +9759,8 @@ def _review_tier(graph: dict, impact: dict, routes, errors: list[dict], binary: 
     )}
     labels, reasons, full = set(), set(), set()
     if paths:
+        if "cross_repo_contract" in impact["risk_flags"]:
+            full.add("cross_repo_contract")
         if any(p.lower().endswith(".sql") for p in paths):
             full.add("migration_change")
             labels.add("migration")
@@ -9213,7 +9782,8 @@ def _review_tier(graph: dict, impact: dict, routes, errors: list[dict], binary: 
                 full.add("release_or_killswitch")
             if tokens & {"secrets", "secret", "secrets_contract", "secret_contract"} or p.endswith(".env.example"):
                 full.add("secrets_contract")
-            if tokens & {"cross_repo", "crossrepo", "fleet_topology"}:
+            if (tokens & {"cross_repo", "crossrepo", "fleet_topology"} or _openapi_file(p)
+                    or graph["nodes"]["files"].get(p, {}).get("external_pkg_symbols")):
                 full.add("cross_repo_contract")
         surfaces = paths | {r["route"] for r in routes if r.get("route")}
         for name in surfaces:
@@ -9261,7 +9831,13 @@ def _invariant_report(graph: dict, root: Path | None, args, impact: dict | None 
     allowed = _read_invariant_allowlist(root, getattr(args, "allowlist", None))
     if routes is None:
         routes = graph["nodes"]["routes"] if impact is None else impact["impacted_routes"]
-    rows = _security_findings(graph, impact, routes)
+    rows = list(_security_findings(graph, impact, routes))
+    paths = None if impact is None else {row["file"] for row in impact["changed_files"]}
+    checks = {}
+    if "vault_core_symbol_drift" in selected or impact is not None:
+        rows.extend(_vault_core_findings(graph, args, paths, checks))
+    if "openapi_client_route_drift" in selected or impact is not None:
+        rows.extend(_openapi_findings(graph, paths, checks))
     findings, suppressed, errors = [], [], []
     for row in sorted(rows, key=lambda r: (r["rule"], r["target"], r["file"], r["line"])):
         reason = allowed.get((row["rule"], row["target"]))
@@ -9276,8 +9852,13 @@ def _invariant_report(graph: dict, root: Path | None, args, impact: dict | None 
     result = {
         "repo": graph["repo"], "tool_version": VERSION, "incomplete": bool(graph.get("incomplete")),
         "ok": n == 0, "errors": n, "warnings": len(findings) - n, "findings": findings, "suppressed": suppressed,
+        "contract_checks": checks,
     }
     if impact is not None:
+        touched, consumers = _impacted_consumers(graph, paths)
+        if touched:
+            impact["risk_flags"] = sorted(set(impact["risk_flags"]) | {"cross_repo_contract"})
+            result["impacted_package_consumers"] = consumers
         # Presentation filters never demote a review required by a different rule.
         result.update(_review_tier(graph, impact, routes, errors, getattr(args, "binary_tier", False)))
     return result
@@ -10352,6 +10933,8 @@ def _query_diff_impact(
         _load_section("_65_invariants")
         report = _invariant_report(graph, root_res, review_args, result, all_impacted_routes)
         result["invariant_errors"] = report["errors"]
+        if "impacted_package_consumers" in report:
+            result["impacted_package_consumers"] = report["impacted_package_consumers"]
         for field in ("review_tier", "requires_two_family", "min_non_author_families", "protected_labels",
                       "standing_policy_refs", "review_reasons"):
             result[field] = report[field]
@@ -10396,6 +10979,10 @@ def _render_diff_impact_markdown(res: dict) -> str:
         extra = f" (+{len(hops) - 5} more)" if len(hops) > 5 else ""
         return " · via_rpc " + ", ".join(f"`{hop}`" for hop in hops[:5]) + extra
 
+    if res.get("impacted_package_consumers"):
+        lines.extend(["", "**Affected package imports (up to 20)**"])
+        for row in res["impacted_package_consumers"][:20]:
+            lines.append(f"- `{row['repo']}/{row['file']}` · `{row['subpath']}` · `{row['symbol']}`")
     if routes:
         lines.append("")
         lines.append("**Touched API Routes (up to 15):**")
@@ -11476,11 +12063,11 @@ def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 
         if not isinstance(parsed, dict):
             return None, f"{label} must be a JSON object"
         return parsed, None
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         return None, f"{label} read/parse error: {exc}"
 
 
-def _load_all_hydrated_graphs() -> dict[str, tuple[str, dict]]:
+def _load_all_hydrated_graphs(*, only_repo: str | None = None) -> dict[str, tuple[str, dict]]:
     """Load newest hydrated graph per non-cleanroom repo from CI cache (aligned with tool_version & TTL)."""
     cdir = _ci_cache_dir()
     dfd = _open_verified_private_dir_safe(cdir, create=False)
@@ -11491,6 +12078,8 @@ def _load_all_hydrated_graphs() -> dict[str, tuple[str, dict]]:
     try:
         for name in sorted(os.listdir(dfd)):
             if not CI_CACHE_FILE_RE.fullmatch(name):
+                continue
+            if only_repo and name.rsplit("-", 1)[0] != only_repo:
                 continue
             if _match_cleanroom(name):
                 continue
@@ -12799,6 +13388,16 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             args.topology_data, err = _safe_read_external_json(Path(args.topology), "topology")
             if err:
                 ap.error(err)
+            providers = args.topology_data.get("providers", {})
+            if not isinstance(providers, dict):
+                ap.error("topology providers must be an object")
+            for package, repo in providers.items():
+                if _match_cleanroom(package) or (isinstance(repo, str) and _match_cleanroom(repo)):
+                    _refuse("topology provider matched clean-room token")
+            if "@kj/vault-core" in providers:
+                repo = providers["@kj/vault-core"]
+                if not isinstance(repo, str) or not _safe_repo_token(repo):
+                    ap.error("invalid vault-core provider in topology")
     if getattr(args, "files_from", None) not in (None, "-"):
         _check_path_cleanroom(args.files_from, "files_from")
     if cmd == "diff-impact" and getattr(args, "step_summary", None) is not None:

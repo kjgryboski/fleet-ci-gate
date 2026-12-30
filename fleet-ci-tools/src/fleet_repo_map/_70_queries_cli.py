@@ -1069,6 +1069,8 @@ def _query_diff_impact(
         _load_section("_65_invariants")
         report = _invariant_report(graph, root_res, review_args, result, all_impacted_routes)
         result["invariant_errors"] = report["errors"]
+        if "impacted_package_consumers" in report:
+            result["impacted_package_consumers"] = report["impacted_package_consumers"]
         for field in ("review_tier", "requires_two_family", "min_non_author_families", "protected_labels",
                       "standing_policy_refs", "review_reasons"):
             result[field] = report[field]
@@ -1113,6 +1115,10 @@ def _render_diff_impact_markdown(res: dict) -> str:
         extra = f" (+{len(hops) - 5} more)" if len(hops) > 5 else ""
         return " · via_rpc " + ", ".join(f"`{hop}`" for hop in hops[:5]) + extra
 
+    if res.get("impacted_package_consumers"):
+        lines.extend(["", "**Affected package imports (up to 20)**"])
+        for row in res["impacted_package_consumers"][:20]:
+            lines.append(f"- `{row['repo']}/{row['file']}` · `{row['subpath']}` · `{row['symbol']}`")
     if routes:
         lines.append("")
         lines.append("**Touched API Routes (up to 15):**")
@@ -2197,11 +2203,11 @@ def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 
         if not isinstance(parsed, dict):
             return None, f"{label} must be a JSON object"
         return parsed, None
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         return None, f"{label} read/parse error: {exc}"
 
 
-def _load_all_hydrated_graphs() -> dict[str, tuple[str, dict]]:
+def _load_all_hydrated_graphs(*, only_repo: str | None = None) -> dict[str, tuple[str, dict]]:
     """Load newest hydrated graph per non-cleanroom repo from CI cache (aligned with tool_version & TTL)."""
     cdir = _ci_cache_dir()
     dfd = _open_verified_private_dir_safe(cdir, create=False)
@@ -2212,6 +2218,8 @@ def _load_all_hydrated_graphs() -> dict[str, tuple[str, dict]]:
     try:
         for name in sorted(os.listdir(dfd)):
             if not CI_CACHE_FILE_RE.fullmatch(name):
+                continue
+            if only_repo and name.rsplit("-", 1)[0] != only_repo:
                 continue
             if _match_cleanroom(name):
                 continue
@@ -3521,6 +3529,16 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             args.topology_data, err = _safe_read_external_json(Path(args.topology), "topology")
             if err:
                 ap.error(err)
+            providers = args.topology_data.get("providers", {})
+            if not isinstance(providers, dict):
+                ap.error("topology providers must be an object")
+            for package, repo in providers.items():
+                if _match_cleanroom(package) or (isinstance(repo, str) and _match_cleanroom(repo)):
+                    _refuse("topology provider matched clean-room token")
+            if "@kj/vault-core" in providers:
+                repo = providers["@kj/vault-core"]
+                if not isinstance(repo, str) or not _safe_repo_token(repo):
+                    ap.error("invalid vault-core provider in topology")
     if getattr(args, "files_from", None) not in (None, "-"):
         _check_path_cleanroom(args.files_from, "files_from")
     if cmd == "diff-impact" and getattr(args, "step_summary", None) is not None:

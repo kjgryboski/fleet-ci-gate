@@ -153,3 +153,239 @@ class InvariantCommands(Fixture):
         self.git("init", "-q")
         self.git("remote", "add", "origin", "https://example.org/lcui.git")
         self.assertIn("refused", self.cli("invariants", rc=2).stderr)
+
+
+class ContractCommands(Fixture):
+    def provider(self):
+        root = self.work / "vault-core"
+        self.write("package.json", json.dumps({
+            "name": "@kj/vault-core", "exports": {
+                ".": "./src/index.ts",
+                "./markdown": {"import": {"types": "./dist/markdown.d.ts", "default": "./dist/markdown.js"}},
+                "./web-push/node": "./dist/web-push-node.js",
+            },
+        }), root)
+        self.write("src/index.ts", """
+            export * from './child.js';
+            export { other as alias } from './other';
+            export type { Flag } from './flags';
+            export default 10;
+        """, root)
+        self.write("src/child.ts", "export const use = 0; export default 5; export * from './inner';", root)
+        self.write("src/flags.ts", "export type Flag = boolean;", root)
+        self.write("src/other.ts", "export const other = 1, hidden = 2;", root)
+        self.write("src/inner.ts", "export const inside = 1;", root)
+        self.write("src/web-push-node.ts", "export const push = 2;", root)
+        self.write("src/markdown.ts", "\n".join(f"export const m{i} = 1;" for i in range(520)), root)
+        self.write("src/unused.ts", "\n".join(f"export const n{i} = 1;" for i in range(520)), root)
+        return root
+
+    def cache_graph(self, graph):
+        cache = self.work / "state/ci-cache"
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sha = graph.get("git_head", "a" * 40)
+        file = cache / f"{graph['repo']}-{sha[:12]}.json.gz"
+        file.write_bytes(gzip.compress(json.dumps({**graph, "git_head": sha}).encode()))
+        file.chmod(0o600)
+
+    def test_direct_and_offline_provider_with_imports_and_reexports(self):
+        provider = self.provider()
+        graph = self.report(cmd="graph", root=provider)
+        self.assertEqual(graph["package_exports"]["."], ["Flag", "alias", "default", "use"])
+        self.assertEqual(graph["package_exports"]["./web-push/node"], ["push"])
+        self.assertEqual(len(graph["package_exports"]["./markdown"]), 520)
+        self.assertEqual(len(graph["nodes"]["files"]["src/unused.ts"]["exports"]), 512)
+        self.write("src/code.ts", """
+            import named, { type Flag, alias as a, use } from '@kj/vault-core';
+            export { m519 as last } from '@kj/vault-core/markdown';
+            import * as ns from '@kj/vault-core/web-push/node';
+            import { x } from '@other/pkg';
+            import { none } from '@kjgryboski/vault-core';
+            export type { Flag as OK } from '@kj/vault-core';
+        """)
+        self.write("src/nothing.ts", "import { x } from 'third-party';")
+        consumer = self.report(cmd="graph")
+        self.assertNotIn("package_exports", consumer)
+        self.assertNotIn("external_pkg_symbols", consumer["nodes"]["files"]["src/nothing.ts"])
+        self.assertEqual(consumer["nodes"]["files"]["src/code.ts"]["external_pkg_symbols"], {
+            "@kj/vault-core": ["Flag", "alias", "default", "use"],
+            "@kj/vault-core/markdown": ["m519"],
+            "@kj/vault-core/web-push/node": ["*"],
+        })
+        self.assertEqual(self.report()["contract_checks"]["vault_core"]["unchecked"], 6)
+        direct = self.report("--provider-root", provider)
+        self.cache_graph(graph)
+        offline = self.report()
+        for result in (offline, direct):
+            self.assertEqual(result["errors"], 0)
+            self.assertEqual(result["contract_checks"]["vault_core"]["checked"], 6)
+        self.assertEqual(offline["contract_checks"]["vault_core"]["source"], "ci-cache")
+        self.write("src/code.ts", """
+            import { m520 as missing } from '@kj/vault-core/markdown';
+            export * from '@kj/vault-core/removed';
+        """)
+        result = self.report("--strict-exit", rc=1)
+        self.assertEqual({f["reason"] for f in result["findings"]}, {"symbol_not_exported", "subpath_not_exported"})
+        self.assertEqual(self.diff("src/code.ts")["review_tier"], "protected_two_family")
+
+    def test_type_contracts_in_declarations_and_module_variants(self):
+        provider = self.provider()
+        self.write("src/types.d.mts", "export {type Flag as FlagType} from '@kj/vault-core';")
+        self.write("src/types.d.cts", "export type T = import('@kj/vault-core').Flag;")
+        self.write("src/types.d.ts", "export type T = typeof import('@kj/vault-core/web-push/node');")
+        self.write("src/main.mts", "import { m519 } from '@kj/vault-core/markdown';")
+        self.write("src/main.cts", "export { push } from '@kj/vault-core/web-push/node';")
+        files = self.report(cmd="graph")["nodes"]["files"]
+        for ext in ("ts", "mts", "cts"):
+            node = files["src/types.d." + ext]
+            self.assertFalse(node.get("imports"))
+            self.assertEqual(list(node["external_pkg_symbols"].values()), [["*" if ext == "ts" else "Flag"]])
+        report = self.report("--provider-root", provider, "--strict-exit")
+        self.assertEqual(report["contract_checks"]["vault_core"]["checked"], 5)
+
+    def test_offline_provider_alias_and_cleanroom_validation(self):
+        provider = self.provider()
+        self.cache_graph({**self.report(cmd="graph", root=provider), "repo": "shared"})
+        topo = self.write("topology.json", '{"providers":{"@kj/vault-core":"shared"}}')
+        self.write("client.ts", "import { m519 } from '@kj/vault-core/markdown';")
+        self.assertEqual(self.report("--topology", topo)["contract_checks"]["vault_core"]["checked"], 1)
+        for token in ("ledgercheck", "lcui", "fliff-kalshi-tracker"):
+            self.write("topology.json", json.dumps({"providers": {"@kj/vault-core": token}}))
+            for cmd in ("invariants", "diff-impact"):
+                result = self.cli(cmd, "--topology", topo, "--files", "README.md", rc=2)
+                self.assertIn("refused", result.stderr)
+        subprocess.run(["git", "init", "-q", provider], check=True, env=self.env)
+        subprocess.run(["git", "-C", provider, "remote", "add", "origin", "https://example.org/lcui.git"],
+                       check=True, env=self.env)
+        self.assertIn("refused", self.cli("invariants", "--provider-root", provider, rc=2).stderr)
+
+    def test_impact_is_exact_by_subpath_and_reexport_source(self):
+        provider = self.provider()
+        self.write("src/cl.ts", """
+            import { use, alias, Flag } from '@kj/vault-core';
+            import { m13 } from '@kj/vault-core/markdown';
+        """)
+        self.cache_graph(self.report(cmd="graph"))
+        for path, name, sub in [
+            ("src/child.ts", "use", "."), ("src/other.ts", "alias", "."),
+            ("src/flags.ts", "Flag", "."), ("src/markdown.ts", "m13", "./markdown"),
+        ]:
+            result = self.diff(path, root=provider)
+            self.assertEqual(result["review_tier"], "protected_two_family")
+            self.assertIn("cross_repo_contract", result["review_reasons"])
+            self.assertEqual(result["impacted_package_consumers"], [
+                {"repo": "vaultdash", "file": "src/cl.ts", "subpath": sub, "symbol": name},
+            ])
+        self.assertEqual(self.diff("src/unused.ts", root=provider)["review_tier"], "standard")
+
+    def test_call_methods_same_file_helpers_and_query_suffixes(self):
+        self.write("api/openapi/openapi.yaml", """
+openapi: 3.0.0
+paths:
+  /v1/facilities/{id}/orders:
+    get: {}
+    post: {}
+  /v1/facilities/{id}/orders/{orderID}:
+    patch:
+      responses: {}
+  /healthz:
+    get: {}
+""")
+        self.write("src/client.ts", """function base(id: string, sub: string) {
+  return `/v1/facilities/${enc(id)}${sub}`;
+}
+client.GET(base(f, "/orders"));
+fetch(base(f, `/orders/${id}`), {method: 'patch'});
+client.POST("/v1/facilities/{facilityID}/orders");
+fetch("/healthz?probe=true");
+fetch("/v2/external");
+fetch("/v10/external");
+fetch("/healthz-archive");
+const prose = '/v1/not-a-call';
+""" + "\n".join("client.GET(`/v1/facilities/${enc(f)}/orders/@VAR`);".replace("/@VAR", "${" + word + "}")
+                       for word in ("qs", "query", "queryString", "search", "suffix", "params")))
+        self.write("src/never.test.ts", "client.POST('/v1/no');")
+        graph = self.report(cmd="graph")
+        rows = graph["client_route_calls"]
+        self.assertEqual(len(rows), 10, rows)
+        self.assertEqual(rows[0], {"method": "GET", "path": "/v1/facilities/*/orders", "file": "src/client.ts", "line": 4})
+        self.assertEqual(rows[1]["method"], "PATCH")
+        self.assertTrue(all(r["path"] == "/v1/facilities/*/orders" for r in rows[4:]))
+        self.assertEqual(self.report()["errors"], 0)
+        self.write("src/bad.ts", """
+            fetch("/v1/facilities/123/orders", {method:"PUT"});
+            client.GET("/v1/facilities/123/nope");
+        """)
+        result = self.report("--files", "src/bad.ts")
+        self.assertEqual(result["contract_checks"]["openapi"]["calls"], 2)
+        self.assertEqual({r["reason"] for r in result["findings"]}, {"path_not_in_openapi", "method_not_in_openapi"})
+        self.assertEqual(self.report("--files", "src/client.ts")["errors"], 0)
+        self.assertEqual(self.report("--files", "api/openapi/openapi.yaml")["errors"], 2)
+
+    def test_standalone_contract_fallback_and_review(self):
+        import shutil
+        import sys
+        bindir = self.work / "python"
+        bindir.mkdir()
+        (bindir / "python3").symlink_to(sys.executable)
+        (bindir / "git").symlink_to(shutil.which("git"))
+        env = dict(self.env, PATH=str(bindir))
+        provider = self.provider()
+        spec = "api/openapi/openapi.yaml"
+        self.write(spec, "paths:\n  /v1/items/{id}/parts:\n    get: {}\n")
+        self.write("src/auth.ts", """
+            import { m519 as late } from '@kj/vault-core/markdown';
+            export type { Flag as Access } from '@kj/vault-core';
+            const itemPath = (id: string, sub: string) => `/v1/items/${enc(id)}${sub}`;
+            api.GET(itemPath(id, "/parts"));
+            fetch(`/v1/items/${id}/parts${qs}`, {method: 'GET'});
+        """)
+        graph = self.report(cmd="graph", env=env)
+        self.assertEqual(graph["stats"]["ts_parser"], "regex-fallback")
+        self.assertEqual([row["path"] for row in graph["client_route_calls"]], ["/v1/items/*/parts"] * 2)
+        data = self.report("--provider-root", provider, "--strict-exit", env=env)
+        self.assertEqual(data["contract_checks"]["vault_core"]["checked"], 2)
+        for path in (spec, "src/auth.ts"):
+            change = self.diff(path, env=env)
+            self.assertEqual(change["review_tier"], "protected_two_family")
+            self.assertIn("cross_repo_contract", change["review_reasons"])
+
+    def test_bound_paths_method_options_and_request_clients(self):
+        self.write("openapi.json", json.dumps({"paths": {
+            "/v1/items/{id}/one": {"get": {}}, "/v1/items/{id}/two": {"get": {}},
+            "/v1/items/{id}": {"delete": {}}, "/readyz": {"get": {}}, "/healthz": {"get": {}},
+        }}))
+        self.write("src/client.ts", """
+            const base = `/v1/items/${id}`;
+            const method = "DELETE";
+            fetch(base, {method});
+            fetch(new URL(ok ? '/readyz' : '/healthz', origin));
+            fetch(`${base}/one`);
+        """)
+        self.write("e2e/client.spec.mjs", """
+            for (const suffix of ["one", "two"]) {
+                const url = `${API_URL}/v1/items/${id}/${suffix}`;
+                await request.get(url);
+            }
+            function send(path) { return request.post('/v1/items/' + id + path); }
+            await page.route('/v1/fixture', () => {});
+        """)
+        rows = self.report(cmd="graph")["client_route_calls"]
+        self.assertEqual(len(rows), 6, rows)
+        self.assertEqual(sorted(row["method"] for row in rows), ["DELETE"] + ["GET"] * 5)
+        self.assertEqual(self.report("--strict-exit")["errors"], 0)
+
+    def test_openapi_and_consumer_incremental_edits(self):
+        self.git("init", "-q")
+        self.write("openapi.json", '{"paths":{"/v1/jobs":{"get":{}}}}')
+        self.write("src/client.ts", "import { use } from '@kj/vault-core'; fetch('/v1/jobs');")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.cache_graph(self.report(cmd="graph"))
+        self.write("src/client.ts", "import { other } from '@kj/vault-core'; fetch('/v1/jobs',{method:'POST'});")
+        for _ in range(2):
+            data = self.report("--live", cmd="graph", cache=True)
+            self.assertTrue(data["incremental_overlay"])
+            self.assertEqual(data["client_route_calls"][0]["method"], "POST")
+            self.assertEqual(data["nodes"]["files"]["src/client.ts"]["external_pkg_symbols"], {"@kj/vault-core": ["other"]})
+        self.assertEqual(self.report("--live", cache=True)["errors"], 1)

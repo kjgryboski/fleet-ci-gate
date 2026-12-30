@@ -621,10 +621,7 @@ def _norm_route_template(path: str) -> str:
 
 def _parse_openapi_routes(root_res: Path, mat_set: set[str]) -> list[dict]:
     """Parse OpenAPI 3.x YAML paths, methods, operationIds, tags, and security posture."""
-    oa_files = sorted(
-        f for f in mat_set
-        if f.endswith(("openapi.yaml", "openapi.yml")) and not _match_cleanroom(f)
-    )
+    oa_files = sorted(f for f in mat_set if _openapi_file(f))
     if not oa_files:
         return []
     txt, err = _safe_read_text_rel(root_res, oa_files[0], max_bytes=2 * 1024 * 1024)
@@ -669,6 +666,21 @@ def _parse_openapi_routes(root_res: Path, mat_set: set[str]) -> list[dict]:
         cur_path = None
         cur_methods = {}
 
+    if oa_files[0].endswith(".json") or txt.lstrip().startswith("{"):
+        try:
+            document = json.loads(txt)
+        except (ValueError, RecursionError):
+            return []
+        paths = document.get("paths") if isinstance(document, dict) else None
+        if isinstance(paths, dict):
+            for key, value in sorted(paths.items()):
+                if key.startswith("/") and isinstance(value, dict):
+                    cur_path = key
+                    cur_methods = {k.upper(): {"op_id": v.get("operationId"), "public": v.get("security") == []}
+                                   for k, v in value.items() if k in HTTP_METHODS_LOWER and isinstance(v, dict)}
+                    _flush()
+        return routes
+
     for raw_ln in txt.splitlines():
         if not raw_ln.strip() or raw_ln.lstrip().startswith("#"):
             continue
@@ -691,9 +703,9 @@ def _parse_openapi_routes(root_res: Path, mat_set: set[str]) -> list[dict]:
                     _flush()
                     cur_path = cand_p
                     cur_method = None
-        elif indent == 4 and cur_path and stripped.endswith(":"):
-            cand = stripped[:-1].strip().lower()
-            if cand in ("get", "post", "put", "patch", "delete", "head", "options"):
+        elif indent == 4 and cur_path and ":" in stripped:
+            cand = stripped.split(":", 1)[0].strip().strip("\"'").lower()
+            if cand in HTTP_METHODS_LOWER:
                 cur_method = cand.upper()
                 cur_methods[cur_method] = {"op_id": "", "public": False}
             else:
@@ -711,11 +723,15 @@ def _extract_go_openapi_routes(
     root_res: Path,
     mat_set: set[str],
     stacks: list[str],
+    *, openapi_paths: dict | None = None,
 ) -> tuple[list[dict], dict[str, set[str]]]:
     """Extract Go Chi HTTP routes + merge with OpenAPI spec; returns (route_items, handler_file_to_routes)."""
     if "go" not in stacks and "openapi-postgres" not in stacks:
         return [], {}
     oa_routes = _parse_openapi_routes(root_res, mat_set)
+    if openapi_paths is not None:
+        # Go can implement more methods than are declared in the client contract.
+        openapi_paths.update({r["route"]: r["methods"] for r in oa_routes})
     go_http_files = sorted(
         f for f in mat_set
         if f.endswith(".go") and not f.endswith("_test.go") and not _match_cleanroom(f)
@@ -2064,7 +2080,7 @@ def _code_file_node(
     rel: str, cg: dict, all_files_set: set[str], manifest_routes: list[dict], has_manifest_always: bool,
 ) -> dict:
     node = {"kind": _classify_file_kind(rel)}
-    for field in ("lang", "imports", "type_imports", "external_pkg_imports", "exports"):
+    for field in ("lang", "imports", "type_imports", "external_pkg_imports", "external_pkg_symbols", "exports"):
         if rel in cg[field]:
             node[field] = cg[field][rel]
     # Merge nearest-ancestor module CLAUDE.md/AGENTS.md + context-manifest docs (incl. "always")
@@ -2203,8 +2219,10 @@ def _build_cold_graph(
                 errors.append(f"sql-rpc-map error: {exc}")
 
     # Merge Go + OpenAPI routes whenever repo has Go/OpenAPI surface (even in hybrid Go+Next.js monorepos)
+    openapi_paths = {}
     if "go" in stacks or "openapi-postgres" in stacks:
-        go_routes, _go_hmap = _extract_go_openapi_routes(root_res, set(materialized_files), stacks)
+        go_routes, _go_hmap = _extract_go_openapi_routes(root_res, set(materialized_files), stacks,
+                                                         openapi_paths=openapi_paths)
         if go_routes:
             existing_rpaths = {r.get("route") for r in routes_items}
             routes_items.extend(gr for gr in go_routes if gr.get("route") not in existing_rpaths)
@@ -2335,6 +2353,9 @@ def _build_cold_graph(
         "schema_version": GRAPH_SCHEMA_VERSION,
         "tool_version": VERSION,
         "repo": repo_name_override or _repo_name(root_res, info),
+        **cg["package_contract"],
+        **({"openapi_paths": openapi_paths, "client_route_calls": cg["client_route_calls"]}
+           if cg["client_route_calls"] is not None else {}),
         **({"git_head": head_sha_cur} if head_sha_cur else {}),
         "stacks": stacks,
         "used_git_ls_files": used_git,

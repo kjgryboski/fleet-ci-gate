@@ -430,6 +430,11 @@ def _check_contained_path(
 
 
 # --- DEFER: _00_source ---
+def _openapi_file(rel: str) -> bool:
+    return (rel.rsplit("/", 1)[-1] in {"openapi.yaml", "openapi.yml", "openapi.json"}
+            and not _match_cleanroom(rel) and not _is_test_file(rel))
+
+
 def _is_test_file(rel: str) -> bool:
     low = rel.lower()
     if low.startswith(("e2e/", "test/", "tests/", "__tests__/", "benchmarks/", "evals/")):
