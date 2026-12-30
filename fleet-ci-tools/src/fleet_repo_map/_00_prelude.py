@@ -43,28 +43,24 @@ def _refuse(reason: str) -> None:
     raise SystemExit(2)
 
 
-def _guard_raw_roots(argv: list[str]) -> None:
-    """Reject explicit blocked roots before importing the rest of the CLI."""
-    for i, arg in enumerate(argv):
-        if arg == "--":
-            break
-        flag, sep, value = arg.partition("=")
-        if flag not in ("--root", "--provider-root", "--allowlist", "--topology", "--files-from"):
-            continue
-        if not sep and i + 1 < len(argv):
-            raw = argv[i + 1]
-        elif sep:
-            raw = value
-        else:
-            continue
-        hit = _match_cleanroom(raw)
-        if hit:
-            _refuse(f"raw_root matched {hit!r}")
+def _check_cleanroom_strings(value: object, label: str) -> None:
+    """Check decoded input, including object keys and strings nested in arrays."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if _match_cleanroom(item):
+                _refuse(f"{label} matched a clean-room token")
+        elif isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
 
 
 if __name__ == "__main__":
     # Resolved paths, environment and Git metadata are checked by check_cleanroom.
-    _guard_raw_roots(sys.argv[1:])
+    _check_cleanroom_strings(sys.argv[1:], "argument")
 
 
 import argparse

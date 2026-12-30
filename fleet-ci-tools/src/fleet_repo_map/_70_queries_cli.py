@@ -2189,6 +2189,7 @@ def _safe_read_external_bytes(path: Path, label: str, max_bytes: int | None = No
 
 # --- DEFER: _70_fleet ---
 import datetime
+import math
 
 _load_section("_00_source")
 _load_section("_20_json")
@@ -2200,6 +2201,7 @@ def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 
         return None, err
     try:
         parsed = json.loads(raw.decode("utf-8"))
+        _check_cleanroom_strings(parsed, label)
         if not isinstance(parsed, dict):
             return None, f"{label} must be a JSON object"
         return parsed, None
@@ -2585,12 +2587,83 @@ def _parse_iso_dt(val: str | None) -> datetime.datetime | None:
 def _safe_nonneg_int(val: object, field: str) -> int:
     if val is None:
         return 0
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if (isinstance(val, bool) or not isinstance(val, (int, float))
+            or isinstance(val, float) and not math.isfinite(val)):
         raise ValueError(f"invalid numeric telemetry count for {field}: {val!r}")
     iv = int(val)
     if iv < 0 or iv != val:
         raise ValueError(f"telemetry count for {field} must be a non-negative integer: {val!r}")
     return iv
+
+
+def _runtime_windows(tel: dict, graph: dict, min_window_days: int) -> dict:
+    """Keep database counter history separate from the coverage of HTTP buckets."""
+    snapshot = tel.get("window_mode") == "snapshot_diff" or "window_start" in tel
+    mode = "snapshot_diff" if snapshot else tel.get("window_mode") or "stats_reset"
+    complete = not graph.get("incomplete") and not graph.get("sparse")
+    reset = _parse_iso_dt(tel.get("stats_reset"))
+    collected = _parse_iso_dt(tel.get("collected_at"))
+    start = _parse_iso_dt(tel.get("window_start")) if snapshot else reset
+    days = None
+    sufficient = False
+    warnings = []
+    if mode != "http_only":
+        if start is None:
+            field = "window_start" if snapshot else "stats_reset"
+            warnings.append(f"{field} missing or invalid; refusing dead_candidate verdicts")
+        elif collected is None:
+            warnings.append("collected_at missing or invalid; refusing dead_candidate verdicts (no wall-clock fallback)")
+        else:
+            seconds = (collected - start).total_seconds()
+            days = round(seconds / 86400.0, 4)
+            if snapshot:
+                if seconds <= 0:
+                    warnings.append("collected_at must be after window_start")
+                if tel.get("stats_reset_stable") is not True:
+                    warnings.append("stats_reset_stable must be true")
+                if "snapshot_count" in tel:
+                    try:
+                        if _safe_nonneg_int(tel["snapshot_count"], "snapshot_count") < 2:
+                            warnings.append("snapshot_count must be at least 2")
+                    except ValueError as exc:
+                        warnings.append(str(exc))
+                if tel.get("stats_reset") is not None:
+                    if reset is None:
+                        warnings.append("invalid stats_reset")
+                    elif reset > start:
+                        warnings.append("stats_reset occurred after window_start")
+            if complete and seconds < min_window_days * 86400:
+                warnings.append(f"observation window ({round(seconds / 86400.0, 2)}d) < {min_window_days}d; refusing dead_candidate verdicts")
+            sufficient = complete and not warnings
+
+    if not complete:
+        warnings.append("static repo-graph is incomplete or sparse; refusing dead_candidate verdicts")
+    # Legacy telemetry measured all three sections over the same interval.
+    route_sufficient = sufficient
+    http_days = tel.get("http_window_days")
+    if "http_window_days" in tel or mode == "http_only":
+        if (isinstance(http_days, bool) or not isinstance(http_days, (int, float))
+                or http_days < 0 or isinstance(http_days, float) and not math.isfinite(http_days)):
+            warnings.append("http_window_days must be a non-negative finite number")
+            http_days = None
+            route_sufficient = False
+        else:
+            route_sufficient = complete and http_days >= min_window_days
+            if http_days < min_window_days:
+                warnings.append(f"HTTP observation window ({http_days}d) < {min_window_days}d")
+    return {
+        "window_mode": mode,
+        "window_start": tel.get("window_start"),
+        "stats_reset": tel.get("stats_reset"),
+        "stats_reset_stable": tel.get("stats_reset_stable"),
+        "collected_at": collected.isoformat() if collected else tel.get("collected_at"),
+        "window_days": days,
+        "min_window_days": min_window_days,
+        "window_sufficient": sufficient,
+        "http_window_days": http_days,
+        "route_window_sufficient": route_sufficient,
+        "warning": "; ".join(warnings) or None,
+    }
 
 
 def _compute_runtime_overlay(
@@ -2605,25 +2678,8 @@ def _compute_runtime_overlay(
     if terr or tel is None:
         return {"ok": False, "error": terr or "telemetry read failed"}
 
-    stats_reset_dt = _parse_iso_dt(tel.get("stats_reset"))
-    collected_dt = _parse_iso_dt(tel.get("collected_at"))
-    window_days: float | None = None
-    window_sufficient = False
-    warning: str | None = None
-    if stats_reset_dt is None:
-        warning = "stats_reset missing or invalid; refusing dead_candidate verdicts"
-    elif collected_dt is None:
-        warning = "collected_at missing or invalid; refusing dead_candidate verdicts (no wall-clock fallback)"
-    else:
-        delta_s = (collected_dt - stats_reset_dt).total_seconds()
-        window_days = round(delta_s / 86400.0, 4)
-        if graph.get("incomplete") or graph.get("sparse"):
-            warning = "static repo-graph is incomplete or sparse; refusing dead_candidate verdicts"
-        elif delta_s >= float(min_window_days) * 86400.0:
-            window_sufficient = True
-        else:
-            warning = f"observation window ({round(delta_s / 86400.0, 2)}d) < {min_window_days}d; refusing dead_candidate verdicts"
-
+    windows = _runtime_windows(tel, graph, min_window_days)
+    _check_cleanroom_strings(extra_safelist, "safelist")
     safelist_pats = list(DEFAULT_OVERLAY_SAFELIST) + [x.strip() for x in (extra_safelist or []) if x.strip()]
 
     def _is_safelisted(name: str, is_route: bool = False) -> bool:
@@ -2636,8 +2692,8 @@ def _compute_runtime_overlay(
         base = low.split(".")[-1]
         return any(fnmatch.fnmatch(base, pat.lower()) or fnmatch.fnmatch(low, pat.lower()) for pat in safelist_pats)
 
-    has_tables_obs = isinstance(tel.get("tables"), list)
-    has_rpcs_obs = isinstance(tel.get("rpcs"), list)
+    has_tables_obs = windows["window_mode"] != "http_only" and isinstance(tel.get("tables"), list)
+    has_rpcs_obs = windows["window_mode"] != "http_only" and isinstance(tel.get("rpcs"), list)
     has_routes_obs = isinstance(tel.get("routes"), list)
 
     rt_tables_qual: dict[str, int] = {}
@@ -2767,7 +2823,7 @@ def _compute_runtime_overlay(
                 safelisted_tables.append(tk)
             elif has_static:
                 static_only_tables.append(tk)
-            elif window_sufficient:
+            elif windows["window_sufficient"]:
                 dead_tables.append(tk)
 
     dead_rpcs: list[str] = []
@@ -2815,7 +2871,7 @@ def _compute_runtime_overlay(
                 safelisted_rpcs.append(rk)
             elif has_static:
                 static_only_rpcs.append(rk)
-            elif window_sufficient:
+            elif windows["window_sufficient"]:
                 dead_rpcs.append(rk)
 
     zero_hit_routes: list[str] = []
@@ -2829,18 +2885,13 @@ def _compute_runtime_overlay(
         if not has_routes_obs or rpath not in rt_routes:
             unobserved_routes.append(rpath)
             continue
-        if rt_routes[rpath] == 0 and window_sufficient and not _is_safelisted(rpath, is_route=True):
+        if rt_routes[rpath] == 0 and windows["route_window_sufficient"] and not _is_safelisted(rpath, is_route=True):
             zero_hit_routes.append(rpath)
 
     return {
         "ok": True,
         "repo": graph["repo"],
-        "stats_reset": tel.get("stats_reset"),
-        "collected_at": collected_dt.isoformat() if collected_dt else tel.get("collected_at"),
-        "window_days": window_days,
-        "min_window_days": min_window_days,
-        "window_sufficient": window_sufficient,
-        "warning": warning,
+        **windows,
         "observed_sections": {
             "tables": has_tables_obs,
             "rpcs": has_rpcs_obs,
@@ -3818,7 +3869,8 @@ def _run_graph_query(
             if not res.get("ok"):
                 print(f"fleet-repo-map overlay: ERROR {res.get('error')}", file=sys.stderr)
                 return 1
-            print(f"Runtime overlay `{res['repo']}` (window_days={res['window_days']}, sufficient={res['window_sufficient']})")
+            print(f"Runtime overlay `{res['repo']}` (mode={res['window_mode']}, window_days={res['window_days']}, "
+                  f"sufficient={res['window_sufficient']}, route_sufficient={res['route_window_sufficient']})")
             if res.get("warning"):
                 print(f"  WARNING: {res['warning']}")
             for k, v in sorted(res["counts"].items()):
@@ -3929,6 +3981,8 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if argv is not None:
+        _check_cleanroom_strings(raw_argv, "argument")
     sub_cmd, sub_rest = _split_subcommand_argv(raw_argv)
     if sub_cmd is not None:
         return _run_subcommand(sub_cmd, sub_rest)
