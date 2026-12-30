@@ -32,9 +32,9 @@ jobs:
         run: corepack enable && corepack prepare pnpm@12.30.1 --activate && pnpm --dir fleet-ci-tools install --frozen-lockfile --ignore-scripts
       - name: Run fleet-ci-tools Python analyzer unit tests
         run: python3 -m unittest discover -s fleet-ci-tools/tests -v
-      - name: Automated repository map check (observe)
+      - name: Automated repository map check (enforce)
         env:
-          FLEET_REPO_MAP_MODE: observe
+          FLEET_REPO_MAP_MODE: enforce
         shell: bash
         run: |
           rc=0
