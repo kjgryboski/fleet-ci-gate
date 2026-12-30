@@ -29,7 +29,7 @@ def _normalized_fleet_path(path: str, service: str) -> str | None:
     _check_cleanroom_strings((service, path), "fleet route")
     if not path.startswith("/") or path.startswith("//"):
         return None
-    path = re.split(r"[?#]", path, 1)[0].rstrip("/") or "/"
+    path = re.split(r"[?#]", path, maxsplit=1)[0].rstrip("/") or "/"
     mount = FLEET_SERVICE_REGISTRY.get(service, {}).get("mount_prefix")
     if mount and (path == mount or path.startswith(mount + "/")):
         path = path[len(mount):] or "/"
