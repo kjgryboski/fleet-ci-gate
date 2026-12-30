@@ -423,16 +423,17 @@ function collectClientCalls(sf, bare, rows, e2e) {
     if (member(expr.expression) === "request" && http.test(method.toUpperCase())) return method.toUpperCase();
     return null;
   }
-  function methodOf(node, scope) {
+  function methodOf(node, scope, urlIndex) {
     const name = member(node.expression);
     const verb = requestMethod(node);
     if (verb) return verb;
-    if (name !== "fetch") return null;
-    let options = bare(node.arguments[1]);
-    if (!options) return "GET";
+    // A request wrapper may take auth context before the URL. Only an
+    // explicit method in the following options supplies its HTTP verb.
+    let method = name === "fetch" ? "GET" : null;
+    let options = bare(node.arguments[urlIndex + 1]);
+    if (!options) return method;
     if (ts.isIdentifier(options)) options = bare(scope.get(options.text));
     if (!options || !ts.isObjectLiteralExpression(options)) return null;
-    let method = "GET";
     for (const prop of options.properties) {
       if (ts.isSpreadAssignment(prop) || (prop.name && ts.isComputedPropertyName(prop.name))) method = null;
       if (nameOf(prop.name) === "method") {
@@ -481,8 +482,10 @@ function collectClientCalls(sf, bare, rows, e2e) {
                  "log", "warn", "debug", "info", "error", "route", "expect", "assert", "test"].includes(name)
                  && node.expression.kind !== ts.SyntaxKind.ImportKeyword) {
         const seen = new Set();
-        for (const arg of typed ? [node.arguments[0]] : node.arguments) {
-          for (const path of candidates(arg, scope)) add(path, typed ? methodOf(node, scope) : null, node, seen);
+        for (let i = 0; i < (typed ? 1 : node.arguments.length); i++) {
+          for (const path of candidates(node.arguments[i], scope)) {
+            if (path) add(path, methodOf(node, scope, i), node, seen);
+          }
         }
       }
     }
@@ -531,7 +534,8 @@ for (const item of input.files) {
     if (defaultImport) names.add("default");
     if (bindings?.elements) {
       for (const el of bindings.elements) {
-        names.add((external && el.propertyName ? el.propertyName : el.name).text);
+        const symbol = external && el.propertyName ? el.propertyName : el.name;
+        names.add(el.dotDotDotToken || !symbol.text ? "*" : symbol.text);
       }
     } else if (!defaultImport || bindings) {
       names.add(!external && bindings?.name ? bindings.name.text : "*");
@@ -910,10 +914,16 @@ for (const item of input.files) {
   // Only the trusted TypeScript parser can certify tokens the graph does not
   // observe. Retain exact bytes for identifiers, strings, calls and delimiters.
   const projectionSpans = [];
+  const destructured = new WeakMap();
   const recordSpans = !rel.endsWith(".astro") && !sf.parseDiagnostics.length && /^[\x00-\x7f]*$/.test(src);
   const arithmeticLeaf = n => ts.isIdentifier(n) || ts.isNumericLiteral(n);
   function walkGlobal(node, parent, instances) {
     instances = factoryScope(node, instances);
+    if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer) {
+      let init = bare(node.initializer);
+      if (ts.isAwaitExpression(init)) init = bare(init.expression);
+      if (ts.isCallExpression(init)) destructured.set(init, node.name);
+    }
     if (ts.isImportTypeNode(node)) {
       const mod = node.argument.literal?.text;
       if (mod?.startsWith("@kj/")) {
@@ -953,7 +963,7 @@ for (const item of input.files) {
           pushU(specs, txt, 128);
           addImpSym(txt, "*");
           recordExt(txt);
-          recordContract(txt);
+          recordContract(txt, destructured.get(node));
         }
       }
       if (wantSyms && ts.isIdentifier(node.expression) && DB_BOOTSTRAP_CALLEES.has(node.expression.text)) {

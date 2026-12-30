@@ -205,6 +205,32 @@ class Replay(unittest.TestCase):
         self.assertFalse(b["revoked_public"])
         self.assertTrue(b["anon_execute"])
 
+    def test_empty_path_is_visible_and_excludes_unqualified_lineage(self):
+        sql = """
+            CREATE TABLE items (id int);
+            CREATE FUNCTION helper() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+            CREATE FUNCTION plain_fn() RETURNS int LANGUAGE sql AS $$ SELECT helper() FROM items $$;
+            CREATE FUNCTION strict_fn() RETURNS int LANGUAGE sql SET search_path=''
+                AS $$ SELECT helper() FROM items $$;
+            CREATE FUNCTION qualified_fn() RETURNS int LANGUAGE sql SET search_path=''
+                AS $$ SELECT public.helper() FROM public.items $$;
+        """
+        funcs = self.dump(sql)["functions"]
+        for name in ("plain_fn", "qualified_fn"):
+            fn = funcs[f"public.{name}()"]
+            self.assertEqual(fn["referenced_tables"], ["public.items"])
+            self.assertEqual(fn["referenced_rpcs"], ["public.helper()"])
+        strict = funcs["public.strict_fn()"]
+        self.assertEqual(strict["search_path"], "")
+        self.assertFalse(strict.get("referenced_tables") or strict.get("referenced_rpcs"))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "api/schema"
+            folder.mkdir(parents=True)
+            (folder / "01.sql").write_text(sql, encoding="utf-8")
+            for name in ("plain_fn", "strict_fn"):
+                out = subprocess.check_output([SQL, "rpc", name, "--root", tmp, "--no-cache"], text=True, timeout=15)
+                self.assertEqual("search_path=''" in out, name == "strict_fn")
+
     def test_defaults_are_prospective_and_schema_specific(self):
         funcs = self.dump("""
             CREATE FUNCTION old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN END $$;
@@ -225,3 +251,76 @@ class Replay(unittest.TestCase):
         self.assertFalse(funcs["private.f()"]["revoked_public"])
         self.assertTrue(funcs["private.g()"]["revoked_public"])
         self.assertTrue(funcs["private.g()"]["anon_execute"])
+
+
+
+class ReplayControls(unittest.TestCase):
+    """Pair the replay result with the actual policy decision in the standalone CLI."""
+    def check(self, sql, expected=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "api/schema"
+            folder.mkdir(parents=True)
+            (root / "api/go.mod").write_text("module fixture\n", encoding="utf-8")
+            (folder / "01.sql").write_text(sql, encoding="utf-8")
+            reports = []
+            for tool, cmd in ((SQL, "dump"), (SQL.with_name("fleet-repo-map"), "invariants")):
+                result = subprocess.run([tool, cmd, "--root", root, "--json", "--no-cache"],
+                                        text=True, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                data = json.loads(result.stdout)
+                self.assertFalse(data["incomplete"])
+                reports.append(data)
+            dump, report = reports
+            self.assertEqual(report["errors"], len(expected))
+            self.assertEqual([(r["rule"], r["target"]) for r in report["findings"]], list(expected))
+            return dump["tables"]
+
+    def test_M2_static_loop_omits_one_tenant_table(self):
+        sql = """
+            CREATE TABLE a (facility_id uuid NOT NULL);
+            CREATE TABLE b (workspace_id uuid NOT NULL);
+            DO $rls$ DECLARE names text[] := ARRAY['a','b'];
+            BEGIN
+                FOREACH v IN ARRAY names LOOP
+                    EXECUTE format('ALTER TABLE %1$I ENABLE ROW LEVEL SECURITY', v);
+                    EXECUTE format('ALTER TABLE %1$I FORCE ROW LEVEL SECURITY', v);
+                END LOOP;
+            END $rls$;
+        """
+        self.assertTrue(all(t["rls_forced"] and t["rls_enabled"] for t in self.check(sql).values()))
+        broken = self.check(sql.replace(",'b'", ""), [("rls_disabled_exposed_table", "public.b")])
+        self.assertTrue(broken["public.a"]["rls_enabled"])
+        self.assertFalse(broken["public.b"]["rls_enabled"])
+
+    def test_N1_guarded_loop_and_absent_table(self):
+        tables = self.check("""
+            CREATE TABLE a (tenant_id uuid NOT NULL);
+            CREATE TABLE b (workspace_id uuid NOT NULL);
+            DO $$ BEGIN
+              FOR t IN SELECT unnest(ARRAY['a','absent','b']) LOOP
+                IF to_regclass(format('public.%I', t)) IS NOT NULL THEN
+                  EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+                  EXECUTE format('CREATE POLICY %I ON %I ' || 'USING (current_user = %L)', 'own ' || t, t, 'bob');
+                END IF;
+              END LOOP;
+            END $$;
+        """)
+        self.assertEqual(set(tables), {"public.a", "public.b"})
+        for t in tables.values():
+            self.assertTrue(t["rls_enabled"])
+            self.assertFalse(t["rls_uncertain"])
+            self.assertEqual(t["policies"][0]["using"], "current_user = 'bob'")
+
+    def test_N3_global_tables_and_super_owner_only(self):
+        tables = self.check("""
+            CREATE TABLE global_jobs (workspace_id uuid);
+            CREATE TABLE accounts (id uuid, facility_id uuid DEFAULT NULL);
+            CREATE TABLE owner_only (facility_id uuid NOT NULL);
+            REVOKE ALL ON TABLE owner_only FROM PUBLIC, komplex_app;
+            GRANT SELECT, UPDATE ON owner_only TO komplex_super_owner;
+        """)
+        self.assertEqual(len(tables), 3)
+        self.assertTrue(tables["public.owner_only"]["revoked_public"])
+        self.assertEqual(tables["public.owner_only"]["granted_roles"], ["komplex_super_owner"])
+        self.assertFalse(any(row["rls_enabled"] for row in tables.values()))

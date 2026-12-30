@@ -243,6 +243,28 @@ class ContractCommands(Fixture):
         report = self.report("--provider-root", provider, "--strict-exit")
         self.assertEqual(report["contract_checks"]["vault_core"]["checked"], 5)
 
+    def test_resolvable_dynamic_bindings_and_wrapper_request_methods(self):
+        provider = self.provider()
+        self.write("openapi.yaml", "paths:\n  /v1/items:\n    patch: {}\n")
+        self.write("src/client.ts", """
+            const {m519: late} = await import("@kj/vault-core/markdown");
+            const {push} = require("@kj/vault-core/web-push/node");
+            requestJson(auth, "/v1/items", {method: "PATCH"});
+            requestJson(auth, "/v1/items");
+        """)
+        graph = self.report(cmd="graph")
+        self.assertEqual(graph["nodes"]["files"]["src/client.ts"]["external_pkg_symbols"], {
+            "@kj/vault-core/markdown": ["m519"], "@kj/vault-core/web-push/node": ["push"],
+        })
+        self.assertEqual([c["method"] for c in graph["client_route_calls"]], ["PATCH", None])
+        self.assertEqual(self.report("--strict-exit", "--provider-root", provider)["errors"], 0)
+        self.write("src/client.ts", """
+            const {typo: late} = await import("@kj/vault-core/markdown");
+            requestJson(auth, "/v1/items", {method: "PUT"});
+        """)
+        rows = self.report("--strict-exit", "--provider-root", provider, rc=1)["findings"]
+        self.assertEqual({r["reason"] for r in rows}, {"symbol_not_exported", "method_not_in_openapi"})
+
     def test_offline_provider_alias_and_cleanroom_validation(self):
         provider = self.provider()
         self.cache_graph({**self.report(cmd="graph", root=provider), "repo": "shared"})
@@ -389,3 +411,190 @@ const prose = '/v1/not-a-call';
             self.assertEqual(data["client_route_calls"][0]["method"], "POST")
             self.assertEqual(data["nodes"]["files"]["src/client.ts"]["external_pkg_symbols"], {"@kj/vault-core": ["other"]})
         self.assertEqual(self.report("--live", cache=True)["errors"], 1)
+
+
+
+class Mutants(Fixture):
+    """Every mutation has a clean baseline and exactly one expected error."""
+
+    def mutate(self, rel, before, after, rule, target, *args):
+        self.write(rel, before)
+        self.assertEqual(self.report("--strict-exit", *args)["findings"], [])
+        self.write(rel, after)
+        result = self.report("--strict-exit", *args, rc=1)
+        self.assertEqual(result["errors"], 1)
+        row, = result["findings"]
+        self.assertEqual((row["severity"], row["rule"], row["target"]), ("error", rule, target))
+        self.assertEqual(row["file"], rel)
+        return row
+
+    def test_M1_disabled_public_table(self):
+        self.write("package.json", '{"name":"bookclub","dependencies":{"next":"16"}}')
+        self.write("app/api/items/route.ts", "export const GET = () => db.auth.getUser();")
+        sql = """CREATE TABLE items (id uuid);
+                 REVOKE ALL ON TABLE items FROM PUBLIC;
+                 GRANT SELECT ON TABLE items TO authenticated;
+                 ALTER TABLE items ENABLE ROW LEVEL SECURITY;"""
+        self.mutate(MIG, sql, sql.replace("ENABLE", "DISABLE"), "rls_disabled_exposed_table", "public.items")
+
+    def test_M3_alter_write_check_to_tautology(self):
+        sql = """CREATE TABLE items (owner uuid);
+                 ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY edits ON items FOR UPDATE TO authenticated
+                     USING (owner = auth.uid()) WITH CHECK (owner = auth.uid());"""
+        self.mutate(MIG, sql, sql + "ALTER POLICY edits ON items WITH CHECK ((1 = 1));",
+                    "permissive_rls_write", "public.items.edits")
+
+    def test_M4_reset_empty_search_path(self):
+        sql = """CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER SET search_path = '' AS $$ SELECT 1 $$;
+                 REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC;"""
+        self.mutate(MIG, sql, sql + "ALTER FUNCTION f() RESET search_path;",
+                    "secdef_missing_search_path", "public.f()")
+
+    def test_M5_restore_public_execute_after_replace(self):
+        sql = """CREATE FUNCTION f(x float) RETURNS int LANGUAGE sql SECURITY DEFINER SET search_path = '' AS $$ SELECT 1 $$;
+                 REVOKE ALL ON FUNCTION f(double precision) FROM PUBLIC;
+                 CREATE OR REPLACE FUNCTION f(x double precision) RETURNS int LANGUAGE sql
+                     SECURITY DEFINER SET search_path = '' AS $$ SELECT 2 $$;"""
+        self.mutate(MIG, sql, sql + "GRANT EXECUTE ON FUNCTION f(float8) TO PUBLIC;",
+                    "secdef_public_execute", "public.f(double precision)")
+
+    def test_M6_remove_delete_method_guard(self):
+        code = """export async function GET() { return db.auth.getUser(); }
+                  export async function DELETE() { await db.auth.getClaims(); return remove(); }"""
+        rel = "app/api/profile/route.ts"
+        row = self.mutate(rel, code, code.replace("await db.auth.getClaims();", ""),
+                          "route_unguarded_method", "/api/profile")
+        self.assertEqual(row["methods"], ["DELETE"])
+        self.assertEqual(self.diff(rel)["review_tier"], "protected_two_family")
+
+    def provider(self):
+        root = self.work / "vault-core"
+        self.write("package.json", '{"name":"@kj/vault-core","exports":{"./parse":"./src/p.ts"}}', root)
+        self.write("src/p.ts", "export const parse = String;", root)
+        return root
+
+    def test_M7_missing_reexported_symbol(self):
+        code = "export {parse as read} from '@kj/vault-core/parse';"
+        row = self.mutate("src/lib.ts", code, code.replace("parse as", "parseOld as"), "vault_core_symbol_drift",
+                          "src/lib.ts:@kj/vault-core/parse#parseOld", "--provider-root", self.provider())
+        self.assertEqual(row["reason"], "symbol_not_exported")
+
+    def test_M8_missing_package_subpath(self):
+        code = "import { parse } from '@kj/vault-core/parse';"
+        row = self.mutate("src/lib.ts", code, code.replace("/parse", "/old"), "vault_core_symbol_drift",
+                          "src/lib.ts:@kj/vault-core/old#parse", "--provider-root", self.provider())
+        self.assertEqual(row["reason"], "subpath_not_exported")
+
+    def test_M9_client_path_typo(self):
+        self.write("api/openapi/openapi.yaml", "paths:\n  /v1/items/{id}:\n    get: {}\n")
+        code = "client.GET(`/v1/items/${id}${qs}`);"
+        row = self.mutate("src/client.ts", code, code.replace("items", "itmes"), "openapi_client_route_drift",
+                          "GET /v1/itmes/{param}")
+        self.assertEqual(row["reason"], "path_not_in_openapi")
+
+    def test_M10_fetch_method_drift(self):
+        self.write("api/openapi/openapi.yaml", "paths:\n  /v1/items:\n    post: {}\n")
+        code = 'fetch("/v1/items", {method:"POST"});'
+        row = self.mutate("src/client.ts", code, code.replace("POST", "PUT"), "openapi_client_route_drift",
+                          "PUT /v1/items")
+        self.assertEqual(row["reason"], "method_not_in_openapi")
+        self.assertEqual(row["declared_methods"], ["POST"])
+
+
+class NegativeControls(Fixture):
+    def clean(self, *args, warnings=0):
+        data = self.report("--strict-exit", *args)
+        self.assertEqual(data["errors"], 0, data["findings"])
+        self.assertEqual(data["warnings"], warnings)
+        self.assertFalse(data["suppressed"])
+        return data
+
+    def test_N2_temporary_dropped_phantom_uncertain_and_other_dialects(self):
+        self.write(MIG, """
+            CREATE TEMP TABLE t (id int);
+            CREATE TEMPORARY TABLE tmp AS SELECT 1;
+            CREATE TABLE pg_temp.a (id int);
+            CREATE TABLE a (id int);
+            CREATE TABLE b (id int);
+            DROP TABLE IF EXISTS a, b RESTRICT;
+            DROP POLICY IF EXISTS retired ON public.unknown;
+            CREATE TABLE maybe (id int);
+            DO $$ BEGIN IF app_flag THEN ALTER TABLE maybe ENABLE ROW LEVEL SECURITY; END IF; END $$;
+            CREATE TABLE private.hidden (id int);
+            CREATE TABLE restricted (id int);
+            REVOKE ALL ON restricted FROM PUBLIC;
+            GRANT SELECT ON restricted TO service_role;
+        """)
+        self.write("apps/ui/drizzle/001.sql", "CREATE TABLE history (id int);")
+        self.write("apps/stats/package.json", '{"dependencies":{"duckdb":"1"}}')
+        self.write("apps/stats/data.sql", "CREATE TABLE events (id int);")
+        tables = self.report(cmd="graph")["nodes"]["sql_tables"]
+        self.assertEqual(set(tables), {"public.maybe", "public.unknown", "private.hidden", "public.restricted",
+                                       "duckdb.events", "sqlite.history"})
+        self.assertTrue(tables["public.maybe"]["rls_uncertain"])
+        self.clean()
+
+    def test_N4_catalog_reads_restrictive_writes_and_internal_roles(self):
+        self.write(MIG, """
+            CREATE TABLE items (id int);
+            ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY reads ON items FOR SELECT USING (true);
+            CREATE POLICY restrictive ON items AS RESTRICTIVE FOR ALL TO anon USING (true) WITH CHECK (true);
+            CREATE POLICY internal ON items FOR INSERT TO service_role, vaultdash_permission_mutator WITH CHECK (true);
+            CREATE POLICY owner ON items FOR UPDATE TO postgres, komplex_super_owner USING (1=1);
+            CREATE POLICY guarded ON items FOR ALL TO authenticated USING (true AND id > 0);
+            CREATE POLICY removed ON items USING (true);
+            DROP POLICY removed ON items;
+        """)
+        self.assertEqual(len(self.report(cmd="graph")["nodes"]["sql_tables"]["public.items"]["policies"]), 5)
+        self.clean()
+
+    def test_N5_secdef_trigger_private_dropped_invoker_and_defaults(self):
+        self.write(MIG, """
+            CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$ BEGIN END $$;
+            CREATE FUNCTION et() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$ BEGIN END $$;
+            CREATE FUNCTION private.f() RETURNS int LANGUAGE sql SECURITY DEFINER SET search_path='' AS $$ SELECT 1 $$;
+            CREATE FUNCTION public.g() RETURNS int LANGUAGE sql SECURITY INVOKER AS $$ SELECT 1 $$;
+            CREATE FUNCTION public.h() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;
+            DROP FUNCTION public.h();
+            ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+            CREATE FUNCTION public.new() RETURNS int LANGUAGE sql SECURITY DEFINER SET search_path='' AS $$ SELECT 2 $$;
+        """)
+        self.assertEqual(len(self.report(cmd="graph")["nodes"]["sql_rpcs"]), 5)
+        self.clean()
+
+    def test_N6_explicit_public_and_unclassified_warn_only(self):
+        self.write("package.json", '{"name":"vaultdash","dependencies":{"next":"16"}}')
+        self.write("app/api/public/route.ts", "// route-auth: public\nexport function GET() {return 0}")
+        self.write("app/api/todo/route.ts", "export function GET() {return 1}")
+        row, = self.clean(warnings=1)["findings"]
+        self.assertEqual((row["severity"], row["rule"], row["target"]), ("warn", "route_unclassified_auth", "/api/todo"))
+
+    def test_N7_late_export_alias_namespace_and_unrelated_packages(self):
+        provider = self.work / "vault-core"
+        self.write("package.json", '{"name":"@kj/vault-core","exports":{"./markdown":"./dist/markdown.js"}}', provider)
+        self.write("src/markdown.ts", "\n".join([f"export const s{i} = 1;" for i in range(512)] +
+                                               ["export * from './other';", "export const parse = 1;"]), provider)
+        self.write("src/other.ts", "export type Options = {};", provider)
+        self.write("src/client.ts", """
+            import { parse as fromMarkdown, type Options } from '@kj/vault-core/markdown';
+            export * from '@kj/vault-core/markdown';
+            import { unrelated } from '@vendor/other';
+        """)
+        data = self.clean("--provider-root", provider)
+        self.assertEqual(data["contract_checks"]["vault_core"]["checked"], 3)
+
+    def test_N8_query_helpers_and_prefix_boundaries(self):
+        self.write("api/openapi/openapi.yaml", "paths:\n  /v1/stores/{id}/items:\n    get: {}\n")
+        self.write("src/client.ts", """
+            const store = (id, path) => `/v1/stores/${enc(id)}${path}`;
+            client.GET(store(id, "/items"));
+            fetch(`/v1/stores/${id}/items${queryString}`);
+            client.GET("/v1/stores/{storeID}/items?limit=1");
+            fetch("/v11/omitted");
+            fetch("/v1beta/omitted");
+            // fetch("/v1/comment");
+        """)
+        data = self.clean()
+        self.assertEqual(data["contract_checks"]["openapi"]["calls"], 3)

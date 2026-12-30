@@ -2921,7 +2921,10 @@ def cmd_rpc(root: Path, target: str, prod_only: bool, show_history: bool, as_jso
         print(f"  Latest:   {latest['file']}:{latest['line']}")
         print(f"  Args:     ({latest['args']})")
         print(f"  Returns:  {latest['returns'] or '(unspecified)'}")
-        sp = f", search_path={latest['search_path']}" if latest.get("search_path") else ""
+        path = latest.get("search_path")
+        if path == "":
+            path = "''"
+        sp = f", search_path={path}" if path is not None else ""
         unc = " [UNCERTAIN]" if (primary.get("security_uncertain") or any(m.get("has_conditional_ddl") for m in matches)) else ""
         print(f"  Security: {latest['security']}{unc}{sp}")
         cond_ev = out.get("conditional_events") or []
@@ -3089,8 +3092,12 @@ def cmd_dump(root: Path, as_json: bool) -> int:
         fns_by_name.setdefault(sn[1], []).append(k)
 
     def _search_path_schemas(sp: str | None, fallback_schema: str) -> list[str]:
+        # An explicitly empty path permits schema-qualified application
+        # references only. Missing SET keeps the conservative lookup below.
+        if sp == "":
+            return []
         out_s: list[str] = []
-        if sp:
+        if sp is not None:
             for tok in re.split(r"[,\s]+", sp):
                 c = norm_ident(tok.strip())
                 if c and c not in ("pg_temp", "pg_catalog") and c not in out_s:
@@ -3105,6 +3112,8 @@ def cmd_dump(root: Path, as_json: bool) -> int:
         if sch:
             cand = tbl_key(sch, tname)
             return [cand] if cand in active_table_keys else []
+        if not sp_schemas:
+            return []
         for s in sp_schemas:
             cand = tbl_key(s, tname)
             if cand in active_table_keys:
@@ -3115,6 +3124,8 @@ def cmd_dump(root: Path, as_json: bool) -> int:
     def _resolve_fn_pair(sch: str, fname: str, sp_schemas: list[str], self_key: str) -> list[str]:
         if sch:
             return [k for k in fns_by_sn.get((sch, fname), []) if k != self_key]
+        if not sp_schemas:
+            return []
         for s in sp_schemas:
             hits = [k for k in fns_by_sn.get((s, fname), []) if k != self_key]
             if hits:

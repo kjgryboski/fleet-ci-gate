@@ -1407,7 +1407,7 @@ def _build_brief(
         lines.append(f"- **Top hubs:** {hub_s}")
 
     if diff_files is not None:
-        di = _query_diff_impact(graph, diff_files, root_res=root_res, review=False)
+        di = _query_diff_impact(graph, diff_files, root_res=root_res)
         payload["diff_impact"] = di
         lines.append(f"\n## Diff Impact ({di['changed_count']} changed)")
         if di["risk_flags"]:
@@ -1792,7 +1792,7 @@ def _build_pack(
 
     di_out: dict | None = None
     if diff_files is not None:
-        di_out = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None, root_res=root_res, review=False)
+        di_out = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None, root_res=root_res)
         all_paths.update(diff_files)
         all_risk_flags.update(di_out.get("risk_flags") or [])
         all_docs.update(di_out.get("governing_docs") or [])
