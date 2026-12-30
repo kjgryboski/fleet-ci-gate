@@ -2064,7 +2064,8 @@ def _analysis_facts(cg: dict, has_sql: bool, cron_callers: list[dict]) -> dict:
     No source bodies are retained. In particular a route's capped UI preview and
     a file's tested_by union cannot reconstruct the original URL references.
     """
-    facts = {key: cg[key] for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs", "use_server", "ts_projection")}
+    facts = {key: cg[key] for key in ("go_symbols", "pending", "test_api_refs", "client_api_refs",
+                                     "use_server", "ts_projection", "supabase_clients")}
     facts["cron_callers"] = cron_callers
     facts["swift_info"] = cg["swift_info"]
     facts["go_test_handlers"] = cg["go_test_handlers"]
@@ -2353,10 +2354,12 @@ def _build_cold_graph(
     )
 
     head_sha_cur = (info.head_sha if info is not None else _git_head(root_res)) if used_git else None
+    repo_name = repo_name_override or _repo_name(root_res, info)
+    _check_cleanroom_strings(repo_name, "repository")
     graph: dict = {
         "schema_version": GRAPH_SCHEMA_VERSION,
         "tool_version": VERSION,
-        "repo": repo_name_override or _repo_name(root_res, info),
+        "repo": repo_name,
         **cg["package_contract"],
         **({"openapi_paths": openapi_paths, "client_route_calls": cg["client_route_calls"]}
            if cg["client_route_calls"] is not None else {}),
@@ -2393,6 +2396,7 @@ def _build_cold_graph(
         "nodes": {
             "files": file_nodes,
             "routes": routes_items,
+            "external_http_calls": cg["external_http_calls"],
             "sql_rpcs": sql_rpcs_out,
             "sql_tables": sql_tables_out,
             **({"sql_views": sql_views_out} if sql_views_out else {}),

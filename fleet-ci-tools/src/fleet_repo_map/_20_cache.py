@@ -4,7 +4,7 @@
 # `slice` and `blast-radius` Subcommands.
 # ===========================================================================
 GRAPH_SCHEMA_VERSION = 1
-LIVE_CACHE_VERSION = 9
+LIVE_CACHE_VERSION = 10
 
 def _safe_int_env(key: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(key, "").strip()
@@ -711,6 +711,17 @@ def _ci_cache_filename(repo_name: str, head_sha: str) -> str | None:
     return f"{rn}-{head_sha[:12].lower()}.json.gz"
 
 
+def _check_external_nodes(graph: dict) -> None:
+    """CI, live and delta graphs all cross the same decoded-data boundary."""
+    nodes = graph.get("nodes")
+    facts = graph.get("analysis")
+    _check_cleanroom_strings(graph.get("repo"), "repository")
+    if isinstance(nodes, dict):
+        _check_cleanroom_strings(nodes.get("external_http_calls"), "external calls")
+    if isinstance(facts, dict):
+        _check_cleanroom_strings(facts.get("supabase_clients"), "Supabase clients")
+
+
 def _tool_version_compatible(
     graph_ver: object,
     cur_ver: str = VERSION,
@@ -887,6 +898,10 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
             except OSError:
                 pass
             payload = data.get("payload")
+            if kind == "graph" and isinstance(payload, dict):
+                record = payload.get("_ci_delta", payload)
+                if isinstance(record, dict):
+                    _check_external_nodes(record)
             if kind == "graph" and isinstance(payload, dict) and "_ci_delta" in payload:
                 _load_section("_50_overlay_inc")
                 return _replay_cached_overlay(payload)
@@ -1058,6 +1073,7 @@ def _validate_ci_graph_obj(
     """
     if not isinstance(obj, dict):
         return None
+    _check_external_nodes(obj)
     if (
         obj.get("schema_version") != GRAPH_SCHEMA_VERSION
         or not _tool_version_compatible(obj.get("tool_version"), VERSION, allow_prev_minor=allow_prev_minor)

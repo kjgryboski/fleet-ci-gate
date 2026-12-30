@@ -323,7 +323,98 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
 
 // Use the already-parsed source for OpenAPI calls. A wrapper can establish
 // a path even when its HTTP method is unknown. Never infer GET for a wrapper.
-function collectClientCalls(sf, bare, rows, e2e) {
+function envName(n) {
+  if (!n) return;
+  if (ts.isPropertyAccessExpression(n) && n.expression?.name?.text === "env") return n.name.text;
+  if (ts.isElementAccessExpression(n) && n.expression?.name?.text === "env" &&
+      ts.isStringLiteralLike(n.argumentExpression)) return n.argumentExpression.text;
+  if (ts.isCallExpression(n) && n.expression?.name?.text === "get" &&
+      n.expression.expression?.name?.text === "env" && n.arguments[0] && ts.isStringLiteralLike(n.arguments[0]))
+    return n.arguments[0].text;
+}
+
+// Record the receiver of each .from() separately. The Python resolver can
+// join an imported binding to an exported client across TypeScript batches.
+function collectRemoteTables(sf, bare, imports, rec) {
+  const clients = [], reads = [];
+  const name = n => n && ts.isIdentifier(n) ? n.text : "";
+  const isExport = n => n.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword);
+  const isDefault = n => n.modifiers?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword);
+  function source(n, scope, depth = 0) {
+    n = bare(n);
+    if (!n || depth > 5) return;
+    if (ts.isAwaitExpression(n)) return source(n.expression, scope, depth+1);
+    if (ts.isIdentifier(n)) return scope.get(n.text);
+    const env = envName(n);
+    if (env?.endsWith("_SUPABASE_URL")) return {env};
+    if (ts.isCallExpression(n)) {
+      const id = name(n.expression);
+      const binding = scope.get(id);
+      if (id === "createClient" || binding?.orig === "createClient") {
+        const url = source(n.arguments[0], scope, depth+1);
+        if (url?.env) return {client:url.env};
+      } else if (binding?.factory) return {client:binding.factory};
+      else if (binding?.mod) return binding;
+    }
+    if (ts.isPropertyAccessExpression(n)) {
+      const obj = scope.get(name(n.expression));
+      if (obj?.orig === "*") return {mod:obj.mod, orig:n.name.text};
+    }
+  }
+  function factory(fn, scope) {
+    const local = new Map(scope);
+    for (const p of fn.parameters) local.delete(name(p.name));
+    if (!fn.body) return;
+    if (!ts.isBlock(fn.body)) return source(fn.body, local)?.client;
+    const returns = new Set();
+    for (const st of fn.body.statements) {
+      if (ts.isVariableStatement(st)) for (const d of st.declarationList.declarations)
+        local.set(name(d.name), source(d.initializer, local));
+      if (ts.isReturnStatement(st) && st.expression?.kind !== ts.SyntaxKind.NullKeyword)
+        returns.add(source(st.expression, local)?.client);
+    }
+    if (returns.size === 1) return [...returns][0];
+  }
+  function walk(n, scope) {
+    if (isTypeOnlyNode(n)) return;
+    if (ts.isFunctionLike(n) || ts.isBlock(n)) {
+      scope = new Map(scope);
+      for (const p of n.parameters || []) scope.delete(name(p.name));
+    }
+    if (ts.isVariableDeclaration(n)) scope.set(name(n.name), source(n.initializer, scope));
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "from" && n.arguments[0] && ts.isStringLiteralLike(n.arguments[0])) {
+      const ref = source(n.expression.expression, scope);
+      if (ref?.client || ref?.mod) reads.push([ref, n.arguments[0].text]);
+    }
+    ts.forEachChild(n, child => walk(child, scope));
+  }
+  const scope = new Map(imports);
+  function record(id, value, exported) {
+    if (id) scope.set(id, value);
+    if (exported && (value?.client || value?.factory)) clients.push([exported, value.client || value.factory]);
+  }
+  for (const st of sf.statements) {
+    if (ts.isFunctionDeclaration(st)) {
+      const id = name(st.name);
+      record(id, {factory:factory(st, scope)}, isExport(st) && (isDefault(st) ? "default" : id));
+    } else if (ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        const init = bare(d.initializer), id = name(d.name);
+        const value = init && ts.isFunctionLike(init) ? {factory:factory(init, scope)} : source(init, scope);
+        record(id, value, isExport(st) && id);
+      }
+    } else if (ts.isExportAssignment(st)) record("", source(st.expression, scope), "default");
+    else if (ts.isExportDeclaration(st) && !st.isTypeOnly && !st.moduleSpecifier)
+      for (const el of st.exportClause?.elements || [])
+        if (!el.isTypeOnly) record("", scope.get(name(el.propertyName || el.name)), name(el.name));
+  }
+  for (const st of sf.statements) walk(st, new Map(scope));
+  if (clients.length) rec.fleet_clients = clients;
+  if (reads.length) rec.fleet_reads = reads;
+}
+
+function collectClientCalls(sf, bare, rows, e2e, fleet = false) {
   const queryVar = /^(?:qs|query|queryString|search|suffix|params)$/;
   const http = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/;
   const root = /^\/(?:v1|\.well-known|healthz|readyz|metrics|doctor)(?:\/|$)/;
@@ -339,9 +430,9 @@ function collectClientCalls(sf, bare, rows, e2e) {
       const trailing = i === spans.length - 1 && !sp.literal.text;
       // A bound path prefix can itself contain a template. Only substitute it
       // in URL position, never interpret an arbitrary ID as another route.
-      if (scope && id && (path === "" || path === "*")) {
-        const bound = value(scope.get(id), scope, depth + 1);
-        if (bound && root.test(bound.replace(/^\*/, ""))) {
+      if (scope && (id || fleet) && (path === "" || path === "*")) {
+        const bound = value(fleet ? sp.expression : scope.get(id), scope, depth + 1);
+        if (bound && (fleet || root.test(bound.replace(/^\*/, "")))) {
           path = bound + sp.literal.text;
           continue;
         }
@@ -376,8 +467,35 @@ function collectClientCalls(sf, bare, rows, e2e) {
   function value(node, scope, depth = 0) {
     node = bare(node);
     if (!node || depth > 5) return null;
-    if (ts.isStringLiteralLike(node)) return node.text;
+    if (ts.isStringLiteralLike(node)) return fleet && node.text.includes("\0") ? null : node.text;
     if (ts.isIdentifier(node)) return value(scope.get(node.text), scope, depth + 1);
+    if (fleet) {
+      const env = envName(node);
+      if (env) return "\0env:" + env;
+      if (ts.isBinaryExpression(node) && [ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken]
+            .includes(node.operatorToken.kind)) {
+        const a = value(node.left, scope, depth+1), b = value(node.right, scope, depth+1);
+        // Prefer a literal endpoint when the env setting is a complete URL.
+        if (a?.startsWith("\0env:") && /^https?:\/\/[^/]+\/[^/]/.test(b)) return b;
+        return a || b;
+      }
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+          && /^(?:toString|trim)$/.test(node.expression.name.text))
+        return value(node.expression.expression, scope, depth+1);
+      if (ts.isPropertyAccessExpression(node) && node.name.text === "href")
+        return value(node.expression, scope, depth+1);
+      if (ts.isNewExpression(node) && nameOf(node.expression) === "URL") {
+        const path = value(node.arguments?.[0], scope, depth+1);
+        if (!path || !node.arguments?.[1] || /^https?:\/\//i.test(path)) return path;
+        const base = value(node.arguments[1], scope, depth+1);
+        if (!base || path.startsWith("//")) return null;
+        if (path.startsWith("/")) {
+          if (base.startsWith("\0env:")) return base.split("/")[0] + path;
+          try {return new URL(path, base).href;} catch {return null;}
+        }
+        return base.replace(/\/+$/, "") + "/" + path;
+      }
+    }
     if (ts.isTemplateExpression(node)) {
       const {path, parameter} = template(node, scope, depth);
       return parameter && parameter !== "suffix" ? null : path;
@@ -407,7 +525,7 @@ function collectClientCalls(sf, bare, rows, e2e) {
     if (ts.isIdentifier(node)) return candidates(scope.get(node.text), scope, depth + 1);
     if (ts.isConditionalExpression(node))
       return [...candidates(node.whenTrue, scope, depth + 1), ...candidates(node.whenFalse, scope, depth + 1)];
-    if (ts.isNewExpression(node) && nameOf(node.expression) === "URL")
+    if (!fleet && ts.isNewExpression(node) && nameOf(node.expression) === "URL")
       return candidates(node.arguments?.[0], scope, depth + 1);
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "toString")
       return candidates(node.expression.expression, scope, depth + 1);
@@ -418,6 +536,8 @@ function collectClientCalls(sf, bare, rows, e2e) {
     if (!ts.isPropertyAccessExpression(expr)) return null;
     const method = expr.name.text;
     if (http.test(method)) return method;
+    if (fleet && /^(?:axios|http|https|client|api|got|ky|request)$/i.test(member(expr.expression))
+        && http.test(method.toUpperCase())) return method.toUpperCase();
     // Playwright request clients make real calls. Do not count page.route
     // matchers, route.fulfill fixtures or assertions as outbound requests.
     if (member(expr.expression) === "request" && http.test(method.toUpperCase())) return method.toUpperCase();
@@ -445,6 +565,10 @@ function collectClientCalls(sf, bare, rows, e2e) {
   }
   function add(path, method, site, seen = new Set()) {
     if (!path) return;
+    if (fleet) {
+      if (/^(?:https?:\/\/|\0env:)/i.test(path)) rows.push([path, method]);
+      return;
+    }
     path = path.split(/[?#]/, 1)[0].replace(/^\*+(?=\/)/, "").replace(/\/+$/, "")
       .replace(/\{[^/{}]+\}/g, "*").replace(/:[$\w]+/g, "*");
     if (!root.test(path) || /\s/.test(path) || seen.has(path)) return;
@@ -470,13 +594,28 @@ function collectClientCalls(sf, bare, rows, e2e) {
     }
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name))
       scope.set(node.name.text, node.initializer);
+    if (fleet && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        && ts.isIdentifier(node.left)) scope.set(node.left.text, node.right);
+    // The assigned URL reaches the following request only if construction
+    // succeeded. A catch that continues would leave the binding ambiguous.
+    if (fleet && ts.isTryStatement(node) && !node.finallyBlock &&
+        node.catchClause?.block.statements.some(s => ts.isThrowStatement(s) || ts.isReturnStatement(s))) {
+      for (const st of node.tryBlock.statements) {
+        const e = ts.isExpressionStatement(st) && st.expression;
+        if (e && ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isIdentifier(e.left) && scope.has(e.left.text)) scope.set(e.left.text, e.right);
+      }
+    }
     if (ts.isNewExpression(node) && nameOf(node.expression) === "EventSource") {
       for (const path of candidates(node.arguments?.[0], scope)) add(path, "GET", node);
     }
     if (ts.isCallExpression(node) && node.arguments.length) {
       const name = member(node.expression);
       const typed = requestMethod(node) || name === "fetch";
-      if (!e2e && helpers.has(nameOf(node.expression))) {
+      if (fleet) {
+        if (typed || /^(?:request|axios|got|ky|fetchJson|fetchWithTimeout)$/i.test(name))
+          for (const path of candidates(node.arguments[0], scope)) add(path, methodOf(node, scope, 0), node);
+      } else if (!e2e && helpers.has(nameOf(node.expression))) {
         expansions.push([node, scope]);
       } else if ((!e2e || typed) && !["require", "import", "match", "startsWith", "endsWith", "includes",
                  "log", "warn", "debug", "info", "error", "route", "expect", "assert", "test"].includes(name)
@@ -1022,6 +1161,11 @@ for (const item of input.files) {
     collectClientCalls(sf, bare, rec.client_route_calls, item.is_test);
     if (!item.is_test) for (const call of rec.client_route_calls) pushU(clientApiRefs, call.path, 512);
   }
+  if (item.fleet_http) {
+    rec.fleet_urls = [];
+    collectClientCalls(sf, bare, rec.fleet_urls, false, true);
+  }
+  if (item.fleet_tables) collectRemoteTables(sf, bare, localToImp, rec);
 
   if (wantSyms && item.is_client_candidate) collectSurfaces(sf, src, rec, localToImp, moduleTableConsts);
 
@@ -2434,6 +2578,15 @@ def _extract_code_graph(
     files_set = files if isinstance(files, set) else set(files)
     mat_set = materialized_files if isinstance(materialized_files, set) else set(materialized_files)
     previous = previous or {}
+    _check_cleanroom_strings(FLEET_SERVICE_REGISTRY, "fleet service registry")
+    external_calls = []
+    remote_tables = {}
+
+    def requests_for(rel, requests):
+        found = [call for url, method in requests if (call := _http_call(rel, url, method))]
+        external_calls.extend(found)
+        return found
+
     go_symbols: dict[str, list[str]] = {}
     go_test_handlers: dict[str, list[str]] = {}
     use_server: set[str] = set()
@@ -2486,6 +2639,15 @@ def _extract_code_graph(
         elif rel.endswith(".swift"):
             swift_files.append(rel)
             lang_map[rel] = "swift"
+        elif rel.endswith(".ps1"):
+            text, _ = _safe_read_text_rel(root_res, rel, max_bytes=_EXTERNAL_MAX_BYTES)
+            if text and _external_source(rel, text):
+                clean = re.sub(r"(?ms)<#.*?#>|^[ \t]*#[^\n]*", "", text)
+                if rel.endswith("scripts/ai-capacity-web-connector.ps1"):
+                    client_api_refs[rel].update(re.findall(r"""['"](/api/connector/[\w/-]+)['"]""", clean))
+                calls = requests_for(rel, _simple_requests(clean, powershell=True))
+                if calls or client_api_refs.get(rel):
+                    lang_map[rel] = "powershell"
 
     # Prioritize production files ahead of tests/fixtures if any ceiling is ever reached
     ts_files.sort(key=lambda p: (1 if _is_test_file(p) else 0, p))
@@ -2550,8 +2712,12 @@ def _extract_code_graph(
                 use_server.add(rel)
             # A token-value-only change can reuse the verified AST projection.
             # Changes to module membership always rerun resolution.
+            eligible = _external_source(rel, txt)
+            fleet_http = eligible and ("_URL" in txt or "_ORIGIN" in txt or "://" in txt)
+            fleet_tables = eligible and ("_SUPABASE_URL" in txt or re.search(r"\.\s*from\s*\(", txt) is not None)
             signature = previous.get("ts_projection", {}).get(rel)
-            if prior_nodes is not None and signature and not openapi and _same_ts_projection(txt, signature):
+            if (prior_nodes is not None and signature and not openapi and not fleet_http and not fleet_tables
+                    and _same_ts_projection(txt, signature)):
                 ts_parser = "typescript-ast"
                 ts_projection[rel] = signature
                 old = prior_nodes[rel]
@@ -2582,6 +2748,7 @@ def _extract_code_graph(
             )
             ts_payload_files.append({"rel": rel, "src": txt, "is_test": is_t_rel, "is_client_candidate": is_client_cand,
                                      "package_entry": rel in entry_files,
+                                     "fleet_http": fleet_http, "fleet_tables": fleet_tables,
                                      "openapi_client": openapi and (is_client_cand or rel.startswith("e2e/"))
                                                        and not _is_generated_type_file(rel)
                                                        and bool(_OPENAPI_PREFIX.search(txt))})
@@ -2647,6 +2814,10 @@ def _extract_code_graph(
         for rel, txt in ts_sources.items():
             if rel in ts_parsed:
                 rec = ts_parsed[rel]
+                if rec.get("fleet_urls"):
+                    requests_for(rel, rec["fleet_urls"])
+                if rec.get("fleet_clients") or rec.get("fleet_reads"):
+                    remote_tables[rel] = rec
                 if rec.get("projection_spans"):
                     sig = _ts_projection_signature(txt, rec["projection_spans"])
                     if sig:
@@ -2663,6 +2834,11 @@ def _extract_code_graph(
                 c_api_refs = rec.get("client_api_refs", [])
             else:
                 txt_clean = _strip_ts_comments_preserve_strings(txt)
+                if _external_source(rel, txt):
+                    if "_URL" in txt or "_ORIGIN" in txt or "://" in txt:
+                        requests_for(rel, _simple_requests(txt_clean))
+                    if "_SUPABASE_URL" in txt or re.search(r"\.\s*from\s*\(", txt):
+                        remote_tables[rel] = _fallback_remote_tables(txt_clean)
                 type_specs = [m.group(1) for m in ts_type_imp_fb_re.finditer(txt_clean)]
                 type_specs.extend(m.group(1) for m in ts_inline_type_imp_fb_re.finditer(txt_clean))
                 txt_no_type = ts_inline_type_imp_fb_re.sub("", ts_type_imp_fb_re.sub("", txt_clean))
@@ -2837,6 +3013,8 @@ def _extract_code_graph(
             if err or txt is None:
                 continue
             clean = _go_without_comments(txt)
+            if _external_source(rel, txt) and ("_URL" in txt or "_ORIGIN" in txt or "://" in txt):
+                requests_for(rel, _simple_requests(clean))
             code = _strip_go_comments_and_strings(clean)
             go_sources[rel] = (clean, code)
             exported = list(dict.fromkeys(GO_EXPORT_RE.findall(code)))
@@ -2942,6 +3120,8 @@ def _extract_code_graph(
                 tree = ast.parse(txt, filename=rel)
             except SyntaxError:
                 continue
+            if _external_source(rel, txt) and ("_URL" in txt or "_ORIGIN" in txt or "://" in txt):
+                requests_for(rel, _python_fleet_requests(tree))
             exps: list[str] = []
             for node in tree.body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -3030,7 +3210,7 @@ def _extract_code_graph(
             r"(?:(?:public|internal|open|fileprivate|final|indirect)\s+)*"
             r"(?:struct|class|enum|protocol|actor)\s+([A-Z][A-Za-z0-9_]{2,})\b"
         )
-        swift_sources: dict[str, str] = {}
+        swift_sources: dict[str, tuple[str, bool]] = {}
         swift_sym_to_file: dict[str, str] = {}
         for rel in swift_files[:SWIFT_MAX_FILES]:
             txt, err = _safe_read_text_rel(root_res, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
@@ -3039,7 +3219,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
-            swift_sources[rel] = txt
+            swift_sources[rel] = (_strip_ts_comments_preserve_strings(txt), _external_source(rel, txt))
             exps = list(dict.fromkeys(m.group(1) for m in swift_decl_re.finditer(txt)))[:24]
             if exps:
                 exports_map[rel] = exps
@@ -3047,15 +3227,28 @@ def _extract_code_graph(
                     for sym_s in exps:
                         swift_sym_to_file.setdefault(sym_s, rel)
         swift_ident_re = re.compile(r"\b([A-Z][A-Za-z0-9_]{2,})\b")
-        for rel, txt in swift_sources.items():
-            # Preserve string literals (e.g. "https://host/v1/...") while stripping // and /* */ comments
-            clean_s = _strip_ts_comments_preserve_strings(txt)
+        constants = {}
+        for clean, eligible in swift_sources.values():
+            if eligible:
+                for key, origin in _swift_constants(clean).items():
+                    if "." in key:
+                        constants[key] = origin if constants.get(key, origin) == origin else ""
+        for rel, (clean_s, eligible) in swift_sources.items():
             if swift_sym_to_file:
                 for m in swift_ident_re.finditer(clean_s):
                     tgt = swift_sym_to_file.get(m.group(1))
                     if tgt and tgt != rel:
                         edges[rel].add(tgt)
             refs = _swift_route_literals(clean_s)
+            if eligible:
+                local = {**constants, **_swift_constants(clean_s)}
+                mobile = requests_for(rel, _swift_requests(clean_s, local))
+                if re.search(r"\bFlywheelConfig\.(?:workerOrigin|voiceOrigin)\b", clean_s):
+                    refs.clear()
+                for call in mobile:
+                    # A dynamic ID denotes a parameter, never a literal sibling.
+                    refs.discard(call["path"].replace("[param]", "*"))
+                    refs.add(call["path"])
             if not _is_test_file(rel) and not _is_nonprod_fixture_file(rel):
                 methods = {}
                 if refs and rel.endswith(("APIClient.swift", "ApiClient.swift")):
@@ -3074,6 +3267,11 @@ def _extract_code_graph(
                     test_api_refs[rel].update(refs)
                 elif not _is_nonprod_fixture_file(rel):
                     client_api_refs[rel].update(refs)
+
+    remote_clients, table_calls = _supabase_calls(
+        remote_tables, files_set, ts_ctx, previous.get("supabase_clients", {}), only or set(),
+    )
+    external_calls.extend(table_calls)
 
     # Ensure Python/Rust/Swift edges are counted in runtime_edges too
     for f, tgts in edges.items():
@@ -3108,6 +3306,8 @@ def _extract_code_graph(
         "external_pkg_symbols": ext_pkg_symbols,
         "package_contract": _package_contract(package_name, entries, exports_map, public_reexports, files_set, ts_ctx),
         "client_route_calls": sorted(client_calls, key=_client_call_key) if openapi else None,
+        "external_http_calls": _project_external_calls(external_calls),
+        "supabase_clients": remote_clients,
         "imported_by": {k: sorted(set(v)) for k, v in sorted(imported_by.items())},
         "exports": exports_map,
         "tested_by": {k: sorted(set(v)) for k, v in sorted(tested_by.items())},
