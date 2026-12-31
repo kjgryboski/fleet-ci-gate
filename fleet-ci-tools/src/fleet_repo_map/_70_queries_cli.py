@@ -1066,6 +1066,9 @@ def _query_diff_impact(
         "affected_test_count": len(tests_sorted),
         "hz_test_command": _suggest_hz_test_command(tests_sorted, graph.get("stacks", []), root_res),
     }
+    if getattr(review_args, "fleet_data", None):
+        result.update(_context_peers(graph, review_args.fleet_data, changed_set | importers_1 | importers_2,
+                                     all_impacted_routes, impacted_table_keys))
     if review:
         _load_section("_65_invariants")
         report = _invariant_report(graph, root_res, review_args, result, all_impacted_routes)
@@ -1108,6 +1111,9 @@ def _render_diff_impact_markdown(res: dict) -> str:
     lines.append(f"| Untested changed source files | `{res.get('untested_changed_count', len(untested))}` |")
     lines.append(f"| Touched runtime cycles | `{res.get('touched_runtime_cycle_count', len(cycles))}` |")
     lines.append(f"| Affected tests | `{res.get('affected_test_count', 0)}` |")
+    if res.get("xrepo_callers") or res.get("xrepo_providers"):
+        lines.append("")
+        lines.extend(_peer_lines(res))
 
     def _rpc_note(record: dict) -> str:
         if not record.get("via_rpc"):
@@ -1504,7 +1510,7 @@ def _imports_node_test(root_res: Path | None, rel: str) -> bool:
 
 
 def _group_tests_by_runner(
-    tests: list[str], stacks: list[str], root_res: Path | None = None
+    tests: list[str], stacks: list[str], root_res: Path | None = None, *, uncapped=False, units=None,
 ) -> tuple[dict[str, list[str]], str | None]:
     """Keep repo-relative paths in JSON and run each group from its own module root."""
     import shlex
@@ -1571,6 +1577,9 @@ def _group_tests_by_runner(
         else:
             continue
         groups[runner][cwd].append(t)
+        if units is not None and runner != "swift_test":
+            unit = path.parent if runner == "go_test" else cwd if runner in ("npm_test", "cargo_test") else path
+            units[(runner, cwd, unit)].append(t)
 
     def _arg(path: Path) -> str:
         s = path.as_posix()
@@ -1583,9 +1592,9 @@ def _group_tests_by_runner(
     # Limit the command across workspaces, never the JSON groups. Swift stays JSON-only on Linux.
     cmds: list[str] = []
     for runner in ("vitest", "node_test", "npm_test", "go_test", "unittest", "cargo_test", "playwright"):
-        if runner not in groups or (runner == "playwright" and cmds):
+        if runner not in groups or (runner == "playwright" and cmds and not uncapped):
             continue
-        remaining = {"go_test": 10, "playwright": 8}.get(runner, 16)
+        remaining = len(tests) if uncapped else {"go_test": 10, "playwright": 8}.get(runner, 16)
         for cwd, paths in sorted(groups[runner].items()):
             if not remaining:
                 break
@@ -1630,20 +1639,31 @@ def _query_tests_for(
     targets: list[str] | None = None,
     diff_files: list[str] | None = None,
     root_res: Path | None = None,
+    fleet: dict | None = None,
 ) -> dict:
     """Compute deduplicated 1-2 hop affected tests + runner-grouped `hz` command for a diff or target list."""
     tests_set: set[str] = set()
     sources: list[str] = []
+    paths = set(diff_files or ())
+    routes, tables = [], set()
     if diff_files is not None:
         di = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None, root_res=root_res, review=False)
         tests_set.update(di.get("affected_tests") or [])
         sources.extend(diff_files[:40])
+        routes.extend(di["impacted_routes"])
+        tables.update(di["impacted_tables"])
     for t in (targets or [])[:25]:
         sl = _query_slice(graph, t, hops=2)
         br = _query_blast_radius(graph, t)
         tests_set.update(sl.get("tests") or [])
         tests_set.update(br.get("tests") or [])
         sources.append(t)
+        paths.add(t)
+        paths.update(sl.get("matched_files") or [])
+        routes.extend(sl.get("routes") or [])
+        routes.extend(br.get("api_routes") or [])
+        tables.update(sl.get("tables") or {})
+        tables.update(br.get("tables") or {})
     tests_sorted = sorted(tests_set)
     by_runner, hz_cmd = _group_tests_by_runner(tests_sorted, graph.get("stacks") or [], root_res)
     return {
@@ -1652,6 +1672,7 @@ def _query_tests_for(
         "repo": graph.get("repo"),
         "tool_version": graph.get("tool_version", VERSION),
         "target_count": len(sources),
+        **({"cross_repo_tests": _consumer_tests(graph, fleet, paths, routes, tables)} if fleet is not None else {}),
         "targets": sources[:40],
         "affected_test_count": len(tests_sorted),
         "affected_tests": tests_sorted,
@@ -1717,8 +1738,10 @@ def _build_pack(
     targets: list[str],
     *,
     diff_files: list[str] | None = None,
-    budget_tokens: int = 4000,
+    budget_tokens: int = 1500,
     root_res: Path | None = None,
+    context_args: argparse.Namespace | None = None,
+    traffic: dict | None = None,
 ) -> tuple[dict, str]:
     """Build a single deterministic, token-budgeted context packet with protected labels & full top-to-bottom lineage."""
     nodes_g = graph.get("nodes") or {}
@@ -1793,7 +1816,8 @@ def _build_pack(
 
     di_out: dict | None = None
     if diff_files is not None:
-        di_out = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None, root_res=root_res)
+        di_out = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None,
+                                    root_res=root_res, review_args=context_args)
         all_paths.update(diff_files)
         all_risk_flags.update(di_out.get("risk_flags") or [])
         all_docs.update(di_out.get("governing_docs") or [])
@@ -1889,6 +1913,11 @@ def _build_pack(
     )
     by_runner, hz_cmd = _group_tests_by_runner(sorted(all_tests), graph.get("stacks") or [], root_res)
     total_tests_cnt = len(all_tests)
+    _load_section("_69_context")
+    hits = []
+    if context_args and root_res and not getattr(context_args, "no_fsfs", False):
+        hits = _fsfs_docs(root_res, targets + (diff_files or []))
+    fleet = getattr(context_args, "fleet_data", {})
     payload: dict = {
         "ok": True,
         "incomplete": bool(graph.get("incomplete")),
@@ -1898,11 +1927,13 @@ def _build_pack(
         "protected_labels": protected_labels,
         "ui_callers": sorted(all_ui)[:40],
         "cron_callers": sorted_crons[:20],
-        "routes": all_routes[:40],
+        "routes": [{**rt, **_route_heat(rt, traffic)} for rt in all_routes[:40]],
+        **_context_peers(graph, fleet, all_paths, all_routes, all_tables),
         "tables": sorted(all_tables.keys())[:40],
         **({"views": sorted(all_views)[:40]} if all_views else {}),
         "rpcs": sorted(all_rpcs.keys())[:40],
-        "governing_docs": sorted(all_docs)[:20],
+        "governing_docs": (hits + sorted(all_docs.difference(hits)))[:20],
+        "fsfs_docs": hits,
         "affected_test_count": total_tests_cnt,
         "affected_tests": sorted(all_tests)[:40],
         "by_runner": by_runner,
@@ -1919,8 +1950,9 @@ def _build_pack(
     ]
     if hz_cmd:
         lines.append(f"- **Verify command:** `{hz_cmd}`")
-    if all_docs:
-        lines.append("- **Governing docs:** " + ", ".join(f"`{d}`" for d in sorted(all_docs)[:10]))
+    if payload["governing_docs"]:
+        lines.append("- **Governing docs:** " + ", ".join(f"`{d}`" for d in payload["governing_docs"][:10]))
+    lines.extend(_peer_lines(payload))
     if all_ui:
         lines.append("- **UI/Client callers:** " + ", ".join(f"`{u}`" for u in sorted(all_ui)[:12]))
     if sorted_crons:
@@ -1930,10 +1962,12 @@ def _build_pack(
         )
     if all_routes:
         lines.append("\n## API Routes")
-        for r in all_routes[:15]:
+        for r in payload["routes"][:15]:
             sr = " `service_role`" if r.get("uses_service_role") else ""
             ug = " `UNGUARDED`" if r.get("has_unguarded_method") else ""
-            lines.append(f"- `{r.get('route')}` [{r.get('auth_class')}]{sr}{ug} — `{r.get('file')}`")
+            heat = (f" · {r['traffic_band']} ({r['prod_hits']} hits/{r['prod_window_days']:g}d)"
+                    if r["prod_hits"] is not None else "")
+            lines.append(f"- `{r.get('route')}` [{r.get('auth_class')}]{sr}{ug}{heat} — `{r.get('file')}`")
     if all_views:
         lines.append("\n## SQL Views")
         lines.extend(f"- `{vk}`" for vk in sorted(all_views)[:15])
@@ -2041,8 +2075,9 @@ def _risk_exposure(nd, f_routes, tables, rpcs, ref_index):
     return len(f_tables), len(f_rpcs), rls_off, sec_def, ui_cnt, cron_cnt, has_ug, has_sr, has_unclass
 
 
-def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
+def _compute_risk_rank(graph: dict, top_n: int = 20, traffic: dict | None = None) -> dict:
     """Rank production files by composite risk (centrality x auth x SQL depth x untested x cycles x top-half exposure)."""
+    _load_section("_69_context")
     nodes = graph.get("nodes") or {}
     files = nodes.get("files") or {}
     routes = nodes.get("routes") or []
@@ -2056,10 +2091,16 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
             cycle_files.update(str(x) for x in cy)
 
     routes_by_file: dict[str, list[dict]] = collections.defaultdict(list)
+    hot_untested = set()
     for rt in routes:
         rf = rt.get("file") or ""
         if rf:
             routes_by_file[rf].append(rt)
+        if (traffic and rt.get("kind", "api-route") in HTTP_ROUTE_KINDS
+                and _route_heat(rt, traffic)["traffic_band"] == "hot"
+                and not rt.get("tested_by", files.get(rf, {}).get("tested_by"))):
+            hot_untested.add(rf)
+            hot_untested.update(rt.get("handler_files") or ())
         for hf in rt.get("handler_files") or []:
             if hf and hf != rf:
                 routes_by_file[hf].append(rt)
@@ -2093,6 +2134,8 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
             score += min(10, ui + cron * 2)
         if (in_deg >= 5 or routes_for_file or exposure[0] or exposure[1]) and not nd.get("tested_by"):
             score += 15
+        if rel in hot_untested:
+            score += 20
         if rel in cycle_files:
             score += 15
         if score > 0:
@@ -2107,6 +2150,10 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
         route_count = len(routes_by_file.get(rel, ()))
         tested = bool(files[rel].get("tested_by"))
         reasons = []
+        heat = [{"route": rt["route"], **_route_heat(rt, traffic)} for rt in routes_by_file.get(rel, ())
+                if rt.get("route") and rt.get("kind", "api-route") in HTTP_ROUTE_KINDS]
+        if rel in hot_untested:
+            reasons.append("hot_untested")
         if in_deg >= 10:
             reasons.append(f"hub(in={in_deg})")
         if ug:
@@ -2133,6 +2180,7 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
             "route_count": route_count, "table_count": nt, "rpc_count": nr,
             "ui_callers": ui, "cron_callers": cron, "tested": tested,
             "in_cycle": rel in cycle_files, "reasons": reasons,
+            **({"routes": heat} if heat else {}),
         })
     return {
         "ok": True,
@@ -2332,7 +2380,7 @@ def _build_fleet_graph(
                         "file": frel,
                         "spec": epkg,
                         "specs": [epkg],
-                        "tested_by": nd.get("tested_by", [])[:5],
+                        "tested_by": nd.get("tested_by", []),
                         "imported_by_count": len(nd.get("imported_by", [])),
                     }
                     seen_pkg_file[k_pf] = rec_pf
@@ -2413,6 +2461,7 @@ def _build_fleet_graph(
                 pkg: {
                     "provider_repo": pkg_providers.get(pkg, "unknown"),
                     "provider_exports": vault_core_exports if pkg_providers.get(pkg) == "vault-core" else {},
+                    "provider_export_sources": loaded.get(pkg_providers.get(pkg), ("", {}))[1].get("package_export_sources", {}),
                     "consumers": {rn: flist for rn, flist in sorted(cmap.items())},
                     "consumer_file_count": sum(len(v) for v in cmap.values()),
                 }
@@ -3526,6 +3575,10 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--no-cache", action="store_true")
     if cmd == "graph":
         ap.add_argument("--output", default=None, help="Write unified repo-graph.json to path")
+    if cmd in ("pack", "diff-impact", "tests-for", "invariants"):
+        ap.add_argument("--fleet-graph", help="Local fleet-graph.json with verified contracts")
+    if cmd in ("pack", "risk-rank"):
+        ap.add_argument("--telemetry-dir", help="Directory of production HTTP snapshot JSONL files")
     if cmd in ("slice", "blast-radius"):
         ap.add_argument("--strict-exit", action="store_true", help="Exit 1 when target is not found (ok=False)")
     if cmd in ("diff-impact", "tests-for", "pack", "invariants"):
@@ -3559,11 +3612,15 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--base", default="origin/main", help="Git base ref (default: origin/main)")
         ap.add_argument("--staged", action="store_true", help="Inspect only staged git diff")
         ap.add_argument("--cmd", action="store_true", help="Print only the runnable Hetzner hz verify command")
+        ap.add_argument("--cross-repo", action="store_true", help="Include tests in verified consumer repos")
+        ap.add_argument("--max-slot-s", type=int, help="Pack tests into Hetzner slots of 1 to 120 seconds")
+        ap.add_argument("--timings", help="Test file to elapsed seconds JSON for slot estimates")
     elif cmd == "pack":
         ap.add_argument("--diff", action="store_true", help="Include git diff-impact lineage")
         ap.add_argument("--base", default="origin/main")
         ap.add_argument("--staged", action="store_true")
-        ap.add_argument("--budget", type=int, default=4000, help="Token budget for packed Markdown (default: 4000)")
+        ap.add_argument("--budget", type=int, default=1500, help="Token budget for packed Markdown (default: 1500)")
+        ap.add_argument("--no-fsfs", action="store_true", help="Skip offline ADR and runbook lookup")
     elif cmd == "risk-rank":
         ap.add_argument("--top", type=int, default=20, help="Number of highest-risk files to return (default: 20)")
     elif cmd == "overlay":
@@ -3575,6 +3632,21 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     raw_root = args.root
     root = Path(raw_root)
     info = check_cleanroom(root=root, raw_root=raw_root)
+    for label in ("fleet_graph", "telemetry_dir", "timings"):
+        value = getattr(args, label, None)
+        if value is not None:
+            _check_path_cleanroom(value, label)
+    if cmd == "tests-for":
+        if args.max_slot_s is not None and not 1 <= args.max_slot_s <= 120:
+            ap.error("--max-slot-s must be between 1 and 120")
+        if args.timings and args.max_slot_s is None:
+            ap.error("--timings requires --max-slot-s")
+    if cmd in ("pack", "diff-impact", "invariants") or cmd == "tests-for" and (args.cross_repo or args.fleet_graph):
+        _load_section("_69_context")
+        try:
+            args.fleet_data = _query_fleet(args)
+        except ValueError as exc:
+            ap.error(str(exc))
     if cmd in ("slice", "blast-radius") and _match_cleanroom(args.target):
         _refuse(f"target {args.target!r} matched clean-room token")
     if cmd in ("brief", "tests-for", "pack"):
@@ -3704,6 +3776,10 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
 def _run_graph_query(
     cmd: str, args: argparse.Namespace, root_res: Path, graph: dict, cache_hit: bool, diff_files: list[str] | None
 ) -> int:
+    if cmd in ("pack", "risk-rank", "tests-for"):
+        _load_section("_69_context")
+    if cmd in ("pack", "risk-rank"):
+        traffic = _route_traffic(graph["repo"], getattr(args, "telemetry_dir", None))
     if cmd in ("slice", "blast-radius", "brief", "tests-for", "pack"):
         _load_section("_70_lookup")
     if cmd in ("brief", "tests-for", "pack", "diff-impact", "invariants"):
@@ -3811,6 +3887,8 @@ def _run_graph_query(
         else:
             print(f"Diff impact in `{res['repo']}` (changed={res['changed_count']}, cache_hit={cache_hit})")
             print(f"  Review tier {res['review_tier']}")
+            if res.get("xrepo_callers") or res.get("xrepo_providers"):
+                print("\n".join(_peer_lines(res)))
             if res["risk_flags"]:
                 print("  Risk flags: ", ", ".join(res["risk_flags"]))
             if res["impacted_routes"]:
@@ -3837,23 +3915,35 @@ def _run_graph_query(
         return 0
 
     if cmd == "tests-for":
-        res = _query_tests_for(graph, targets=args.targets, diff_files=diff_files, root_res=root_res)
+        fleet = getattr(args, "fleet_data", {}) if getattr(args, "cross_repo", False) else None
+        res = _query_tests_for(graph, targets=args.targets, diff_files=diff_files, root_res=root_res, fleet=fleet)
         res["cache_hit"] = cache_hit
-        if args.cmd:
-            if res.get("hz_command"):
-                print(res["hz_command"])
-        elif args.json:
+        if getattr(args, "max_slot_s", None):
+            try:
+                _shard_tests(res, root_res, args.max_slot_s, args.timings)
+                for consumer in res.get("cross_repo_tests", []):
+                    _shard_tests(consumer, None, args.max_slot_s, None)
+            except ValueError as exc:
+                sys.stderr.write(f"fleet-repo-map tests-for: {exc}\n")
+                return 1
+        if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
+        elif args.cmd:
+            for command in _test_commands(res):
+                print(command)
         else:
             print(f"Tests-for in `{res['repo']}` (targets={res['target_count']}, tests={res['affected_test_count']}, cache_hit={cache_hit})")
             for runner, tlist in sorted((res.get("by_runner") or {}).items()):
                 print(f"  {runner:11s} ({len(tlist)}): " + ", ".join(tlist[:10]))
-            if res.get("hz_command"):
-                print(f"  Command:    {res['hz_command']}")
+            for consumer in res.get("cross_repo_tests", []):
+                print(f"  {consumer['repo']} tests: " + ", ".join(consumer["files"]))
+            for command in _test_commands(res):
+                print(f"  Command:    {command}")
         return 0
 
     if cmd == "pack":
-        payload, md = _build_pack(graph, args.targets, diff_files=diff_files, budget_tokens=max(200, args.budget), root_res=root_res)
+        payload, md = _build_pack(graph, args.targets, diff_files=diff_files, budget_tokens=max(200, args.budget),
+                                  root_res=root_res, context_args=args, traffic=traffic)
         payload["cache_hit"] = cache_hit
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
@@ -3862,11 +3952,12 @@ def _run_graph_query(
         return 0
 
     if cmd == "risk-rank":
-        if isinstance(graph["nodes"]["routes"], _IndexedRoutes):
+        if isinstance(graph["nodes"]["routes"], _IndexedRoutes) and not traffic:
             res = dict(graph["_risk"])
             res["top"] = res["top"][:max(1, min(200, args.top))]
         else:
-            res = _compute_risk_rank(graph, top_n=args.top)
+            _load_section("_70_risk")
+            res = _compute_risk_rank(graph, top_n=args.top, traffic=traffic)
         res["cache_hit"] = cache_hit
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
@@ -3874,6 +3965,9 @@ def _run_graph_query(
             print(f"Risk rank `{res['repo']}` (top {len(res['top'])} of {res['total_scored']} scored, cache_hit={cache_hit})")
             for i, item in enumerate(res["top"], 1):
                 rsn = ", ".join(item["reasons"][:4])
+                for row in item.get("routes", []):
+                    if row["prod_hits"] is not None:
+                        rsn += f" · {row['route']} {row['traffic_band']} {row['prod_hits']}/{row['prod_window_days']:g}d"
                 print(f"  {i:2d}. [{item['score']:5.1f}] {item['file']} ({rsn})")
         return 0
 
@@ -3978,6 +4072,7 @@ def _split_subcommand_argv(raw_argv: list[str]) -> tuple[str | None, list[str]]:
         "--base", "--files", "--files-from", "--max-tokens", "--repo", "--sha", "--artifact",
         "--topology", "--markdown-out", "--telemetry", "--min-window-days", "--safelist",
         "--budget", "--top", "--only", "--exclude", "--allowlist", "--provider-root",
+        "--fleet-graph", "--telemetry-dir", "--max-slot-s", "--timings",
     }
     i = 0
     while i < len(raw_argv):

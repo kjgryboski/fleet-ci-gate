@@ -64,6 +64,42 @@ For example, `fleet-repo-map fleet-impact propvault:/api/export/rules --json`
 lists verified callers in `cross_repo_consumers`. Query a caller file to see
 its `cross_repo_providers`.
 
+## Context and test selection
+
+`pack` and `diff-impact` read `~/.local/state/fleet-repo-map/fleet-graph.json`
+when present. Use `--fleet-graph PATH` to select another file. Verified HTTP,
+mobile, Supabase and vault-core links appear in `xrepo_callers` and
+`xrepo_providers`. The state directory follows `FLEET_REPO_MAP_STATE_DIR`.
+Optional local context is read at query time, including on SQLite hits.
+
+`pack` defaults to an estimated 1,500 Markdown tokens (four characters per
+token). JSON retains the structured details. Outside CI, an existing local
+`fsfs` index can add up to three ADR or runbook paths. The offline search has
+a 500 ms timeout. Set `FSFS_INDEX_DIR` to point at the index or pass
+`--no-fsfs` to disable lookup.
+
+`pack` and `risk-rank` read `telemetry/<repo>-snapshots.jsonl` under the state
+directory, or use `--telemetry-dir DIR`. Exact HTTP buckets use the latest
+observation per interval and skip overlaps. Without buckets the latest
+`http_window_days` snapshot wins. A route is hot at 100 or more hits per
+observed day, warm below that with positive traffic, cold at an explicit zero,
+and unobserved without counts. A hot untested route adds 20 risk points once
+per file.
+
+```sh
+fleet-repo-map pack src/app/api/export/rules/route.ts
+fleet-repo-map tests-for --base origin/main --cross-repo --max-slot-s 90 --cmd
+```
+
+`--cross-repo` lists consumer test files and commands in `cross_repo_tests`.
+Printed commands assume sibling checkouts named after their repos. Review
+runner selection in the consumer checkout. `--max-slot-s` groups runnable
+tests into independent `hz --time 2m` commands. JSON includes `sharded_cmds`
+and per-shard estimates. `--timings PATH` overrides `test-timings/<repo>.json`,
+a mapping from test file to seconds. Unknown durations cost three seconds.
+An indivisible suite or package can exceed a slot and is marked `over_budget`.
+Swift tests remain listed separately for a compatible host.
+
 ## Runtime telemetry
 
 `fleet-repo-map overlay --telemetry telemetry.json --min-window-days 60 --json`

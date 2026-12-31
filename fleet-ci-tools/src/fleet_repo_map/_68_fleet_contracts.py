@@ -77,6 +77,9 @@ def _stitch_service_calls(loaded: dict) -> dict:
                     or target == repo or kind not in ("http", "mobile", "xrepo-supabase")):
                 continue
             edge = {"caller_repo": repo, "caller_file": call["file"], "kind": kind, "receiver_repo": target}
+            tests = graph["nodes"].get("files", {}).get(call["file"], {}).get("tested_by", [])
+            if tests:
+                edge["caller_tests"] = sorted({test for test in tests if _contract_file(test)})
             service = FLEET_SERVICE_REGISTRY.get(target)
             reason = ""
             if service is None:
@@ -131,6 +134,123 @@ def _stitch_service_calls(loaded: dict) -> dict:
                 edge["receiver_files"] = files
             contracts["mobile_contracts" if kind == "mobile" else "http_contracts"].append(edge)
     return contracts
+
+
+def _verified_edges(fleet: dict):
+    """Only project typed, verified edges, never diagnostic candidates or raw call text."""
+    contracts = fleet.get("contracts")
+    if not isinstance(contracts, dict):
+        return
+    for section, kind in zip(_VERIFIED_SECTIONS, ("http", "mobile", "xrepo-supabase")):
+        rows = contracts.get(section, [])
+        if not isinstance(rows, list):
+            continue
+        for edge in rows:
+            if not isinstance(edge, dict) or edge.get("verified") is not True:
+                continue
+            if not all(isinstance(edge.get(key), str) and _safe_repo_token(edge[key]) and edge[key] not in (".", "..")
+                       for key in ("caller_repo", "receiver_repo")) or not _contract_file(edge.get("caller_file")):
+                continue
+            if kind == "xrepo-supabase":
+                if not isinstance(edge.get("table"), str) or not _TABLE_LITERAL.fullmatch(edge["table"]):
+                    continue
+            else:
+                route = edge.get("route")
+                if (not isinstance(route, str) or "?" in route or "#" in route
+                        or not _normalized_fleet_path(route, edge["receiver_repo"])):
+                    continue
+            record = {key: edge[key] for key in ("caller_repo", "caller_file", "receiver_repo", "receiver_file",
+                                                "receiver_files", "caller_tests", "tested_by", "method") if key in edge}
+            target = "table" if kind == "xrepo-supabase" else "route"
+            yield {**record, "kind": kind, target: edge[target]}
+
+
+def _receiver_files(edge: dict) -> set[str]:
+    files = edge.get("receiver_files", [])
+    return {f for f in [edge.get("receiver_file"), *(files if isinstance(files, list) else [])] if _contract_file(f)}
+
+
+def _package_edges(graph: dict, fleet: dict, paths: set[str]):
+    """Join package import specs to the entrypoint and any known re-export sources."""
+    shared = (fleet.get("contracts") or {}).get("shared_packages", {})
+    if not isinstance(shared, dict):
+        return
+    for package in ("@kj/vault-core", "@kjgryboski/vault-core"):
+        info = shared.get(package)
+        if not isinstance(info, dict) or not isinstance(info.get("consumers"), dict):
+            continue
+        provider = info.get("provider_repo")
+        if not isinstance(provider, str) or not _safe_repo_token(provider) or provider in (".", ".."):
+            continue
+        local = provider == graph["repo"]
+        sources = graph.get("package_export_sources") if local else None
+        sources = sources or info.get("provider_export_sources", {})
+        exports = info.get("provider_exports", {})
+        if not isinstance(exports, dict) or not isinstance(sources, dict):
+            continue
+        for peer, imports in sorted(info["consumers"].items()):
+            if (not _safe_repo_token(peer) or peer in (".", "..") or not isinstance(imports, list)
+                    or not (local or peer == graph["repo"])):
+                continue
+            for row in imports:
+                if not isinstance(row, dict) or not _contract_file(row.get("file")):
+                    continue
+                specs = row.get("specs") or [row.get("spec", package)]
+                if not isinstance(specs, list):
+                    continue
+                for spec in specs:
+                    if not isinstance(spec, str) or not (spec == package or spec.startswith(package + "/")):
+                        continue
+                    sub = "." + spec[len(package):]
+                    if sub != "." and not _contract_file(sub[2:]):
+                        continue
+                    origins = sources.get(sub)
+                    if isinstance(origins, dict):
+                        files = {path for path in origins if _contract_file(path)}
+                    else:
+                        # Older fleet graphs only list source files with public exports.
+                        files = {path for path in exports if _contract_file(path)
+                                 and (sub == "." or Path(path).stem == Path(sub).name)}
+                        if not files and local and not exports and not sources:
+                            files = {path for path in paths if path.startswith("src/") and
+                                     (sub == "." or Path(path).stem == Path(sub).name)}
+                    yield {"caller_repo": peer, "caller_file": row["file"], "caller_tests": row.get("tested_by"),
+                           "receiver_repo": provider, "receiver_files": sorted(files | {"package.json"}),
+                           "kind": "package", "package": spec}
+
+
+def _context_edges(graph: dict, fleet: dict, paths, routes, tables):
+    """Return local direction and the underlying edge, retaining tests for tests-for."""
+    import itertools
+    if not fleet or not isinstance(fleet.get("contracts"), dict):
+        return
+    repo = graph["repo"]
+    paths = {p.removeprefix("./") for p in paths}
+    urls = {r["route"] for r in routes if r.get("route")}
+    paths.update(r["file"] for r in routes if r.get("file"))
+    for edge in itertools.chain(_verified_edges(fleet), _package_edges(graph, fleet, paths)):
+        if repo == edge["receiver_repo"]:
+            target = edge.get("route") or edge.get("table") or edge.get("package")
+            if (_receiver_files(edge) & paths or target in paths or target in urls or target in tables
+                    or "table" in edge and target.rsplit(".", 1)[-1] in paths):
+                yield "xrepo_callers", edge
+        if repo == edge["caller_repo"] and edge["caller_file"] in paths:
+            yield "xrepo_providers", edge
+
+
+def _context_peers(graph: dict, fleet: dict, paths, routes, tables) -> dict:
+    peers = {"xrepo_callers": set(), "xrepo_providers": set()}
+    for direction, edge in _context_edges(graph, fleet, paths, routes, tables):
+        inbound = direction == "xrepo_callers"
+        repo = edge["caller_repo" if inbound else "receiver_repo"]
+        target = edge.get("package") or edge.get("table") or edge["route"]
+        files = {edge["caller_file"]} if inbound else _receiver_files(edge)
+        if not inbound and edge["kind"] == "package" and len(files) > 1:
+            files.discard("package.json")
+        for file in files or {""}:
+            peers[direction].add((repo, file, edge["kind"], target))
+    return {key: [{"repo": r, "file": f, "kind": k, "target": t} for r, f, k, t in sorted(rows)]
+            for key, rows in peers.items()}
 
 
 def _service_markdown(contracts: dict) -> list[str]:
