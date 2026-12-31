@@ -786,6 +786,10 @@ def _git_changed_files(
                     return [], f"git status failed rc={r2.returncode}: {r2.stderr.decode('utf-8', errors='replace').strip()[:160]}"
                 changes = list(_status_records(r2.stdout))
             for xy, rel, old in changes:
+                # Status can collapse the deletion side of a rename. Retain
+                # visible sources even if the destination is passively pruned.
+                if old and "R" in xy and not _match_cleanroom(old):
+                    changed.add(old.replace("\\", "/"))
                 if _match_cleanroom(rel) or (old and _match_cleanroom(old)):
                     if not verified_repo or xy in ("??", "!!") or "T" in xy:
                         _refuse("git status path matched clean-room token")
@@ -1130,7 +1134,9 @@ def _render_diff_impact_markdown(res: dict) -> str:
             lines.append(f"| {label} | {values or 'none'} |")
         counts = res["invariants"]
         rules = ", ".join(f"`{rule}` ({n})" for rule, n in counts["by_rule"].items())
-        lines.append(f"| Invariants | {counts['errors']} errors · {counts['warnings']} warnings · "
+        errors = "error" if counts["errors"] == 1 else "errors"
+        warnings = "warning" if counts["warnings"] == 1 else "warnings"
+        lines.append(f"| Invariants | {counts['errors']} {errors} · {counts['warnings']} {warnings} · "
                      f"{counts['suppressed']} allowed{' · ' + rules if rules else ''} |")
         lines.append("| Policy | `STANDING-AUTHORIZATIONS-ACTIVE.md` |")
     lines.append(f"| Risk flags | {', '.join(f'`{f}`' for f in flags) if flags else '`none`'} |")
@@ -3441,7 +3447,7 @@ def build_target_content(root_res: Path, target_rel: str, snap: dict, max_lines:
 SUBCOMMANDS = (
     "graph", "slice", "blast-radius", "diff-impact", "brief", "health", "hydrate",
     "fleet-graph", "fleet-impact", "overlay", "capabilities",
-    "tests-for", "pack", "risk-rank", "invariants",
+    "tests-for", "pack", "risk-rank", "invariants", "env-audit",
 )
 
 
@@ -3612,6 +3618,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--no-cache", action="store_true")
     if cmd == "graph":
         ap.add_argument("--output", default=None, help="Write unified repo-graph.json to path")
+    if cmd == "env-audit":
+        ap.add_argument("--plan", required=True, help="Names-only Infisical sync-plan-v2 or repos JSON file")
     if cmd in ("pack", "diff-impact", "tests-for", "invariants", "health"):
         ap.add_argument("--fleet-graph", help="Local fleet-graph.json with verified contracts")
     if cmd in ("pack", "risk-rank"):
@@ -3671,10 +3679,17 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     raw_root = args.root
     root = Path(raw_root)
     info = check_cleanroom(root=root, raw_root=raw_root)
-    for label in ("fleet_graph", "telemetry_dir", "timings"):
+    for label in ("fleet_graph", "telemetry_dir", "timings", "plan"):
         value = getattr(args, label, None)
         if value is not None:
             _check_path_cleanroom(value, label)
+    if cmd == "env-audit":
+        _load_section("_66_env_audit")
+        try:
+            args.env_plan = _read_environment_plan(Path(args.plan))
+        except (OSError, ValueError, RecursionError):
+            sys.stderr.write("fleet-repo-map: --plan must be readable names-only plan JSON\n")
+            return 1
     if cmd == "tests-for":
         if args.max_slot_s is not None and not 1 <= args.max_slot_s <= 120:
             ap.error("--max-slot-s must be between 1 and 120")
@@ -3817,6 +3832,9 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
 def _run_graph_query(
     cmd: str, args: argparse.Namespace, root_res: Path, graph: dict, cache_hit: bool, diff_files: list[str] | None
 ) -> int:
+    if cmd == "env-audit":
+        _load_section("_66_env_audit")
+        return _run_environment_audit(graph, args, cache_hit)
     if cmd in ("pack", "risk-rank", "tests-for"):
         _load_section("_69_context")
     if cmd in ("pack", "risk-rank"):
@@ -4123,7 +4141,7 @@ def _split_subcommand_argv(raw_argv: list[str]) -> tuple[str | None, list[str]]:
         "--base", "--files", "--files-from", "--max-tokens", "--repo", "--sha", "--artifact",
         "--topology", "--markdown-out", "--telemetry", "--min-window-days", "--safelist",
         "--budget", "--top", "--only", "--exclude", "--allowlist", "--provider-root",
-        "--fleet-graph", "--telemetry-dir", "--max-slot-s", "--timings",
+        "--fleet-graph", "--telemetry-dir", "--max-slot-s", "--timings", "--plan",
     }
     i = 0
     while i < len(raw_argv):

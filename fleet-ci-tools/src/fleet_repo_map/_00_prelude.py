@@ -77,7 +77,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-TOOL_VERSION = "2.8.0"
+TOOL_VERSION = "2.9.0"
 VERSION = TOOL_VERSION
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -172,7 +172,7 @@ def _ensure_cold_modules(*, incremental: bool = False) -> None:
     _load_section("_00_source")
     if incremental:
         # The overlay requests the other extractors only when their inputs change.
-        required = ("_30_code_graph", "_30_external", "_40_sql_routes", "_40_nodes", "_50_overlay_inc")
+        required = ("_30_code_graph", "_30_external", "_30_env", "_40_sql_routes", "_40_nodes", "_50_overlay_inc")
     else:
         required = tuple(k for k in _EMBEDDED if k.startswith(("_10_", "_30_", "_40_", "_50_")))
     for name in required:

@@ -19,7 +19,7 @@ the binaries. Keep the three commands together. `route-auth-map` reads the adjac
 module, the combined program and the source strings recovered from its syntax
 tree. It also verifies the executable byte for byte.
 
-## Reading a 2.8 graph
+## Reading a 2.9 graph
 
 Graph schema 1 keeps the existing top-level keys. `stats.api_routes` counts HTTP
 routes across App Router, Pages Router and standalone Node and Python servers.
@@ -66,6 +66,29 @@ views are in `nodes.sql_views` with their referenced tables, views and service
 files. For example, `fleet-repo-map pack duckdb.v_orders --json` follows a
 view to its underlying streams.
 
+## Environment references and names-only plans
+
+`nodes.env_vars` maps a static variable name to its sorted caller files.
+The graph records reads in TypeScript, JavaScript, Go, Python, Rust, Swift
+and PowerShell. Only names matching `[A-Z][A-Z0-9_]{2,}` are eligible.
+The analyzer skips dynamic names and clean-room identifiers. It never
+reads environment values or dotenv files to populate this field.
+
+`fleet-repo-map env-audit --plan names.json --json` compares the current
+repository with a names-only plan such as
+`{"repos":{"demo":["API_REGION","WORKER_QUEUE"]}}`. Infisical sync-plan-v2
+exports use active project syncs' `expected_keys` and `secret_references`
+keys. An explicit sync repository selects the destination. Dropped syncs
+and counts without names do not contribute keys.
+
+`missing_from_plan` lists code references absent from that plan.
+`unreferenced_in_code` lists planned names without a static read. Check
+dynamic lookups and platform-provided variables before retiring a name.
+`repo_in_plan` distinguishes a missing repository from an empty entry.
+Differences are informational. Invalid or value-bearing plans fail with
+exit 1, and a clean-room token anywhere in the plan triggers exit 2.
+Plan data stays out of the graph and caches, including after hydration.
+
 ## Cross-repository contracts
 
 `nodes.external_http_calls` holds up to 200 distinct calls per repository.
@@ -74,7 +97,7 @@ Supabase calls group literal table names by client destination and caller file.
 Relative paths without a known origin can still contribute to local `ui_callers`.
 
 `fleet-repo-map fleet-graph --json --markdown-out FLEET-CONTRACT-GRAPH.md`
-joins complete, hydrated schema-1 graphs from 2.3.x through 2.8.x.
+joins complete, hydrated schema-1 graphs from 2.3.x through 2.9.x.
 `http_contracts`, `mobile_contracts` and `xrepo_supabase` contain verified
 matches. `external_webhooks` lists known inbound providers. Missing, ambiguous
 and external targets stay in `unverified_or_external_http` for diagnosis.
@@ -165,7 +188,7 @@ Incomplete or sparse graphs cannot produce zero-hit candidates.
 
 ## Incremental repository maps
 
-With a complete 2.8.x CI graph, live queries use HEAD or the main merge base and
+With a complete 2.9.x CI graph, live queries use HEAD or the main merge base and
 reparse up to 50 changed files and affected dependents. Parser changes, sparse
 checkouts, discovery inputs, server dispatch or database schema changes,
 and changes that can invalidate global resolution

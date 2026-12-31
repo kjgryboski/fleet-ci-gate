@@ -94,6 +94,10 @@ class PassivePaths(RepoCase):
         self.git("mv", paths[0], "guide.md")
         change = self.cli("diff-impact", "--base", "HEAD")
         self.assertIn("guide.md", [r["file"] for r in change["changed_files"]])
+        self.commit()
+        self.git("mv", "guide.md", paths[0])
+        change = self.cli("diff-impact", "--base", "HEAD")
+        self.assertEqual([r["file"] for r in change["changed_files"]], ["guide.md"])
         for path in paths:
             self.cli("diff-impact", "--files", path, rc=2)
             self.cli("diff-impact", "--files-from", "-", stdin=os.fsencode(path), rc=2)

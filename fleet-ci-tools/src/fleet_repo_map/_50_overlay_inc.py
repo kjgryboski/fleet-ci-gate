@@ -608,6 +608,10 @@ def _apply_incremental_overlay(
         graph["nodes"]["external_http_calls"] = _project_external_calls(
             [row for row in external if row["file"] not in touched] + cg["external_http_calls"]
         )
+        callers = {name: set(paths) - touched for name, paths in graph["nodes"]["env_vars"].items()}
+        for name, paths in cg["env_vars"].items():
+            callers.setdefault(name, set()).update(paths)
+        graph["nodes"]["env_vars"] = _environment_projection(callers)
         if cg["client_route_calls"] is not None:
             calls = [row for row in graph.get("client_route_calls", []) if row["file"] not in touched]
             graph["client_route_calls"] = sorted(calls + cg["client_route_calls"], key=_client_call_key)

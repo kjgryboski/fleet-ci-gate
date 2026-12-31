@@ -81,7 +81,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-TOOL_VERSION = "2.8.0"
+TOOL_VERSION = "2.9.0"
 VERSION = TOOL_VERSION
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -176,7 +176,7 @@ def _ensure_cold_modules(*, incremental: bool = False) -> None:
     _load_section("_00_source")
     if incremental:
         # The overlay requests the other extractors only when their inputs change.
-        required = ("_30_code_graph", "_30_external", "_40_sql_routes", "_40_nodes", "_50_overlay_inc")
+        required = ("_30_code_graph", "_30_external", "_30_env", "_40_sql_routes", "_40_nodes", "_50_overlay_inc")
     else:
         required = tuple(k for k in _EMBEDDED if k.startswith(("_10_", "_30_", "_40_", "_50_")))
     for name in required:
@@ -1489,7 +1489,7 @@ def _inspect_python_swift_design(root_res: Path, files: list[str], stacks: list[
 # `slice` and `blast-radius` Subcommands.
 # ===========================================================================
 GRAPH_SCHEMA_VERSION = 1
-LIVE_CACHE_VERSION = 10
+LIVE_CACHE_VERSION = 11
 
 def _safe_int_env(key: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(key, "").strip()
@@ -2201,7 +2201,23 @@ def _ci_cache_filename(repo_name: str, head_sha: str) -> str | None:
     return f"{rn}-{head_sha[:12].lower()}.json.gz"
 
 
-def _check_external_nodes(graph: dict) -> None:
+_ENV_KEY = re.compile(r"[A-Z][A-Z0-9_]{2,}")
+
+
+def _valid_env_vars(items: object) -> bool:
+    """Hydrated rows must be names and source paths only, even on a cache hit."""
+    _check_cleanroom_strings(items, "environment references")
+    return isinstance(items, dict) and all(
+        isinstance(name, str) and _ENV_KEY.fullmatch(name)
+        and isinstance(paths, list) and paths and all(
+            isinstance(path, str) and _validate_rel_spec(path) == path
+            and path.endswith((*ROUTE_CODE_EXTS, ".astro", ".go", ".py", ".rs", ".swift", ".ps1"))
+            for path in paths
+        ) for name, paths in items.items()
+    )
+
+
+def _check_external_nodes(graph: dict) -> bool:
     """CI, live and delta graphs all cross the same decoded-data boundary."""
     nodes = graph.get("nodes")
     facts = graph.get("analysis")
@@ -2210,6 +2226,7 @@ def _check_external_nodes(graph: dict) -> None:
         _check_cleanroom_strings(nodes.get("external_http_calls"), "external calls")
     if isinstance(facts, dict):
         _check_cleanroom_strings(facts.get("supabase_clients"), "Supabase clients")
+    return not isinstance(nodes, dict) or _valid_env_vars(nodes.get("env_vars", {}))
 
 
 def _tool_version_compatible(
@@ -2392,8 +2409,8 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
             payload = data.get("payload")
             if kind == "graph" and isinstance(payload, dict):
                 record = payload.get("_ci_delta", payload)
-                if isinstance(record, dict):
-                    _check_external_nodes(record)
+                if isinstance(record, dict) and not _check_external_nodes(record):
+                    continue
             if kind == "graph" and isinstance(payload, dict) and "_ci_delta" in payload:
                 _load_section("_50_overlay_inc")
                 return _replay_cached_overlay(payload)
@@ -2554,7 +2571,8 @@ def _validate_ci_graph_obj(
     """
     if not isinstance(obj, dict):
         return None
-    _check_external_nodes(obj)
+    if not _check_external_nodes(obj):
+        return None
     if (
         type(obj.get("schema_version")) is not int or obj["schema_version"] != GRAPH_SCHEMA_VERSION
         or not _tool_version_compatible(
@@ -5707,6 +5725,15 @@ def _extract_code_graph(
     _check_cleanroom_strings(FLEET_SERVICE_REGISTRY, "fleet service registry")
     external_calls = []
     remote_tables = {}
+    env_vars: dict[str, set[str]] = collections.defaultdict(set)
+
+    def record_env(rel, names):
+        found = False
+        for name in names:
+            if _ENV_KEY.fullmatch(name) and not _match_cleanroom(name):
+                env_vars[name].add(rel)
+                found = True
+        return found
 
     def requests_for(rel, requests):
         found = [call for url, method in requests if (call := _http_call(rel, url, method))]
@@ -5767,6 +5794,8 @@ def _extract_code_graph(
             lang_map[rel] = "swift"
         elif rel.endswith(".ps1"):
             text, _ = _safe_read_text_rel(root_res, rel, max_bytes=_EXTERNAL_MAX_BYTES)
+            if text and record_env(rel, _source_env_names("powershell", text)):
+                lang_map[rel] = "powershell"
             if text and _external_source(rel, text):
                 clean = re.sub(r"(?ms)<#.*?#>|^[ \t]*#[^\n]*", "", text)
                 if ("/" + rel).endswith("/scripts/ai-capacity-web-connector.ps1"):
@@ -5833,6 +5862,9 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            # An env key can change independently of the import/export signature.
+            if not declaration:
+                record_env(rel, _source_env_names("js", _astro_script_source(txt) if rel.endswith(".astro") else txt))
             # Match route-auth-map's leading directive, never a label or a string in a body.
             if "use server" in txt and re.match(
                 r"""^\s*(?:['"]use server['"])\s*;?""", _strip_ts_comments_preserve_strings(txt)
@@ -6162,6 +6194,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            record_env(rel, _source_env_names("go", txt))
             clean = _go_without_comments(txt)
             if _external_source(rel, txt) and ("_URL" in txt or "_ORIGIN" in txt or "://" in txt):
                 requests_for(rel, _simple_requests(clean))
@@ -6270,6 +6303,8 @@ def _extract_code_graph(
                 tree = ast.parse(txt, filename=rel)
             except SyntaxError:
                 continue
+            if "environ" in txt or "getenv" in txt:
+                record_env(rel, _python_env_names(tree))
             if _external_source(rel, txt) and ("_URL" in txt or "_ORIGIN" in txt or "://" in txt):
                 requests_for(rel, _python_fleet_requests(tree))
             exps: list[str] = []
@@ -6331,6 +6366,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            record_env(rel, _source_env_names("rust", txt))
             if refs := _rust_test_refs(rel, txt):
                 test_api_refs[rel].update(refs)
             exps = list(dict.fromkeys(m.group(1) for m in RUST_PUB_RE.finditer(txt)))[:16]
@@ -6369,6 +6405,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            record_env(rel, _source_env_names("swift", txt))
             swift_sources[rel] = (_strip_ts_comments_preserve_strings(txt), _external_source(rel, txt))
             exps = list(dict.fromkeys(m.group(1) for m in swift_decl_re.finditer(txt)))[:24]
             if exps:
@@ -6458,6 +6495,7 @@ def _extract_code_graph(
         "package_contract": _package_contract(package_name, entries, exports_map, public_reexports, files_set, ts_ctx),
         "client_route_calls": sorted(client_calls, key=_client_call_key) if openapi else None,
         "external_http_calls": _project_external_calls(external_calls),
+        "env_vars": _environment_projection(env_vars),
         "supabase_clients": remote_clients,
         "imported_by": {k: sorted(set(v)) for k, v in sorted(imported_by.items())},
         "exports": exports_map,
@@ -6955,6 +6993,95 @@ def _supabase_calls(records: dict, files: set[str], ts_ctx: dict, prior: dict, t
             calls.append({"kind": "xrepo-supabase", "target_service": service,
                           "file": rel, "tables": sorted(names)})
     return exported, calls
+'''
+
+# --- BEGIN MODULE: _36_env.py ---
+_EMBEDDED['_30_env'] = r'''# Scan only source already read by the code graph. Keep defaults, interpolated
+# values and dynamic keys out of every graph, including its incremental facts.
+_ENV_COMMENTS = r"//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|"
+_ENV_DOUBLE = r'"(?:\\[\s\S]|[^"\\])*"'
+_ENV_QUOTED = _ENV_DOUBLE + r"""|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`"""
+_ENV_JS = re.compile(
+    _ENV_COMMENTS + _ENV_QUOTED +
+    r"""|(?<![\w$.])process\s*\.\s*env\s*(?:\.\s*(\w+)(?![\w$])"""
+    r"""|\[\s*(["'`])(\w+)\2\s*\])(?!\s*=(?!=))"""
+)
+_ENV_GO = re.compile(
+    _ENV_COMMENTS + _ENV_QUOTED +
+    r'|(?<![\w.])os\s*\.\s*Getenv\s*\(\s*(["`])(\w+)\1\s*\)'
+)
+_ENV_RUST = re.compile(
+    _ENV_COMMENTS + r'r(#+)"[\s\S]*?"\1|' + _ENV_DOUBLE +
+    r'|\b(?:std\s*::\s*)?env\s*::\s*var\s*\(\s*"(\w+)"\s*\)'
+)
+_ENV_SWIFT = re.compile(
+    _ENV_COMMENTS + r'"""[\s\S]*?"""|' + _ENV_DOUBLE +
+    r'|\bProcessInfo\s*\.\s*processInfo\s*\.\s*environment\s*\[\s*"(\w+)"\s*\]'
+    r'|\bgetenv\s*\(\s*"(\w+)"\s*\)'
+)
+_ENV_PS = re.compile(
+    r"""<#.*?(?:#>|\Z)|#[^\n]*|'(?:''|[^'])*'|"(?:`.|[^"`])*"|"""
+    r"""(?<!`)\$(?i:env):(\w+)(?!\w|\s*=)""", re.S
+)
+_ENV_PS_INTERPOLATION = re.compile(r"(?<!`)\$(?i:env):(\w+)")
+
+
+def _source_env_names(lang: str, text: str):
+    """Yield static read operands. Quoted examples and comments are opaque."""
+    if lang == "powershell":
+        if "$env:" in text.lower():
+            for match in _ENV_PS.finditer(text):
+                if match[1]:
+                    yield match[1]
+                elif match[0].startswith('"'):
+                    yield from _ENV_PS_INTERPOLATION.findall(match[0])
+    elif lang == "js":
+        if "process" in text and "env" in text:
+            for match in _ENV_JS.finditer(text):
+                if match[1] or match[3]:
+                    yield match[1] or match[3]
+                elif match[0].startswith("`"):
+                    for expr in re.findall(r"(?<!\\)\$\{([^{}]*)\}", match[0]):
+                        yield from _source_env_names("js", expr)
+    elif lang == "go" and "Getenv" in text:
+        yield from (match[2] for match in _ENV_GO.finditer(text) if match[2])
+    elif lang == "rust" and "env" in text:
+        yield from (match[2] for match in _ENV_RUST.finditer(text) if match[2])
+    elif lang == "swift" and ("environment" in text or "getenv" in text):
+        for match in _ENV_SWIFT.finditer(text):
+            if match[1] or match[2]:
+                yield match[1] or match[2]
+
+
+def _python_env_names(tree):
+    import ast
+
+    def attribute(node, name):
+        return isinstance(node, ast.Attribute) and node.attr == name
+
+    def os_module(node):
+        return isinstance(node, ast.Name) and node.id == "os"
+
+    def environ(node):
+        return attribute(node, "environ") and os_module(node.value)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and environ(node.value):
+            key = node.slice
+        elif (isinstance(node, ast.Call) and node.args and
+              (attribute(node.func, "get") and environ(node.func.value)
+               or attribute(node.func, "getenv") and os_module(node.func.value))):
+            key = node.args[0]
+        else:
+            continue
+        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+            yield key.value
+
+
+def _environment_projection(callers: dict) -> dict:
+    return {name: sorted(paths) for name, paths in sorted(callers.items()) if paths}
+
+
 '''
 
 # --- BEGIN MODULE: _40_sql_routes.py ---
@@ -9358,6 +9485,7 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
             "files": file_nodes,
             "routes": routes_items,
             "external_http_calls": cg["external_http_calls"],
+            "env_vars": cg["env_vars"],
             "sql_rpcs": sql_rpcs_out,
             "sql_tables": sql_tables_out,
             **({"sql_views": sql_views_out} if sql_views_out else {}),
@@ -10015,6 +10143,10 @@ def _apply_incremental_overlay(
         graph["nodes"]["external_http_calls"] = _project_external_calls(
             [row for row in external if row["file"] not in touched] + cg["external_http_calls"]
         )
+        callers = {name: set(paths) - touched for name, paths in graph["nodes"]["env_vars"].items()}
+        for name, paths in cg["env_vars"].items():
+            callers.setdefault(name, set()).update(paths)
+        graph["nodes"]["env_vars"] = _environment_projection(callers)
         if cg["client_route_calls"] is not None:
             calls = [row for row in graph.get("client_route_calls", []) if row["file"] not in touched]
             graph["client_route_calls"] = sorted(calls + cg["client_route_calls"], key=_client_call_key)
@@ -10089,14 +10221,14 @@ except ImportError:  # Python builds without _sqlite3 can still run every comman
     sqlite3 = None
 
 
-SQLITE_IDX_SCHEMA_VERSION = 2
+SQLITE_IDX_SCHEMA_VERSION = 3
 SQLITE_CACHE_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_FILES", 4, 1)
 SQLITE_CACHE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_MB", 60, 1) * 1024 * 1024
 SQLITE_CACHE_TTL_S = 14 * 86400
 # Evict both the original SHA-only names and worktree-specific CI names.
 SQLITE_CACHE_FILE_RE = re.compile(r"^graph-idx-(?:ci-[A-Za-z0-9._-]+-[0-9a-f]{12}(?:-[0-9a-f]{12})?|live-[0-9a-f]{24})\.sqlite$")
 INDEXED_COMMANDS = frozenset({
-    "health", "risk-rank", "slice", "blast-radius", "diff-impact", "tests-for", "pack", "brief",
+    "health", "risk-rank", "slice", "blast-radius", "diff-impact", "tests-for", "pack", "brief", "env-audit",
 })
 _INDEX_ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, AttributeError, OverflowError,
                  RecursionError) + ((sqlite3.Error,) if sqlite3 is not None else ())
@@ -10218,6 +10350,7 @@ PRAGMA synchronous=OFF;
 PRAGMA temp_store=MEMORY;
 PRAGMA trusted_schema=OFF;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE env_vars (name TEXT PRIMARY KEY, callers TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE files (key TEXT PRIMARY KEY, data TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE file_edges (src TEXT, kind TEXT, dst TEXT, PRIMARY KEY(src, kind, dst)) WITHOUT ROWID;
 CREATE INDEX edges_reverse ON file_edges(dst, kind, src);
@@ -10269,6 +10402,12 @@ def _populate_index(db, key: str, fp: str, graph: dict, live_stamp: str) -> None
         "risk_rank_top200_json": _index_json(_compute_risk_rank(graph, top_n=200)),
     }
     db.executemany("INSERT INTO meta VALUES (?,?)", meta.items())
+    env_vars = nodes.get("env_vars", {})
+    if not _valid_env_vars(env_vars):
+        raise ValueError("invalid environment references")
+    db.executemany("INSERT INTO env_vars VALUES (?,?)", (
+        (name, _index_json(paths)) for name, paths in env_vars.items()
+    ))
     reverse = ("imported_by", "tested_by")
     db.executemany("INSERT INTO files VALUES (?,?)", (
         (name, _index_json({k: v for k, v in node.items() if k not in reverse}))
@@ -10489,6 +10628,11 @@ def _indexed_graph(db, key: str, fp: str, cmd: str, head_sha: str | None, live_s
     if not isinstance(calls, list) or len(calls) > EXTERNAL_CALL_LIMIT or not all(isinstance(c, dict) for c in calls):
         raise ValueError("invalid external calls")
     graph["nodes"]["external_http_calls"] = calls
+    if cmd == "env-audit":
+        env_vars = {name: json.loads(paths) for name, paths in db.execute("SELECT name,callers FROM env_vars")}
+        if not _valid_env_vars(env_vars):
+            raise ValueError("invalid environment references")
+        graph["nodes"]["env_vars"] = env_vars
     return graph
 
 
@@ -11206,6 +11350,115 @@ def _health_ratchet(graph: dict, root: Path, args, health: dict) -> dict:
             violations.append({"metric": name, "limit": limit, "actual": value, "delta": round(value - limit, 4)})
     return {"ok": not violations and not health["incomplete"], "limits": limits,
             "actual": {key: current[key] for key in limits}, "violations": violations}
+
+
+'''
+
+# --- BEGIN MODULE: _66_env_audit.py ---
+_EMBEDDED['_66_env_audit'] = r'''def _read_environment_plan(path: Path) -> dict[str, set[str]]:
+    """Decode a names-only plan once. No plan contents enter graph storage."""
+    raw, _ = _safe_read_external_bytes(path, "--plan", 16 * 1024 * 1024)
+    if raw is None:
+        raise ValueError
+    text = raw.decode("utf-8")
+    _check_cleanroom_strings(text, "environment plan")
+    invalid = False
+
+    def pairs(items):
+        nonlocal invalid
+        obj = {}
+        for field, value in items:
+            if field in obj:
+                # Do not let a duplicate hide an escaped token.
+                _check_cleanroom_strings(obj[field], "environment plan")
+                invalid = True
+            compact = field.lower().replace("_", "").replace("-", "")
+            if compact in ("value", "values", "secretvalue", "secretvalues", "plaintext"):
+                invalid = True
+            if compact == "valuesincluded" and value is not False:
+                invalid = True
+            obj[field] = value
+        return obj
+
+    plan = json.loads(text, object_pairs_hook=pairs)
+    _check_cleanroom_strings(plan, "environment plan")
+    if invalid or not isinstance(plan, dict) or ("repos" in plan) == ("projects" in plan):
+        raise ValueError
+
+    groups: dict[str, set[str]] = {}
+
+    def add(repo, names):
+        if not isinstance(repo, str) or not re.fullmatch(r"(?:[\w.-]+/)?[\w.-]+", repo):
+            raise ValueError
+        if not isinstance(names, list) or not all(isinstance(k, str) and _ENV_KEY.fullmatch(k) for k in names):
+            raise ValueError
+        groups.setdefault(repo.rsplit("/", 1)[-1].lower(), set()).update(names)
+
+    if "repos" in plan:
+        if not isinstance(plan["repos"], dict):
+            raise ValueError
+        for repo, names in plan["repos"].items():
+            add(repo, names)
+        return groups
+
+    # Infisical sync-plan-v2. Only active destinations declare expected keys.
+    # Dropped syncs, paths, counts and reference expressions are not key names.
+    if not isinstance(plan["projects"], dict) or not isinstance(plan.get("secret_references", []), list):
+        raise ValueError
+    for project, spec in plan["projects"].items():
+        if not isinstance(spec, dict) or not isinstance(spec.get("syncs", []), list):
+            raise ValueError
+        slug = spec.get("project_slug") or project
+        add(slug, [])
+        for sync in spec.get("syncs", []):
+            if not isinstance(sync, dict):
+                raise ValueError
+            names = sync.get("expected_keys", [])
+            add(sync.get("repo") or slug, names)
+            if not sync.get("repo") and sync.get("project"):
+                add(sync["project"], names)
+    for ref in plan.get("secret_references", []):
+        if not isinstance(ref, dict):
+            raise ValueError
+        add(ref.get("project"), [ref.get("key")])
+    return groups
+
+
+def _environment_audit(graph: dict, plan: dict[str, set[str]]) -> dict:
+    repo = graph["repo"]
+    callers = graph["nodes"].get("env_vars")
+    _check_cleanroom_strings(repo, "environment audit")
+    if not _valid_env_vars(callers) or graph.get("incomplete") or graph.get("sparse") is not None:
+        raise ValueError
+    planned = plan.get(repo.lower(), set())
+    code = set(callers)
+    return {
+        "repo": repo, "tool_version": VERSION, "repo_in_plan": repo.lower() in plan,
+        "referenced_count": len(code), "planned_count": len(planned),
+        "missing_from_plan": sorted(code - planned),
+        "unreferenced_in_code": sorted(planned - code),
+    }
+
+
+def _run_environment_audit(graph, args, cache_hit) -> int:
+    try:
+        result = _environment_audit(graph, args.env_plan)
+    except ValueError:
+        sys.stderr.write("fleet-repo-map: env-audit needs a complete graph with environment references\n")
+        return 1
+    result["cache_hit"] = cache_hit
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"Environment audit for {result['repo']} ({result['referenced_count']} referenced, "
+              f"{result['planned_count']} planned)")
+        if not result["repo_in_plan"]:
+            print("Repository absent from plan")
+        for key in ("missing_from_plan", "unreferenced_in_code"):
+            print(f"{key} ({len(result[key])})")
+            for name in result[key]:
+                print(f"  {name}")
+    return 0
 
 
 '''
@@ -12574,6 +12827,10 @@ def _git_changed_files(
                     return [], f"git status failed rc={r2.returncode}: {r2.stderr.decode('utf-8', errors='replace').strip()[:160]}"
                 changes = list(_status_records(r2.stdout))
             for xy, rel, old in changes:
+                # Status can collapse the deletion side of a rename. Retain
+                # visible sources even if the destination is passively pruned.
+                if old and "R" in xy and not _match_cleanroom(old):
+                    changed.add(old.replace("\\", "/"))
                 if _match_cleanroom(rel) or (old and _match_cleanroom(old)):
                     if not verified_repo or xy in ("??", "!!") or "T" in xy:
                         _refuse("git status path matched clean-room token")
@@ -12917,7 +13174,9 @@ def _render_diff_impact_markdown(res: dict) -> str:
             lines.append(f"| {label} | {values or 'none'} |")
         counts = res["invariants"]
         rules = ", ".join(f"`{rule}` ({n})" for rule, n in counts["by_rule"].items())
-        lines.append(f"| Invariants | {counts['errors']} errors · {counts['warnings']} warnings · "
+        errors = "error" if counts["errors"] == 1 else "errors"
+        warnings = "warning" if counts["warnings"] == 1 else "warnings"
+        lines.append(f"| Invariants | {counts['errors']} {errors} · {counts['warnings']} {warnings} · "
                      f"{counts['suppressed']} allowed{' · ' + rules if rules else ''} |")
         lines.append("| Policy | `STANDING-AUTHORIZATIONS-ACTIVE.md` |")
     lines.append(f"| Risk flags | {', '.join(f'`{f}`' for f in flags) if flags else '`none`'} |")
@@ -15223,7 +15482,7 @@ def build_target_content(root_res: Path, target_rel: str, snap: dict, max_lines:
 SUBCOMMANDS = (
     "graph", "slice", "blast-radius", "diff-impact", "brief", "health", "hydrate",
     "fleet-graph", "fleet-impact", "overlay", "capabilities",
-    "tests-for", "pack", "risk-rank", "invariants",
+    "tests-for", "pack", "risk-rank", "invariants", "env-audit",
 )
 
 
@@ -15393,6 +15652,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--no-cache", action="store_true")
     if cmd == "graph":
         ap.add_argument("--output", default=None, help="Write unified repo-graph.json to path")
+    if cmd == "env-audit":
+        ap.add_argument("--plan", required=True, help="Names-only Infisical sync-plan-v2 or repos JSON file")
     if cmd in ("pack", "diff-impact", "tests-for", "invariants", "health"):
         ap.add_argument("--fleet-graph", help="Local fleet-graph.json with verified contracts")
     if cmd in ("pack", "risk-rank"):
@@ -15452,10 +15713,17 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     raw_root = args.root
     root = Path(raw_root)
     info = check_cleanroom(root=root, raw_root=raw_root)
-    for label in ("fleet_graph", "telemetry_dir", "timings"):
+    for label in ("fleet_graph", "telemetry_dir", "timings", "plan"):
         value = getattr(args, label, None)
         if value is not None:
             _check_path_cleanroom(value, label)
+    if cmd == "env-audit":
+        _load_section("_66_env_audit")
+        try:
+            args.env_plan = _read_environment_plan(Path(args.plan))
+        except (OSError, ValueError, RecursionError):
+            sys.stderr.write("fleet-repo-map: --plan must be readable names-only plan JSON\n")
+            return 1
     if cmd == "tests-for":
         if args.max_slot_s is not None and not 1 <= args.max_slot_s <= 120:
             ap.error("--max-slot-s must be between 1 and 120")
@@ -15598,6 +15866,9 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
 def _run_graph_query(
     cmd: str, args: argparse.Namespace, root_res: Path, graph: dict, cache_hit: bool, diff_files: list[str] | None
 ) -> int:
+    if cmd == "env-audit":
+        _load_section("_66_env_audit")
+        return _run_environment_audit(graph, args, cache_hit)
     if cmd in ("pack", "risk-rank", "tests-for"):
         _load_section("_69_context")
     if cmd in ("pack", "risk-rank"):
@@ -15904,7 +16175,7 @@ def _split_subcommand_argv(raw_argv: list[str]) -> tuple[str | None, list[str]]:
         "--base", "--files", "--files-from", "--max-tokens", "--repo", "--sha", "--artifact",
         "--topology", "--markdown-out", "--telemetry", "--min-window-days", "--safelist",
         "--budget", "--top", "--only", "--exclude", "--allowlist", "--provider-root",
-        "--fleet-graph", "--telemetry-dir", "--max-slot-s", "--timings",
+        "--fleet-graph", "--telemetry-dir", "--max-slot-s", "--timings", "--plan",
     }
     i = 0
     while i < len(raw_argv):

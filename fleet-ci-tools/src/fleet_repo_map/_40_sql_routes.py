@@ -2404,6 +2404,7 @@ def _build_cold_graph(
             "files": file_nodes,
             "routes": routes_items,
             "external_http_calls": cg["external_http_calls"],
+            "env_vars": cg["env_vars"],
             "sql_rpcs": sql_rpcs_out,
             "sql_tables": sql_tables_out,
             **({"sql_views": sql_views_out} if sql_views_out else {}),

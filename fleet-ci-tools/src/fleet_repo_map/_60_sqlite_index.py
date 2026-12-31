@@ -7,14 +7,14 @@ except ImportError:  # Python builds without _sqlite3 can still run every comman
     sqlite3 = None
 
 
-SQLITE_IDX_SCHEMA_VERSION = 2
+SQLITE_IDX_SCHEMA_VERSION = 3
 SQLITE_CACHE_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_FILES", 4, 1)
 SQLITE_CACHE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_MB", 60, 1) * 1024 * 1024
 SQLITE_CACHE_TTL_S = 14 * 86400
 # Evict both the original SHA-only names and worktree-specific CI names.
 SQLITE_CACHE_FILE_RE = re.compile(r"^graph-idx-(?:ci-[A-Za-z0-9._-]+-[0-9a-f]{12}(?:-[0-9a-f]{12})?|live-[0-9a-f]{24})\.sqlite$")
 INDEXED_COMMANDS = frozenset({
-    "health", "risk-rank", "slice", "blast-radius", "diff-impact", "tests-for", "pack", "brief",
+    "health", "risk-rank", "slice", "blast-radius", "diff-impact", "tests-for", "pack", "brief", "env-audit",
 })
 _INDEX_ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, AttributeError, OverflowError,
                  RecursionError) + ((sqlite3.Error,) if sqlite3 is not None else ())
@@ -137,6 +137,7 @@ PRAGMA synchronous=OFF;
 PRAGMA temp_store=MEMORY;
 PRAGMA trusted_schema=OFF;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE env_vars (name TEXT PRIMARY KEY, callers TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE files (key TEXT PRIMARY KEY, data TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE file_edges (src TEXT, kind TEXT, dst TEXT, PRIMARY KEY(src, kind, dst)) WITHOUT ROWID;
 CREATE INDEX edges_reverse ON file_edges(dst, kind, src);
@@ -188,6 +189,12 @@ def _populate_index(db, key: str, fp: str, graph: dict, live_stamp: str) -> None
         "risk_rank_top200_json": _index_json(_compute_risk_rank(graph, top_n=200)),
     }
     db.executemany("INSERT INTO meta VALUES (?,?)", meta.items())
+    env_vars = nodes.get("env_vars", {})
+    if not _valid_env_vars(env_vars):
+        raise ValueError("invalid environment references")
+    db.executemany("INSERT INTO env_vars VALUES (?,?)", (
+        (name, _index_json(paths)) for name, paths in env_vars.items()
+    ))
     reverse = ("imported_by", "tested_by")
     db.executemany("INSERT INTO files VALUES (?,?)", (
         (name, _index_json({k: v for k, v in node.items() if k not in reverse}))
@@ -408,6 +415,11 @@ def _indexed_graph(db, key: str, fp: str, cmd: str, head_sha: str | None, live_s
     if not isinstance(calls, list) or len(calls) > EXTERNAL_CALL_LIMIT or not all(isinstance(c, dict) for c in calls):
         raise ValueError("invalid external calls")
     graph["nodes"]["external_http_calls"] = calls
+    if cmd == "env-audit":
+        env_vars = {name: json.loads(paths) for name, paths in db.execute("SELECT name,callers FROM env_vars")}
+        if not _valid_env_vars(env_vars):
+            raise ValueError("invalid environment references")
+        graph["nodes"]["env_vars"] = env_vars
     return graph
 
 

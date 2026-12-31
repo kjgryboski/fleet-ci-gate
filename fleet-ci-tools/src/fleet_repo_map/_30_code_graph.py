@@ -2682,6 +2682,15 @@ def _extract_code_graph(
     _check_cleanroom_strings(FLEET_SERVICE_REGISTRY, "fleet service registry")
     external_calls = []
     remote_tables = {}
+    env_vars: dict[str, set[str]] = collections.defaultdict(set)
+
+    def record_env(rel, names):
+        found = False
+        for name in names:
+            if _ENV_KEY.fullmatch(name) and not _match_cleanroom(name):
+                env_vars[name].add(rel)
+                found = True
+        return found
 
     def requests_for(rel, requests):
         found = [call for url, method in requests if (call := _http_call(rel, url, method))]
@@ -2742,6 +2751,8 @@ def _extract_code_graph(
             lang_map[rel] = "swift"
         elif rel.endswith(".ps1"):
             text, _ = _safe_read_text_rel(root_res, rel, max_bytes=_EXTERNAL_MAX_BYTES)
+            if text and record_env(rel, _source_env_names("powershell", text)):
+                lang_map[rel] = "powershell"
             if text and _external_source(rel, text):
                 clean = re.sub(r"(?ms)<#.*?#>|^[ \t]*#[^\n]*", "", text)
                 if ("/" + rel).endswith("/scripts/ai-capacity-web-connector.ps1"):
@@ -2808,6 +2819,9 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            # An env key can change independently of the import/export signature.
+            if not declaration:
+                record_env(rel, _source_env_names("js", _astro_script_source(txt) if rel.endswith(".astro") else txt))
             # Match route-auth-map's leading directive, never a label or a string in a body.
             if "use server" in txt and re.match(
                 r"""^\s*(?:['"]use server['"])\s*;?""", _strip_ts_comments_preserve_strings(txt)
@@ -3137,6 +3151,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            record_env(rel, _source_env_names("go", txt))
             clean = _go_without_comments(txt)
             if _external_source(rel, txt) and ("_URL" in txt or "_ORIGIN" in txt or "://" in txt):
                 requests_for(rel, _simple_requests(clean))
@@ -3245,6 +3260,8 @@ def _extract_code_graph(
                 tree = ast.parse(txt, filename=rel)
             except SyntaxError:
                 continue
+            if "environ" in txt or "getenv" in txt:
+                record_env(rel, _python_env_names(tree))
             if _external_source(rel, txt) and ("_URL" in txt or "_ORIGIN" in txt or "://" in txt):
                 requests_for(rel, _python_fleet_requests(tree))
             exps: list[str] = []
@@ -3306,6 +3323,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            record_env(rel, _source_env_names("rust", txt))
             if refs := _rust_test_refs(rel, txt):
                 test_api_refs[rel].update(refs)
             exps = list(dict.fromkeys(m.group(1) for m in RUST_PUB_RE.finditer(txt)))[:16]
@@ -3344,6 +3362,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            record_env(rel, _source_env_names("swift", txt))
             swift_sources[rel] = (_strip_ts_comments_preserve_strings(txt), _external_source(rel, txt))
             exps = list(dict.fromkeys(m.group(1) for m in swift_decl_re.finditer(txt)))[:24]
             if exps:
@@ -3433,6 +3452,7 @@ def _extract_code_graph(
         "package_contract": _package_contract(package_name, entries, exports_map, public_reexports, files_set, ts_ctx),
         "client_route_calls": sorted(client_calls, key=_client_call_key) if openapi else None,
         "external_http_calls": _project_external_calls(external_calls),
+        "env_vars": _environment_projection(env_vars),
         "supabase_clients": remote_clients,
         "imported_by": {k: sorted(set(v)) for k, v in sorted(imported_by.items())},
         "exports": exports_map,

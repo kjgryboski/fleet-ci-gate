@@ -4,7 +4,7 @@
 # `slice` and `blast-radius` Subcommands.
 # ===========================================================================
 GRAPH_SCHEMA_VERSION = 1
-LIVE_CACHE_VERSION = 10
+LIVE_CACHE_VERSION = 11
 
 def _safe_int_env(key: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(key, "").strip()
@@ -716,7 +716,23 @@ def _ci_cache_filename(repo_name: str, head_sha: str) -> str | None:
     return f"{rn}-{head_sha[:12].lower()}.json.gz"
 
 
-def _check_external_nodes(graph: dict) -> None:
+_ENV_KEY = re.compile(r"[A-Z][A-Z0-9_]{2,}")
+
+
+def _valid_env_vars(items: object) -> bool:
+    """Hydrated rows must be names and source paths only, even on a cache hit."""
+    _check_cleanroom_strings(items, "environment references")
+    return isinstance(items, dict) and all(
+        isinstance(name, str) and _ENV_KEY.fullmatch(name)
+        and isinstance(paths, list) and paths and all(
+            isinstance(path, str) and _validate_rel_spec(path) == path
+            and path.endswith((*ROUTE_CODE_EXTS, ".astro", ".go", ".py", ".rs", ".swift", ".ps1"))
+            for path in paths
+        ) for name, paths in items.items()
+    )
+
+
+def _check_external_nodes(graph: dict) -> bool:
     """CI, live and delta graphs all cross the same decoded-data boundary."""
     nodes = graph.get("nodes")
     facts = graph.get("analysis")
@@ -725,6 +741,7 @@ def _check_external_nodes(graph: dict) -> None:
         _check_cleanroom_strings(nodes.get("external_http_calls"), "external calls")
     if isinstance(facts, dict):
         _check_cleanroom_strings(facts.get("supabase_clients"), "Supabase clients")
+    return not isinstance(nodes, dict) or _valid_env_vars(nodes.get("env_vars", {}))
 
 
 def _tool_version_compatible(
@@ -908,8 +925,8 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
             payload = data.get("payload")
             if kind == "graph" and isinstance(payload, dict):
                 record = payload.get("_ci_delta", payload)
-                if isinstance(record, dict):
-                    _check_external_nodes(record)
+                if isinstance(record, dict) and not _check_external_nodes(record):
+                    continue
             if kind == "graph" and isinstance(payload, dict) and "_ci_delta" in payload:
                 _load_section("_50_overlay_inc")
                 return _replay_cached_overlay(payload)
@@ -1070,7 +1087,8 @@ def _validate_ci_graph_obj(
     """
     if not isinstance(obj, dict):
         return None
-    _check_external_nodes(obj)
+    if not _check_external_nodes(obj):
+        return None
     if (
         type(obj.get("schema_version")) is not int or obj["schema_version"] != GRAPH_SCHEMA_VERSION
         or not _tool_version_compatible(
