@@ -415,8 +415,9 @@ function analyze({rel, src, pages, route}) {
     }
     scopes.set(n, scope);
     if (ts.isVariableDeclaration(n)) {
+      const isConst = ts.isVariableDeclarationList(parent) && Boolean(parent.flags & ts.NodeFlags.Const);
       declare(ts.isVariableDeclarationList(parent) && !(parent.flags & ts.NodeFlags.BlockScoped) ? fn : scope,
-        n.name, {node:strip(n.initializer)});
+        n.name, {node:strip(n.initializer), isConst});
     }
     if (ts.isImportDeclaration(n)) {
       const spec = lit(n.moduleSpecifier), c = n.importClause;
@@ -594,6 +595,16 @@ function analyze({rel, src, pages, route}) {
         configs.push(config);
       }
       if (!/^(?:with\w+|declareRoute|defineApiRoute|defineCronJob|observe)$/.test(name)) return;
+      if (name === 'withProductApiRead' && n.arguments.length >= 2) {
+        const opt = strip(n.arguments[0]);
+        if (opt && ts.isObjectLiteralExpression(opt)) {
+          const acc = lit(field(opt, 'access'));
+          const bucket = lit(field(opt, 'bucket'));
+          if ((acc === 'public' || acc === 'public-or-pro') && typeof bucket === 'string' && bucket.length > 0) {
+            mark('documentedReadWrapper');
+          }
+        }
+      }
       for (const arg of n.arguments) {
         const verifier = field(field(arg, 'deps'), 'verifyCronSecret');
         if (field(arg, 'enforceAuth')?.kind === K.TrueKeyword && verifier &&
@@ -710,7 +721,15 @@ function analyze({rel, src, pages, route}) {
       if (/^(safeParse|parse)$/.test(key) && /(?:Token|Capability)Schema$/.test(prop(base)) && derives(n.arguments[0], 'request')) guard(n, 'capabilityTokenVerify');
       if (key === 'delete' && (member(base) === 'cookies' || /^(cookieStore|cookies)$/.test(prop(base)) ||
           ts.isCallExpression(strip(base)) && prop(strip(base).expression) === 'cookies')) mark('clear');
-      else if (/^(insert|update|upsert|delete|execute|query|mutate|transaction)$/.test(key)) mark('db');
+      else if (/^(insert|update|upsert|delete|execute|query|mutate|transaction)$/.test(key)) {
+        const recv = strip(base);
+        const binding = ts.isIdentifier(recv) ? lookup(recv) : undefined;
+        const baseInit = binding?.isConst && !binding.path?.length ? binding.node : (!ts.isIdentifier(recv) ? recv : undefined);
+        const ctorExpr = baseInit && ts.isNewExpression(strip(baseInit)) ? strip(strip(baseInit).expression) : undefined;
+        const isMemCollection = key === 'delete' && Boolean(ctorExpr) && ts.isIdentifier(ctorExpr) && !lookup(ctorExpr) &&
+          /^(?:Map|Set|WeakMap|WeakSet|URLSearchParams|Headers)$/.test(ctorExpr.text);
+        if (!isMemCollection) mark('db');
+      }
       if (key === 'set' && /cookie/i.test(member(base) || prop(base) || '') && lit(n.arguments[1]) === '' &&
           field(n.arguments[2], 'maxAge')?.text === '0') mark('clear');
       if ((key === 'rpc' || key === 'from') && !/^(?:Array|Buffer|Uint8Array|Object)$/.test(prop(base))) {
@@ -1211,6 +1230,17 @@ def _method_facts(rel, method, initial, records, targets, route_url):
             if directive in initial.get("annotations", ()):
                 guards.append(directive)
                 break
+    initial_marks = set(initial.get("marks", ()))
+    initial_clients = set(initial.get("clients", ()))
+    if (
+        not guards
+        and not route_url.startswith("action:")
+        and method in ("GET", "HEAD", "OPTIONS")
+        and "documentedReadWrapper" in initial_marks
+        and "db" not in initial_marks
+        and not (initial_clients & set(SERVICE_ROLE_CLIENTS))
+    ):
+        guards.append("public:documented-read")
     logout = (method in ("DELETE", "POST") and re.search(r"/(?:auth|logout|sign-?out)(?:/|$)", route_url, re.I)
               and "logout" in marks and not any(c in SERVICE_ROLE_CLIENTS for c in clients))
     clear = (method == "DELETE" or route_url.endswith("/logout")) and "clear" in marks and not (
@@ -1728,7 +1758,7 @@ def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list
 def _fingerprint(root: Path, git_head: str, candidates: list[tuple[str, Path, bool]]) -> tuple[str, list[dict]]:
     h = hashlib.sha256()
     # Invalidate pre-review V3 classifications without changing the cache format.
-    h.update(f"v{CACHE_VERSION}|scoped-verifiers|{git_head}\n".encode("utf-8"))
+    h.update(f"v{CACHE_VERSION}|scoped-verifiers-v291|{git_head}\n".encode("utf-8"))
     errs: list[dict] = []
     for rel, fp, is_api in candidates:
         try:
