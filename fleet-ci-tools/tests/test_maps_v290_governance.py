@@ -243,3 +243,102 @@ esac
             proc = subprocess.run(["bash", "-c", script], cwd=self.root, env=env, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0 if mode == "observe" else code, proc.stderr)
             self.assertEqual(summary.read_text(), "summary\n")
+
+    def test_ratchet_mode_observe_warning_and_enforce_diagnostic_ordering(self):
+        workflow = TOOL.parents[2] / ".github/workflows/reusable-repo-map-check.yml"
+        source = workflow.read_text()
+        self.assertIn("default: 'observe'", source.split("ratchet_mode:", 1)[1].split("tools_image:", 1)[0])
+        val_script = textwrap.dedent(source.split("run: |", 1)[1].split("- uses:", 1)[0])
+        bad_env = dict(
+            os.environ,
+            TOOLS_IMAGE="ghcr.io/kjgryboski/fleet-ci-gate-tools@sha256:" + ("0" * 64),
+            MAP_MODE="structural",
+            ENFORCE_MODE="observe",
+            INVARIANTS_MODE="observe",
+            RATCHET_MODE="bogus",
+            MAP_TARGET="docs/map.md",
+        )
+        bad_proc = subprocess.run(["bash", "-c", val_script], env=bad_env, capture_output=True, text=True)
+        self.assertEqual(bad_proc.returncode, 2)
+        self.assertIn("ratchet_mode must be observe or enforce", bad_proc.stderr)
+
+        script = textwrap.dedent(source.rsplit("run: |", 1)[1])
+        self.write("docs/example.md")
+        base = self.commit()
+        self.write("docs/example.md", "change")
+        self.write(".fleet-map-ratchet.json", json.dumps({"max_runtime_cycles": 0}))
+        self.commit()
+        docker = self.home / "docker"
+        docker.write_text('''#!/bin/bash
+case "$*" in
+  *" --check "*) exit "${CHECK_RC:-0}";;
+  *" diff-impact "*) printf '| Invariants | 2 errors · `route_unguarded_method` (2) |\n' > "$RUNNER_TEMP/fleet-pr-impact/diff-impact.md";;
+  *" invariants --files-from "*) exit "${INV_RC:-0}";;
+  *" health --ratchet --no-cache "*) echo "Health ratchet failed" > "$RUNNER_TEMP/fleet-pr-impact/health-ratchet.txt"; exit "${RAT_RC:-0}";;
+esac
+''')
+        docker.chmod(0o755)
+        summary = self.home / "summary"
+        for mode, code, expected in (
+            ("observe", 0, 0),
+            ("observe", 1, 0),
+            ("observe", 2, 2),
+            ("observe", 3, 0),
+            ("enforce", 0, 0),
+            ("enforce", 1, 1),
+            ("enforce", 2, 2),
+            ("enforce", 3, 3),
+        ):
+            summary.write_text("")
+            env = dict(
+                os.environ,
+                BASE_SHA=base,
+                CHECK_RC="0",
+                INVARIANTS_MODE="observe",
+                RATCHET_MODE=mode,
+                RAT_RC=str(code),
+                ENFORCE_MODE="observe",
+                TOOLS_IMAGE="fixture",
+                MAP_MODE="structural",
+                MAP_TARGET="docs/map.md",
+                PATH=f"{self.home}:{os.environ['PATH']}",
+                RUNNER_TEMP=str(self.home),
+                GITHUB_STEP_SUMMARY=str(summary),
+                GITHUB_WORKSPACE=str(self.root),
+            )
+            proc = subprocess.run(["bash", "-c", script], cwd=self.root, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, expected, (mode, code, proc.stdout, proc.stderr))
+            self.assertIn("Diff-scoped invariants reported error finding(s) in observe mode", proc.stdout)
+            self.assertIn("~~~~text", summary.read_text())
+            self.assertIn("Health ratchet failed", summary.read_text())
+
+        # Enforced invariants failure must NOT mask Health Ratchet summary or map drift diagnostic.
+        summary.write_text("")
+        env = dict(
+            os.environ,
+            BASE_SHA=base,
+            CHECK_RC="1",
+            INV_RC="1",
+            RAT_RC="1",
+            INVARIANTS_MODE="enforce",
+            RATCHET_MODE="enforce",
+            ENFORCE_MODE="enforce",
+            TOOLS_IMAGE="fixture",
+            MAP_MODE="structural",
+            MAP_TARGET="docs/map.md",
+            PATH=f"{self.home}:{os.environ['PATH']}",
+            RUNNER_TEMP=str(self.home),
+            GITHUB_STEP_SUMMARY=str(summary),
+            GITHUB_WORKSPACE=str(self.root),
+        )
+        proc = subprocess.run(["bash", "-c", script], cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Health ratchet failed", summary.read_text())
+        self.assertIn("Automated repo map drift detected", proc.stderr)
+
+        # Broken symlink at .fleet-map-ratchet.json must STILL invoke health --ratchet so rc=2 fails closed.
+        (self.root / ".fleet-map-ratchet.json").unlink()
+        (self.root / ".fleet-map-ratchet.json").symlink_to("/nonexistent/lcui")
+        env.update(CHECK_RC="0", INV_RC="0", RAT_RC="2", INVARIANTS_MODE="observe", RATCHET_MODE="observe", ENFORCE_MODE="observe")
+        proc = subprocess.run(["bash", "-c", script], cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)
