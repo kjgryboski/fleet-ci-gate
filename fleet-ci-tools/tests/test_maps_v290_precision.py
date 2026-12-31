@@ -579,3 +579,145 @@ class AuthPrecision(RepoCase):
         self.assertFalse(rebuilt.get("hydrated_from_ci"))
         self.assertEqual(rebuilt["cycles"], [])
         self.assertEqual(rebuilt["stats"]["cycles"], 0)
+
+    def test_v293_hydrate_sorts_by_created_at_prefers_main_and_refreshes_reruns(self):
+        import io, tempfile, zipfile
+        from datetime import datetime, timezone
+        from pathlib import Path
+
+        def iso_utc(ts: float) -> str:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def make_zip(repo, sha, marker_val):
+            g_obj = {
+                "schema_version": 1, "tool_version": maps.VERSION, "repo": repo, "git_head": sha,
+                "incomplete": False, "stacks": ["nextjs"], "stats": {"indexed_code_files": marker_val},
+                "nodes": {"files": {}, "routes": [], "sql_rpcs": {}, "sql_tables": {}, "workflows": [], "context_manifest_routes": []},
+            }
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("repo-graph.json", json.dumps(g_obj))
+            return buf.getvalue()
+
+        now = int(time.time())
+        t_old = now - 600
+        t_new = now - 500
+        t_pr = now - 400
+        t_fork = now - 350
+        t_rerun = t_new + 3
+
+        sha_old = "a" * 40
+        sha_new = "b" * 40
+        sha_pr = "c" * 40
+        sha_fork = "d" * 40
+        zip_old = make_zip("propvault", sha_old, 1)
+        zip_new = make_zip("propvault", sha_new, 2)
+        zip_rerun = make_zip("propvault", sha_new, 3)
+        zip_pr = make_zip("propvault", sha_pr, 9)
+        zip_fork = make_zip("propvault", sha_fork, 8)
+
+        with tempfile.TemporaryDirectory() as td:
+            st_dir = str(Path(td) / "st")
+            with mock.patch.dict(os.environ, {"FLEET_REPO_MAP_STATE_DIR": st_dir}):
+                # Case 1: Non-monotonic IDs (older main has higher ID) + newer PR branch + newer fork:main PR -> must pick base main!
+                arts_list = [
+                    {"id": 900, "name": "repo-graph", "expired": False, "created_at": iso_utc(t_old),
+                     "workflow_run": {"head_sha": sha_old, "head_branch": "main", "repository_id": 10, "head_repository_id": 10}},
+                    {"id": 850, "name": "repo-graph", "expired": False, "created_at": iso_utc(t_new),
+                     "workflow_run": {"head_sha": sha_new, "head_branch": "main", "repository_id": 10, "head_repository_id": 10}},
+                    {"id": 950, "name": "repo-graph", "expired": False, "created_at": iso_utc(t_pr),
+                     "workflow_run": {"head_sha": sha_pr, "head_branch": "feat/pr-branch", "repository_id": 10, "head_repository_id": 10}},
+                    {"id": 960, "name": "repo-graph", "expired": False, "created_at": iso_utc(t_fork),
+                     "workflow_run": {"head_sha": sha_fork, "head_branch": "main", "repository_id": 10, "head_repository_id": 999}},
+                    {"id": 970, "name": "repo-graph", "expired": False, "created_at": "not-a-timestamp",
+                     "workflow_run": "malformed-not-a-dict"},
+                ]
+                zips = {900: zip_old, 850: zip_new, 950: zip_pr, 960: zip_fork, 851: zip_rerun}
+                dl_calls = []
+
+                def fake_run(cmd, **kw):
+                    joined = " ".join(str(x) for x in cmd)
+                    if "artifacts?name=repo-graph" in joined:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"artifacts": arts_list}), stderr="")
+                    for aid, zb in zips.items():
+                        if f"/actions/artifacts/{aid}/zip" in joined:
+                            dl_calls.append(aid)
+                            return subprocess.CompletedProcess(cmd, 0, stdout=zb, stderr=b"")
+                    raise AssertionError(f"unexpected cmd: {cmd}")
+
+                with mock.patch.object(maps.shutil, "which", return_value="/usr/bin/gh"), \
+                     mock.patch.object(maps.subprocess, "run", side_effect=fake_run):
+                    r1 = maps._hydrate_ci_graph(None, repo_slug="kjgryboski/propvault", allow_latest=True)
+                    self.assertTrue(r1["ok"], r1)
+                    self.assertEqual(r1["sha"], sha_new)
+                    self.assertEqual(r1["artifact_id"], 850)
+                    self.assertEqual(dl_calls, [850])
+
+                    # Case 2: Unchanged artifact created_at <= cache mtime -> instant cache hit, zero downloads
+                    r2 = maps._hydrate_ci_graph(None, repo_slug="kjgryboski/propvault", allow_latest=True)
+                    self.assertTrue(r2["ok"], r2)
+                    self.assertTrue(r2["cached"])
+                    self.assertEqual(dl_calls, [850])
+
+                    # Case 3: Newer rerun on same sha_new created after cache file mtime (still well within TTL) -> refreshes cache!
+                    cache_p = Path(r1["path"])
+                    os.utime(cache_p, (t_new, t_new))
+                    arts_list.append(
+                        {"id": 851, "name": "repo-graph", "expired": False, "created_at": iso_utc(t_rerun),
+                         "workflow_run": {"head_sha": sha_new, "head_branch": "main", "repository_id": 10, "head_repository_id": 10}}
+                    )
+                    r3 = maps._hydrate_ci_graph(None, repo_slug="kjgryboski/propvault", allow_latest=True)
+                    self.assertTrue(r3["ok"], r3)
+                    self.assertFalse(r3.get("cached"))
+                    self.assertEqual(r3["artifact_id"], 851)
+                    self.assertEqual(dl_calls, [850, 851])
+                    loaded = maps._ci_cache_load("propvault", sha_new)
+                    self.assertEqual(loaded["stats"]["indexed_code_files"], 3)
+
+                    # Case 4: Explicit sha selects newest rerun artifact for that sha
+                    r4 = maps._hydrate_ci_graph(None, repo_slug="kjgryboski/propvault", sha=sha_new, force=True)
+                    self.assertTrue(r4["ok"], r4)
+                    self.assertEqual(r4["artifact_id"], 851)
+
+                    # Case 5: Repo with no main/master branch falls back cleanly to newest created_at
+                    arts_dev = [
+                        {"id": 900, "name": "repo-graph", "expired": False, "created_at": iso_utc(t_old),
+                         "workflow_run": {"head_sha": sha_old, "head_branch": "develop"}},
+                        {"id": 850, "name": "repo-graph", "expired": False, "created_at": iso_utc(t_new),
+                         "workflow_run": {"head_sha": sha_new, "head_branch": "develop"}},
+                    ]
+                    def fake_dev(cmd, **kw):
+                        joined = " ".join(str(x) for x in cmd)
+                        if "artifacts?name=repo-graph" in joined:
+                            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"artifacts": arts_dev}), stderr="")
+                        return fake_run(cmd, **kw)
+                    with mock.patch.object(maps.subprocess, "run", side_effect=fake_dev):
+                        r5 = maps._hydrate_ci_graph(None, repo_slug="kjgryboski/propvault", allow_latest=True, force=True)
+                        self.assertTrue(r5["ok"], r5)
+                        self.assertEqual(r5["artifact_id"], 850)
+
+            # Case 6: Symlinked ci-cache -> clean-room dir MUST refuse with exit 2 BEFORE any zip download!
+            cr_target = Path(td) / "ledgercheck-cache"
+            cr_target.mkdir(mode=0o700)
+            benign_state = Path(td) / "benign-state"
+            benign_state.mkdir(mode=0o700)
+            os.symlink(str(cr_target), str(benign_state / "ci-cache"))
+            dl_calls_sym = []
+
+            def fake_run_sym(cmd, **kw):
+                joined = " ".join(str(x) for x in cmd)
+                if "artifacts?name=repo-graph" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"artifacts": [
+                        {"id": 851, "name": "repo-graph", "expired": False, "created_at": iso_utc(t_rerun),
+                         "workflow_run": {"head_sha": sha_new, "head_branch": "main"}},
+                    ]}), stderr="")
+                dl_calls_sym.append(joined)
+                raise AssertionError(f"must refuse before downloading zip: {cmd}")
+
+            with mock.patch.dict(os.environ, {"FLEET_REPO_MAP_STATE_DIR": str(benign_state)}), \
+                 mock.patch.object(maps.shutil, "which", return_value="/usr/bin/gh"), \
+                 mock.patch.object(maps.subprocess, "run", side_effect=fake_run_sym):
+                with self.assertRaises(SystemExit) as cm:
+                    maps._hydrate_ci_graph(None, repo_slug="kjgryboski/propvault", allow_latest=True)
+                self.assertEqual(cm.exception.code, 2)
+                self.assertEqual(dl_calls_sym, [])
