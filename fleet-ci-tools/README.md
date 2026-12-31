@@ -100,6 +100,37 @@ a mapping from test file to seconds. Unknown durations cost three seconds.
 An indivisible suite or package can exceed a slot and is marked `over_budget`.
 Swift tests remain listed separately for a compatible host.
 
+## PR governance
+
+`fleet-repo-map invariants --base origin/main --strict-exit` limits checks to
+the changed files and affected surfaces. It returns 1 for unsuppressed errors.
+Without a scope it checks the whole graph. `--only` and `--exclude` select
+rules. Use `.fleet-invariants.json` for exact rule, target and reason exceptions.
+
+* `xrepo_contract_breakage` reports edits or removals of a verified provider
+  route or table. A full scan also reports contracts missing from the current
+  graph. This triggers `TIER_3` review even if the edit preserves compatibility.
+* `sql_column_drift` checks literal Supabase select lists, equality filters and
+  object inserts against replayed column names. It skips incomplete schemas
+  and dynamic expressions. A full check warns and a scoped check reports errors.
+* `webhook_signature_missing` checks mapped provider webhook handlers and their
+  direct imports for verification calls or signature header access. Treat the
+  result as static evidence and review the actual verification logic separately.
+
+`diff-impact --markdown` includes the rule counts, standing policy references
+and review triggers. `TIER_0` covers documentation and tests, `TIER_1` ordinary
+code, `TIER_2` protected light review and `TIER_3` protected two-family review.
+The reusable PR workflow defaults `invariants_mode` to `observe`. Set it to
+`enforce` to block scoped errors independently of structural map drift.
+
+`fleet-repo-map health --ratchet` compares live health with the limits present
+in `.fleet-map-ratchet.json`. A regression or incomplete graph exits 1. An empty
+route inventory has no auth percentage to compare.
+
+```json
+{"max_runtime_cycles": 2, "min_auth_pct": 95, "max_invariant_errors": 0, "max_untested_routes": 8}
+```
+
 ## Runtime telemetry
 
 `fleet-repo-map overlay --telemetry telemetry.json --min-window-days 60 --json`

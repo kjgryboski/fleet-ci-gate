@@ -2360,6 +2360,7 @@ def _build_cold_graph(
         "schema_version": GRAPH_SCHEMA_VERSION,
         "tool_version": VERSION,
         "repo": repo_name,
+        **({"retired_sql_tables": sql_dump["retired_tables"]} if sql_dump.get("retired_tables") else {}),
         **cg["package_contract"],
         **({"openapi_paths": openapi_paths, "client_route_calls": cg["client_route_calls"]}
            if cg["client_route_calls"] is not None else {}),

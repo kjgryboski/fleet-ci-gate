@@ -2014,17 +2014,6 @@ def _fallback_client_calls(rel: str, text: str):
         yield {"path": path, "method": method, "file": rel, "line": text.count("\n", 0, match.start()) + 1}
 
 
-def _is_generated_type_file(rel: str) -> bool:
-    low = rel.lower()
-    if not low.endswith(".ts"):
-        return False
-    base = low.rsplit("/", 1)[-1]
-    return (
-        base in ("database.types.ts", "database.ts", "schema.gen.ts", "openapi.gen.ts")
-        and ("types/" in low or "supabase/" in low or base.endswith((".types.ts", ".gen.ts")))
-    ) or low.endswith((".generated.ts", ".gen.ts", "database.types.ts"))
-
-
 def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
     index_counter = 0
     indices = [-1] * len(nodes)

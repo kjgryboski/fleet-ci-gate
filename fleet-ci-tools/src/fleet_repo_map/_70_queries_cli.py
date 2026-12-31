@@ -890,6 +890,7 @@ def _query_diff_impact(
         rec = {
             "route": rt.get("route"),
             **({"kind": rt["kind"]} if rt.get("kind") in SURFACE_ROUTE_KINDS else {}),
+            **({"handler_files": rt["handler_files"]} if rt.get("handler_files") else {}),
             "file": rt.get("file"),
             "methods": rt.get("methods", []),
             "auth_class": rt.get("auth_class"),
@@ -1073,9 +1074,13 @@ def _query_diff_impact(
         _load_section("_65_invariants")
         report = _invariant_report(graph, root_res, review_args, result, all_impacted_routes)
         result["invariant_errors"] = report["errors"]
+        result["invariants"] = {
+            "errors": report["errors"], "warnings": report["warnings"], "suppressed": len(report["suppressed"]),
+            "by_rule": dict(sorted(collections.Counter(r["rule"] for r in report["findings"]).items())),
+        }
         if "impacted_package_consumers" in report:
             result["impacted_package_consumers"] = report["impacted_package_consumers"]
-        for field in ("review_tier", "requires_two_family", "min_non_author_families", "protected_labels",
+        for field in ("review_tier", "review_tier_code", "requires_two_family", "min_non_author_families", "protected_labels",
                       "standing_policy_refs", "review_reasons"):
             result[field] = report[field]
     return result
@@ -1097,14 +1102,19 @@ def _render_diff_impact_markdown(res: dict) -> str:
     lines.append("|---|---|")
     lines.append(f"| Changed files | `{res.get('changed_count', 0)}` |")
     if "review_tier" in res:
-        lines.append(f"| Review tier | `{res['review_tier']}` |")
+        badge = " **2-family review REQUIRED**" if res["requires_two_family"] else ""
+        lines.append(f"| Review tier (`review_tier`) | `{res['review_tier_code']}` · `{res['review_tier']}`{badge} |")
         lines.append(f"| Requires two families | {'yes' if res['requires_two_family'] else 'no'} |")
         lines.append(f"| Minimum non-author families | {res['min_non_author_families']} |")
         for label, key in (("Protected labels", "protected_labels"), ("Review reasons", "review_reasons"),
                            ("Standing policy", "standing_policy_refs")):
             values = ", ".join(f"`{value}`" for value in res[key])
             lines.append(f"| {label} | {values or 'none'} |")
-        lines.append(f"| Invariant errors | {res['invariant_errors']} |")
+        counts = res["invariants"]
+        rules = ", ".join(f"`{rule}` ({n})" for rule, n in counts["by_rule"].items())
+        lines.append(f"| Invariants | {counts['errors']} errors · {counts['warnings']} warnings · "
+                     f"{counts['suppressed']} allowed{' · ' + rules if rules else ''} |")
+        lines.append("| Policy | `STANDING-AUTHORIZATIONS-ACTIVE.md` |")
     lines.append(f"| Risk flags | {', '.join(f'`{f}`' for f in flags) if flags else '`none`'} |")
     lines.append(f"| Impacted API routes | `{len(routes)}` |")
     lines.append(f"| Impacted SQL tables / RPCs | `{len(tables)}` tables / `{len(rpcs)}` RPCs |")
@@ -3575,7 +3585,7 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--no-cache", action="store_true")
     if cmd == "graph":
         ap.add_argument("--output", default=None, help="Write unified repo-graph.json to path")
-    if cmd in ("pack", "diff-impact", "tests-for", "invariants"):
+    if cmd in ("pack", "diff-impact", "tests-for", "invariants", "health"):
         ap.add_argument("--fleet-graph", help="Local fleet-graph.json with verified contracts")
     if cmd in ("pack", "risk-rank"):
         ap.add_argument("--telemetry-dir", help="Directory of production HTTP snapshot JSONL files")
@@ -3593,6 +3603,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--provider-root", help="Local package provider checkout")
     if cmd == "slice":
         ap.add_argument("--hops", type=int, choices=(1, 2), default=1)
+    elif cmd == "health":
+        ap.add_argument("--ratchet", action="store_true", help="Check limits in .fleet-map-ratchet.json")
     elif cmd == "invariants":
         ap.add_argument("--base", help="Limit to the impact of changes from this Git base")
         ap.add_argument("--only", action="append", default=[], help="Include only these comma-separated rules")
@@ -3641,7 +3653,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
             ap.error("--max-slot-s must be between 1 and 120")
         if args.timings and args.max_slot_s is None:
             ap.error("--timings requires --max-slot-s")
-    if cmd in ("pack", "diff-impact", "invariants") or cmd == "tests-for" and (args.cross_repo or args.fleet_graph):
+    if (cmd in ("pack", "diff-impact", "invariants") or cmd == "tests-for" and args.cross_repo
+            or getattr(args, "fleet_graph", None) or getattr(args, "ratchet", False)):
         _load_section("_69_context")
         try:
             args.fleet_data = _query_fleet(args)
@@ -3997,6 +4010,10 @@ def _run_graph_query(
     if cmd == "health":
         res = graph["_health"] if isinstance(graph["nodes"]["routes"], _IndexedRoutes) else _compute_repo_health(graph)
         res["cache_hit"] = cache_hit
+        if getattr(args, "ratchet", False):
+            _load_section("_65_invariants")
+            res["ratchet"] = _health_ratchet(graph, root_res, args, res)
+            res["ok"] = res["ratchet"]["ok"]
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
@@ -4021,7 +4038,13 @@ def _run_graph_query(
                 print("  Untested top hubs:  ", ", ".join(f"{h['file']}(in={h['in_degree']})" for h in t["top15_untested_hubs"][:8]))
             if c["runtime_cycles"]:
                 print("  Runtime cycles:     ", "; ".join(" -> ".join(cy[:4]) for cy in c["runtime_cycles"][:5]))
-        return 0
+            if "ratchet" in res:
+                print("  Health ratchet", "passed" if res["ok"] else "failed")
+                if res["incomplete"]:
+                    print("    Incomplete graph")
+                for item in res["ratchet"]["violations"]:
+                    print(f"    {item['metric']} limit {item['limit']}, actual {item['actual']} ({item['delta']:+})")
+        return 0 if res["ok"] else 1
 
     # blast-radius
     res = _query_blast_radius(graph, args.target)

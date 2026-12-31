@@ -6,6 +6,7 @@ _INVARIANT_RULES = frozenset({
     "rls_disabled_exposed_table", "permissive_rls_write", "secdef_missing_search_path",
     "secdef_public_execute", "route_unguarded_method", "route_unclassified_auth",
     "vault_core_symbol_drift", "openapi_client_route_drift",
+    "xrepo_contract_breakage", "sql_column_drift", "webhook_signature_missing",
 })
 _PUBLIC_ROLES = frozenset({"public", "anon", "authenticated"})
 _TENANT_COLUMNS = frozenset({"facility_id", "tenant_id", "workspace_id"})
@@ -42,6 +43,7 @@ def _read_invariant_allowlist(root: Path | None, explicit: str | None) -> dict[t
         entries = json.loads(raw.decode("utf-8"))
     except (UnicodeError, ValueError, RecursionError):
         _invariant_input_error("invalid invariant allowlist JSON")
+    _check_cleanroom_strings(entries, "invariant allowlist")
     if isinstance(entries, dict):
         entries = entries.get("allowlist")
     if not isinstance(entries, list):
@@ -264,6 +266,252 @@ def _openapi_findings(graph: dict, paths, checks: dict):
                             path=path, method=method, declared_methods=methods or [])
 
 
+def _contract_findings(graph: dict, fleet: dict, paths: set[str] | None):
+    """Provider review is driven by edited definitions, never by downstream readership alone."""
+    if not fleet:
+        return
+    _load_section("_68_contracts")
+    nodes = graph["nodes"]
+    routes = nodes["routes"]
+    route_index = collections.defaultdict(list)
+    if not isinstance(routes, _IndexedRoutes):
+        for route in routes:
+            route_index[route.get("route")].append(route)
+    changes = {}
+    for edge in _verified_edges(fleet):
+        if edge["receiver_repo"] != graph["repo"]:
+            continue
+        files = _receiver_files(edge)
+        source = {"file": edge["receiver_file"] if _contract_file(edge.get("receiver_file")) else ""}
+        if "table" in edge:
+            target = edge["table"]
+            keys, ambiguous = _resolve_sql_table_ref(target, nodes["sql_tables"])
+            if ambiguous:
+                continue
+            table = nodes["sql_tables"][keys[0]] if len(keys) == 1 else {}
+            exists = bool(table and table.get("defined", True) and not table.get("dropped"))
+            if exists:
+                source = table
+                files.update(table.get("sql_files") or [])
+                files.add(table.get("file", ""))
+            elif retired := graph.get("retired_sql_tables", {}).get(target):
+                files.add(retired)
+                source = {"file": retired}
+        else:
+            target = edge["route"]
+            method = edge.get("method")
+            candidates = routes.by_url(target) if isinstance(routes, _IndexedRoutes) else route_index[target]
+            matches = [r for r in candidates if r.get("route") == target and r.get("kind", "api-route") in HTTP_ROUTE_KINDS
+                       and (not method or not r.get("methods") or any(
+                           verb in (method, "*", "ANY") for verb in r["methods"]))]
+            if len(matches) > 1 and files:
+                matches = [r for r in matches if r["file"] in files]
+            exists = bool(matches)
+            for route in matches:
+                source = route
+                files.add(route["file"])
+                files.update(route.get("handler_files", []))
+        touched = paths is not None and files.intersection(paths)
+        if paths is not None and not touched:
+            continue
+        if not touched and (exists or graph.get("incomplete") or graph.get("sparse")):
+            continue
+        key = (target, source.get("file", ""))
+        if key not in changes:
+            reason = "modified" if exists else "missing"
+            changes[key] = _rule_finding(
+                "xrepo_contract_breakage", target, source, f"Verified provider contract {reason}. Review consumers.",
+                reason=reason, consumers=[],
+            )
+        changes[key]["consumers"].append(edge["caller_repo"])
+    for finding in changes.values():
+        finding["consumers"] = sorted(set(finding["consumers"]))
+        yield finding
+
+
+# Keep quotes on string tokens to distinguish literal arguments from identifiers.
+# Only identifier-shaped column names are ever copied into a report.
+_JS_CHECK_TOKEN = re.compile(
+    r"""//[^\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[\w$]+|[^\s]"""
+)
+_COLUMN_NAME = re.compile(r"[a-zA-Z_][a-zA-Z_0-9]*")
+
+
+def _check_tokens(text: str):
+    tokens, lines, end, stack = [], [], {}, []
+    line, start = 1, 0
+    for match in _JS_CHECK_TOKEN.finditer(text):
+        token = match[0]
+        if token.startswith(("//", "/*")):
+            continue
+        line += text.count("\n", start, match.start())
+        start = match.start()
+        if token in ("(", "{", "["):
+            stack.append(len(tokens))
+        elif token in (")", "}", "]") and stack:
+            opening = stack.pop()
+            if tokens[opening] == {")": "(", "}": "{", "]": "["}[token]:
+                end[opening] = len(tokens)
+        tokens.append(token)
+        lines.append(line)
+    return tokens, lines, end
+
+
+def _js_literal(token: str) -> str:
+    return token[1:-1] if len(token) >= 2 and token[0] in "'\"`" and token[-1] == token[0] and "\\" not in token else ""
+
+
+def _selected_columns(value: str):
+    depth, start = 0, 0
+    for i, char in enumerate(value + ","):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return
+        elif char == "," and not depth:
+            name = value[start:i].strip()
+            if _COLUMN_NAME.fullmatch(name):
+                yield name
+            start = i + 1
+
+
+def _insert_columns(tokens: list, end: dict, start: int):
+    """Object-literal keys only. Ignore spreads, computed keys, methods and nested payloads."""
+    i = start + 1
+    while i < end[start]:
+        key = _js_literal(tokens[i]) or tokens[i]
+        if _COLUMN_NAME.fullmatch(key) and tokens[i + 1] in (":", ",", "}"):
+            yield key
+        while i < end[start] and tokens[i] != ",":
+            i = end.get(i, i) + 1
+        i += 1
+
+
+def _column_references(text: str):
+    tokens, lines, end = _check_tokens(text)
+    for i, token in enumerate(tokens):
+        if token != "from" or i < 2 or tokens[i - 1] != "." or tokens[i - 2] in ("storage", "Array", "Buffer"):
+            continue
+        if tokens[i + 1:i + 2] != ["("] or end.get(i + 1) != i + 3:
+            continue
+        table = _js_literal(tokens[i + 2])
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", table, re.ASCII):
+            continue
+        if tokens[i - 2] == ")" and i >= 6 and tokens[i - 5:i - 3] == ["schema", "("]:
+            schema = _js_literal(tokens[i - 3])
+            if not _COLUMN_NAME.fullmatch(schema):
+                continue
+            table = f"{schema}.{table}"
+        j = i + 4
+        while j + 3 < len(tokens) and tokens[j] == "." and tokens[j + 2] == "(" and j + 2 in end:
+            method, arg, stop = tokens[j + 1], j + 3, end[j + 2]
+            if method in ("select", "eq") and arg < stop and tokens[arg + 1] in (",", ")"):
+                value = _js_literal(tokens[arg])
+                if method == "select":
+                    for name in _selected_columns(value):
+                        yield table, name, lines[j + 1]
+                elif _COLUMN_NAME.fullmatch(value):
+                    yield table, value, lines[j + 1]
+            elif method == "insert" and tokens[arg] == "{" and arg in end and tokens[end[arg] + 1] in (",", ")"):
+                for name in _insert_columns(tokens, end, arg):
+                    yield table, name, lines[j + 1]
+            j = stop + 1
+
+
+def _column_findings(graph: dict, root: Path | None, paths: set[str] | None):
+    nodes = graph["nodes"]
+    tables = nodes["sql_tables"]
+    if root is None or not tables or graph.get("incomplete") or graph.get("sparse"):
+        return
+    changed_tables = set()
+    if paths is not None:
+        for rel in paths:
+            if not rel.endswith(".sql"):
+                continue
+            if isinstance(tables, _IndexedRecords):
+                changed_tables.update(tables.for_file(rel))
+            else:
+                changed_tables.update(key for key, row in tables.items()
+                                      if row.get("file") == rel or rel in row.get("sql_files", ()))
+    remote = {(row.get("file"), name.lower().split(".")[-1]) for row in nodes.get("external_http_calls", [])
+              if row.get("kind") == "xrepo-supabase" for name in row.get("tables", []) if isinstance(name, str)}
+    candidates = nodes["files"] if paths is None or changed_tables else paths
+    seen, resolved = set(), {}
+    for rel in sorted(candidates):
+        if (not rel.endswith(ROUTE_CODE_EXTS) or rel.endswith(TS_DECLARATION_EXTS) or rel not in nodes["files"]
+                or _is_test_file(rel) or _is_nonprod_fixture_file(rel) or _is_generated_type_file(rel)):
+            continue
+        text, _ = _safe_read_text_rel(root, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
+        if not text or "from" not in text:
+            continue
+        for name, column, line in _column_references(text):
+            if (rel, name.lower().split(".")[-1]) in remote or _match_cleanroom(column) or _match_cleanroom(name):
+                continue
+            if name not in resolved:
+                resolved[name] = _resolve_sql_table_ref(name, tables)[0]
+            matches = resolved[name]
+            if len(matches) != 1:
+                continue
+            key = matches[0]
+            if paths is not None and rel not in paths and key not in changed_tables:
+                continue
+            table = tables[key]
+            columns = table.get("columns")
+            if (not isinstance(columns, (list, dict)) or not columns or column in columns or not table.get("columns_complete", True)
+                    or table.get("incomplete") or table.get("has_conditional_ddl") or not table.get("defined", True)
+                    or table.get("kind", "sql-table") != "sql-table" or table.get("dialect") in ("sqlite", "duckdb")
+                    or (rel, key, column) in seen):
+                continue
+            seen.add((rel, key, column))
+            yield _rule_finding("sql_column_drift", f"{key}.{column}", {"file": rel, "line": line},
+                                "Literal column is absent from the replayed table.",
+                                severity="error" if paths is not None else "warn", table=key, column=column)
+
+
+_WEBHOOK_SERVICE = re.compile(r"(?:^|[/-])(stripe|clerk|resend|stream|twilio|usdc|plaid)(?=[/-]|$)", re.I)
+_SIGNATURE_CALL = re.compile(r"(?:constructEvent(?:Async)?|construct_event|Webhook|verify|verifyWebhook|validateRequest|"
+                             r"createHmac|timingSafeEqual|verifySignature|verify_signature|compare_digest|svix)", re.I)
+
+
+def _signature_evidence(text: str) -> bool:
+    tokens, _, _ = _check_tokens(text)
+    for i, token in enumerate(tokens):
+        if _SIGNATURE_CALL.fullmatch(token) and tokens[i + 1:i + 2] == ["("] and (not i or tokens[i - 1] != "function"):
+            return True
+        if (_js_literal(token).lower() in {"x-signature", "stripe-signature", "x-twilio-signature", "svix-signature"}
+                and i >= 2 and (tokens[i - 1] == "[" or tokens[i - 2:i] in (["get", "("], ["header", "("]))):
+            return True
+    return False
+
+
+def _webhook_findings(graph: dict, root: Path | None, routes, paths):
+    if root is None:
+        return
+    files = graph["nodes"]["files"]
+    evidence = {}
+    for route in routes:
+        target = route.get("route", "")
+        if (route.get("kind") not in HTTP_ROUTE_KINDS or not re.search(r"(?:^|[/-])webhooks?(?:[/-]|$)", target, re.I)
+                or not (provider := _WEBHOOK_SERVICE.search(target))):
+            continue
+        handlers = {route["file"], *route.get("handler_files", [])}
+        helpers = {dep for file in handlers for dep in files.get(file, {}).get("imports", [])
+                   if dep in files and dep not in files.get(file, {}).get("type_imports", [])}
+        if paths is not None and not paths.intersection(handlers | helpers):
+            continue
+        for file in sorted(handlers | helpers):
+            if file not in evidence:
+                text, error = _safe_read_text_rel(root, file, max_bytes=SOURCE_FILE_MAX_BYTES)
+                evidence[file] = None if error else _signature_evidence(text)
+        if all(evidence[f] is False for f in handlers | helpers):
+            yield _rule_finding("webhook_signature_missing", target, route,
+                                "Handler and directly imported helpers lack mapped signature verification evidence.",
+                                provider=provider[1].lower())
+
+
+
 def _review_tokens(path: str) -> set[str]:
     # Split words at separators and camel-case boundaries. Never match arbitrary substrings.
     parts = re.findall(r"[a-z0-9]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", path).lower())
@@ -339,6 +587,7 @@ def _review_tier(graph: dict, impact: dict, routes, errors: list[dict], binary: 
             refs.add("SA-L270")
     return {
         "review_tier": ("standard", "protected_light", "protected_two_family")[families],
+        "review_tier_code": ("TIER_1" if paths else "TIER_0", "TIER_2", "TIER_3")[families],
         "requires_two_family": families == 2, "min_non_author_families": families,
         "protected_labels": sorted(labels), "standing_policy_refs": sorted(refs),
         "review_reasons": sorted(reasons),
@@ -353,6 +602,15 @@ def _invariant_report(graph: dict, root: Path | None, args, impact: dict | None 
     rows = list(_security_findings(graph, impact, routes))
     paths = None if impact is None else {row["file"] for row in impact["changed_files"]}
     checks = {}
+    if "xrepo_contract_breakage" in selected or impact is not None:
+        contracts = list(_contract_findings(graph, getattr(args, "fleet_data", {}), paths))
+        rows.extend(contracts)
+        if contracts and impact is not None:
+            impact["risk_flags"] = sorted(set(impact["risk_flags"]) | {"cross_repo_contract"})
+    if "sql_column_drift" in selected or impact is not None:
+        rows.extend(_column_findings(graph, root, paths))
+    if "webhook_signature_missing" in selected or impact is not None:
+        rows.extend(_webhook_findings(graph, root, routes, paths))
     if "vault_core_symbol_drift" in selected or impact is not None:
         rows.extend(_vault_core_findings(graph, args, paths, checks))
     if "openapi_client_route_drift" in selected or impact is not None:
@@ -381,4 +639,31 @@ def _invariant_report(graph: dict, root: Path | None, args, impact: dict | None 
         # Presentation filters never demote a review required by a different rule.
         result.update(_review_tier(graph, impact, routes, errors, getattr(args, "binary_tier", False)))
     return result
+def _health_ratchet(graph: dict, root: Path, args, health: dict) -> dict:
+    try:
+        limits = _context_json(root / ".fleet-map-ratchet.json", "health ratchet", required=True)
+    except ValueError as exc:
+        _invariant_input_error(str(exc))
+    current = {
+        "max_runtime_cycles": health["cycles"]["runtime_count"],
+        "min_auth_pct": health["auth"]["pct"],
+        "max_untested_routes": health["tests"]["api_routes_untested"],
+    }
+    if "max_invariant_errors" in limits:
+        current["max_invariant_errors"] = _invariant_report(graph, root, args)["errors"]
+    if not limits or set(limits).difference(current):
+        _invariant_input_error("expected one or more known health ratchet limits")
+    violations = []
+    for name, limit in sorted(limits.items()):
+        minimum = name == "min_auth_pct"
+        if (minimum and (type(limit) not in (int, float) or not 0 <= limit <= 100)
+                or not minimum and (type(limit) is not int or limit < 0)):
+            _invariant_input_error(f"invalid health ratchet limit for {name}")
+        value = current[name]
+        if value is not None and (value < limit if minimum else value > limit):
+            violations.append({"metric": name, "limit": limit, "actual": value, "delta": round(value - limit, 4)})
+    return {"ok": not violations and not health["incomplete"], "limits": limits,
+            "actual": {key: current[key] for key in limits}, "violations": violations}
+
+
 # --- END DEFER ---
