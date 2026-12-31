@@ -7,14 +7,14 @@ except ImportError:  # Python builds without _sqlite3 can still run every comman
     sqlite3 = None
 
 
-SQLITE_IDX_SCHEMA_VERSION = 2
-SQLITE_CACHE_MAX_FILES = 16
-SQLITE_CACHE_MAX_BYTES = 128 * 1024 * 1024
+SQLITE_IDX_SCHEMA_VERSION = 3
+SQLITE_CACHE_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_FILES", 4, 1)
+SQLITE_CACHE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_MB", 60, 1) * 1024 * 1024
 SQLITE_CACHE_TTL_S = 14 * 86400
 # Evict both the original SHA-only names and worktree-specific CI names.
 SQLITE_CACHE_FILE_RE = re.compile(r"^graph-idx-(?:ci-[A-Za-z0-9._-]+-[0-9a-f]{12}(?:-[0-9a-f]{12})?|live-[0-9a-f]{24})\.sqlite$")
 INDEXED_COMMANDS = frozenset({
-    "health", "risk-rank", "slice", "blast-radius", "diff-impact", "tests-for", "pack", "brief",
+    "health", "risk-rank", "slice", "blast-radius", "diff-impact", "tests-for", "pack", "brief", "env-audit",
 })
 _INDEX_ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, AttributeError, OverflowError,
                  RecursionError) + ((sqlite3.Error,) if sqlite3 is not None else ())
@@ -64,6 +64,70 @@ def _private_index_file(st: os.stat_result) -> bool:
             and st.st_nlink == 1 and st.st_uid == os.getuid())
 
 
+def _sqlite_owned_stat(dfd: int, name: str):
+    """Only single-link regular files owned by this UID in verified private directories."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1:
+            return st
+    finally:
+        os.close(fd)
+    return None
+
+
+def _sweep_sqlite_indexes(directories, keep=None) -> None:
+    """Share one newest-first budget across tmpfs and fallback directories.
+
+    Writers populate private temporary databases without journals and readers
+    open immutable files. Any WAL/SHM siblings of published indexes are stale.
+    """
+    opened, seen, entries = [], set(), []
+    now = time.time()
+    try:
+        for directory in directories:
+            dfd = _open_verified_private_dir_safe(directory, create=False)
+            if dfd is None:
+                continue
+            opened.append(dfd)
+            st = os.fstat(dfd)
+            identity = (st.st_dev, st.st_ino)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            for name in os.listdir(dfd):
+                base = name.removesuffix("-wal").removesuffix("-shm")
+                if not SQLITE_CACHE_FILE_RE.fullmatch(base) or name not in (base, base + "-wal", base + "-shm"):
+                    continue
+                try:
+                    entry = _sqlite_owned_stat(dfd, name)
+                except OSError:
+                    continue
+                if entry:
+                    current = keep is not None and os.path.samestat(keep, entry)
+                    entries.append((not current, -entry.st_mtime_ns, name, dfd, entry))
+        count = size = 0
+        for _, _, name, dfd, st in sorted(entries):
+            if (name.endswith(".sqlite") and now - st.st_mtime <= SQLITE_CACHE_TTL_S
+                    and count < SQLITE_CACHE_MAX_FILES and size + st.st_size <= SQLITE_CACHE_MAX_BYTES):
+                count += 1
+                size += st.st_size
+                continue
+            try:
+                live = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                if (os.path.samestat(live, st) and live.st_uid == os.getuid() and live.st_nlink == 1
+                        and live.st_mtime_ns == st.st_mtime_ns):
+                    os.unlink(name, dir_fd=dfd)
+            except OSError:
+                continue
+    except OSError:
+        pass  # Cache housekeeping must not prevent authoritative JSON queries.
+    finally:
+        for dfd in opened:
+            os.close(dfd)
+
+
+
 # --- DEFER: _60_writer ---
 _load_section("_20_json")
 
@@ -73,6 +137,7 @@ PRAGMA synchronous=OFF;
 PRAGMA temp_store=MEMORY;
 PRAGMA trusted_schema=OFF;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE env_vars (name TEXT PRIMARY KEY, callers TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE files (key TEXT PRIMARY KEY, data TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE file_edges (src TEXT, kind TEXT, dst TEXT, PRIMARY KEY(src, kind, dst)) WITHOUT ROWID;
 CREATE INDEX edges_reverse ON file_edges(dst, kind, src);
@@ -124,6 +189,12 @@ def _populate_index(db, key: str, fp: str, graph: dict, live_stamp: str) -> None
         "risk_rank_top200_json": _index_json(_compute_risk_rank(graph, top_n=200)),
     }
     db.executemany("INSERT INTO meta VALUES (?,?)", meta.items())
+    env_vars = nodes.get("env_vars", {})
+    if not _valid_env_vars(env_vars):
+        raise ValueError("invalid environment references")
+    db.executemany("INSERT INTO env_vars VALUES (?,?)", (
+        (name, _index_json(paths)) for name, paths in env_vars.items()
+    ))
     reverse = ("imported_by", "tested_by")
     db.executemany("INSERT INTO files VALUES (?,?)", (
         (name, _index_json({k: v for k, v in node.items() if k not in reverse}))
@@ -190,6 +261,8 @@ def _save_sqlite_index(graph: dict, fp: str, root: Path) -> Path | None:
             os.fchmod(fd, 0o600)
             db = sqlite3.connect(_index_uri(directory, dfd, tmp, "mode=rw"), uri=True, timeout=0)
             try:
+                page_size = db.execute("PRAGMA page_size").fetchone()[0]
+                db.execute(f"PRAGMA max_page_count={max(1, SQLITE_CACHE_MAX_BYTES // page_size)}")
                 _populate_index(db, key, fp, graph, _live_graph_stamp(dfd, root))
             finally:
                 db.close()
@@ -199,8 +272,7 @@ def _save_sqlite_index(graph: dict, fp: str, root: Path) -> Path | None:
                 return None
             os.fsync(fd)
             os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
-            _evict_cache_family(dfd, directories, name, SQLITE_CACHE_MAX_FILES, SQLITE_CACHE_MAX_BYTES,
-                                SQLITE_CACHE_TTL_S, SQLITE_CACHE_FILE_RE)
+            _sweep_sqlite_indexes(directories, st)
             return directory / name
         except _INDEX_ERRORS:
             return None
@@ -343,6 +415,11 @@ def _indexed_graph(db, key: str, fp: str, cmd: str, head_sha: str | None, live_s
     if not isinstance(calls, list) or len(calls) > EXTERNAL_CALL_LIMIT or not all(isinstance(c, dict) for c in calls):
         raise ValueError("invalid external calls")
     graph["nodes"]["external_http_calls"] = calls
+    if cmd == "env-audit":
+        env_vars = {name: json.loads(paths) for name, paths in db.execute("SELECT name,callers FROM env_vars")}
+        if not _valid_env_vars(env_vars):
+            raise ValueError("invalid environment references")
+        graph["nodes"]["env_vars"] = env_vars
     return graph
 
 
@@ -351,7 +428,8 @@ def _run_indexed_query(cmd, args, root: Path, state: _GitState, fp: str, diff_fi
     if sqlite3 is None:
         return None
     keys = tuple(_index_candidates(root, state, fp))
-    for directory in _candidate_cache_dirs():
+    directories = _candidate_cache_dirs()
+    for directory in directories:
         dfd = _open_verified_private_dir_safe(directory, create=False)
         if dfd is None:
             continue
@@ -375,6 +453,11 @@ def _run_indexed_query(cmd, args, root: Path, state: _GitState, fp: str, diff_fi
                             or not os.path.samestat(st, os.stat(name, dir_fd=dfd, follow_symlinks=False))):
                         continue
                     graph = _indexed_graph(db, key, fp, cmd, state.head_sha, _live_graph_stamp(dfd, root))
+                    try:
+                        os.utime(fd, None)
+                    except OSError:
+                        pass
+                    _sweep_sqlite_indexes(directories, st)
                     return _run_graph_query(cmd, args, root, graph, True, diff_files)
                 except _INDEX_ERRORS:
                     continue
@@ -385,4 +468,5 @@ def _run_indexed_query(cmd, args, root: Path, state: _GitState, fp: str, diff_fi
                         os.close(fd)
         finally:
             os.close(dfd)
+    _sweep_sqlite_indexes(directories)
     return None

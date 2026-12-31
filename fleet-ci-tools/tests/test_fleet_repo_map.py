@@ -36,7 +36,7 @@ class TestFleetRepoMap(unittest.TestCase):
     def test_version(self):
         r = self._run("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.8.0")
+        self.assertEqual(r.stdout.strip(), "fleet-repo-map 2.9.0")
 
     def test_cleanroom_exit_2(self):
         for tok in ("ledgercheck", "lcui", "fliff-kalshi-tracker"):
@@ -786,7 +786,7 @@ class TestFleetRepoMapExitCodes(unittest.TestCase):
     def test_version_exit_code(self) -> None:
         r = self._run("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("2.8.0", r.stdout)
+        self.assertIn("2.9.0", r.stdout)
 
     def test_git_ls_files_error_exits_3(self) -> None:
         import shutil, stat
@@ -4350,26 +4350,26 @@ class MapsV23PrecisionLineageAndHealthTests(unittest.TestCase):
         self.assertNotIn("private.sync_closure_fn()", ov["dead_rpc_candidates"])
         self.assertIn("public.truly_dead_rpc()", ov["dead_rpc_candidates"])
 
-        # 4. Local 2.8.x patch compatibility and the explicit single-minor bridge.
+        # 4. Local 2.9.x patch compatibility and the explicit single-minor bridge.
         sha40 = "a" * 40
         base_obj = {
             "schema_version": mod.GRAPH_SCHEMA_VERSION,
-            "tool_version": "2.8.0",
+            "tool_version": "2.9.0",
             "incomplete": False,
             "repo": "demo",
             "git_head": sha40,
             "nodes": {},
         }
         self.assertEqual(mod._validate_ci_graph_obj(base_obj, "demo"), sha40)
-        self.assertEqual(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.8.1"}, "demo"), sha40)
-        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.7.2"}, "demo"))
+        self.assertEqual(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.9.1"}, "demo"), sha40)
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.8.2"}, "demo"))
         self.assertEqual(
-            mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.7.2"}, "demo", allow_prev_minor=True),
+            mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.8.2"}, "demo", allow_prev_minor=True),
             sha40,
         )
-        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.6.0"}, "demo", allow_prev_minor=True))
-        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.8.bad"}, "demo"))
-        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": " 2.8.0 "}, "demo"))
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.7.0"}, "demo", allow_prev_minor=True))
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": "2.9.bad"}, "demo"))
+        self.assertIsNone(mod._validate_ci_graph_obj({**base_obj, "tool_version": " 2.9.0 "}, "demo"))
 
         # 5. Isolated view-only table in overlay + 1 file / 2 files pluralization in _build_fleet_graph
         view_graph = {
@@ -5017,18 +5017,18 @@ class MapsV241Tests(unittest.TestCase):
         ci.mkdir(parents=True, mode=0o700)
         self.env["FLEET_REPO_MAP_STATE_DIR"] = str(state)
         graph = json.loads(self._cli("graph", "--no-cache"))
-        self.assertEqual(graph["tool_version"], "2.8.0")
-        graph["tool_version"] = "2.8.1"
+        self.assertEqual(graph["tool_version"], "2.9.0")
+        graph["tool_version"] = "2.9.1"
         cached = ci / f"repo-{head[:12]}.json.gz"
         cached.write_bytes(gzip.compress(json.dumps(graph).encode()))
         cached.chmod(0o600)
         live = json.loads(self._cli("graph", "--live"))
         self.assertTrue(live["hydrated_from_ci"])
-        self.assertEqual(live["tool_version"], "2.8.1")
+        self.assertEqual(live["tool_version"], "2.9.1")
         fresh = json.loads(self._cli("tests-for", "--files-from", "-", "--no-worktree-status", "--json",
                                      stdin=b"test_one.py\0"))
         self.assertFalse(fresh["cache_hit"])
-        self.assertEqual(fresh["tool_version"], "2.8.0")
+        self.assertEqual(fresh["tool_version"], "2.9.0")
 
     def test_no_worktree_status_covers_diff_and_graph_cache_and_preserves_exit_3(self):
         base = self._history()

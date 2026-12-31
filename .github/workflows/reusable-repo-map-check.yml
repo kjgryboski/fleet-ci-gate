@@ -18,6 +18,11 @@ on:
         type: string
         required: false
         default: 'observe'
+      invariants_mode:
+        description: Report diff-scoped invariant counts or block on errors
+        type: string
+        required: false
+        default: 'observe'
       tools_image:
         description: Immutable SHA-pinned ghcr.io/kjgryboski/fleet-ci-gate-tools@sha256:... image
         type: string
@@ -44,6 +49,7 @@ jobs:
           TOOLS_IMAGE: ${{ inputs.tools_image }}
           MAP_MODE: ${{ inputs.mode }}
           ENFORCE_MODE: ${{ inputs.enforce_mode }}
+          INVARIANTS_MODE: ${{ inputs.invariants_mode }}
           MAP_TARGET: ${{ inputs.target }}
         shell: bash
         run: |
@@ -58,6 +64,10 @@ jobs:
           fi
           if [ "$ENFORCE_MODE" != "observe" ] && [ "$ENFORCE_MODE" != "enforce" ]; then
             echo "::error::enforce_mode must be observe or enforce" >&2
+            exit 2
+          fi
+          if [ "$INVARIANTS_MODE" != "observe" ] && [ "$INVARIANTS_MODE" != "enforce" ]; then
+            echo "::error::invariants_mode must be observe or enforce" >&2
             exit 2
           fi
           if ! [[ "$MAP_TARGET" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] || [[ "$MAP_TARGET" == *".."* ]] || [[ "$MAP_TARGET" == /* ]]; then
@@ -75,6 +85,7 @@ jobs:
           TOOLS_IMAGE: ${{ inputs.tools_image }}
           MAP_MODE: ${{ inputs.mode }}
           ENFORCE_MODE: ${{ inputs.enforce_mode }}
+          INVARIANTS_MODE: ${{ inputs.invariants_mode }}
           MAP_TARGET: ${{ inputs.target }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
@@ -136,6 +147,23 @@ jobs:
             elif [ -s "$RUNNER_TEMP/fleet-pr-impact/diff-impact.md" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
               cat "$RUNNER_TEMP/fleet-pr-impact/diff-impact.md" >> "$GITHUB_STEP_SUMMARY"
             fi
+            # Keep the default compatible with older pinned images. Enforcement
+            # uses exactly the host-generated, NUL-delimited PR scope above.
+            if [ "${INVARIANTS_MODE:-observe}" = "enforce" ]; then
+              if [ "$di_rc" -ne 0 ]; then
+                echo "::error::Cannot enforce invariants without the PR diff" >&2
+                exit "$di_rc"
+              fi
+              docker run --rm --user "$(id -u):$(id -g)" \
+                -v "$GITHUB_WORKSPACE:/workspace:ro" \
+                -v "$RUNNER_TEMP/fleet-pr-impact:/out:ro" \
+                -w /workspace \
+                "$TOOLS_IMAGE" \
+                "fleet-repo-map invariants --files-from /out/changed-files.z --no-worktree-status --no-cache --strict-exit"
+            fi
+          elif [ "${INVARIANTS_MODE:-observe}" = "enforce" ]; then
+            echo "::error::Cannot enforce invariants without a Git base" >&2
+            exit 3
           fi
 
           if [ "$check_rc" -eq 1 ]; then

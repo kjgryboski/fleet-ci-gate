@@ -9,6 +9,7 @@ INCREMENTAL_INVALIDATOR_BASENAMES = frozenset({
     "next.config.ts", "next.config.js", "next.config.mjs",
 })
 INCREMENTAL_INVALIDATOR_EXACT = frozenset({
+    ".fleet-map.json",
     ".codex/context-manifest.json", ".doc-hygiene.json", "docs/INDEX.md", "docs/repo-map.md",
     "docs/generated/REPO-MAP.md", "REPO-MAP.md", "src/lib/api-route-manifest.generated.ts",
     "src/lib/runtime-migration-catalog.generated.ts", "api/openapi/openapi.yaml", "api/SCHEMA_SNAPSHOT.sql",
@@ -42,10 +43,15 @@ def _tracked_delta(state: _GitState, base_sha: str) -> tuple[set[str], set[str],
             continue
         if "T" in xy or "U" in xy or xy in ("AA", "DD") or not set(xy) <= set(" AMDRC"):
             return None
+        if old and _passive_tracked_path(state.root, old):
+            old = None
+            xy = "A " if "D" not in xy else xy
         if old and _invalidates_graph(old):
             return None
         if old and "R" in xy:
             deleted.add(old)
+        if _passive_tracked_path(state.root, rel):
+            continue
         if xy.endswith("D") and xy[0] in "ARC":
             continue  # staged addition removed in the worktree
         if "D" in xy:
@@ -75,7 +81,13 @@ def _tracked_delta(state: _GitState, base_sha: str) -> tuple[set[str], set[str],
             if (not path or len(fields) != 5 or fields[-1] not in (b"A", b"M", b"D")
                     or any(mode not in (b"100644", b"100755", b"000000") for mode in fields[:2])):
                 return None
+            if _passive_tracked_path(state.root, path):
+                continue
             {b"A": added, b"M": modified, b"D": deleted}[fields[-1]].add(path)
+    excluded = tuple(_repo_scope(state.root).get("exclude_prefixes", ()))
+    if excluded:
+        for entries in (added, modified, deleted):
+            entries.difference_update({p for p in entries if p.startswith(excluded)})
     delta = added | modified | deleted
     if len(delta) > INCREMENTAL_MAX_DIRTY or any(_invalidates_graph(path) for path in delta):
         return None
@@ -325,6 +337,7 @@ def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str])
             {f: n["imports"] for f, n in nodes.items() if "imports" in n},
             {f: n["type_imports"] for f, n in nodes.items() if "type_imports" in n},
             {f: n["exports"] for f, n in nodes.items() if "exports" in n},
+            graph.get("scope", {}).get("deprioritize_prefixes", ()),
         )
         for field in ("hubs", "schema_type_files", "cycles", "type_cycles"):
             graph[field] = ranking[field]
@@ -595,6 +608,10 @@ def _apply_incremental_overlay(
         graph["nodes"]["external_http_calls"] = _project_external_calls(
             [row for row in external if row["file"] not in touched] + cg["external_http_calls"]
         )
+        callers = {name: set(paths) - touched for name, paths in graph["nodes"]["env_vars"].items()}
+        for name, paths in cg["env_vars"].items():
+            callers.setdefault(name, set()).update(paths)
+        graph["nodes"]["env_vars"] = _environment_projection(callers)
         if cg["client_route_calls"] is not None:
             calls = [row for row in graph.get("client_route_calls", []) if row["file"] not in touched]
             graph["client_route_calls"] = sorted(calls + cg["client_route_calls"], key=_client_call_key)

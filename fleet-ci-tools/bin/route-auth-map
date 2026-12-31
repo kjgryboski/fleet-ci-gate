@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Map Next.js route and action bindings to auth, clients and SQL (V3).
+"""Map Next.js route and action bindings to auth, clients and SQL (V3.1).
 
 TypeScript supplies the syntax tree. Python owns discovery, trusted module resolution,
 bounded delegation and cache policy. No code from the scanned project is executed.
@@ -24,7 +24,7 @@ import types
 import uuid
 from pathlib import Path
 
-CACHE_VERSION = 9
+CACHE_VERSION = 10
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 GIT_ENV_STRIP = (
     "GIT_DIR",
@@ -60,7 +60,7 @@ CRON_OR_TOKEN_GUARDS = frozenset({
     "defineApiRoute:auth=service", "hmacOrSecretVerify", "capabilityTokenVerify", "enforcedTokenCheck",
 })
 PAGES_PREFIX_RE = re.compile(r"^(?:(?:web|apps)/[^/]+/)?(?:src/)?pages/api/")
-ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12})(?:[-_].*)?$", re.I)
+ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12}|fixes-\d{8})(?:[-_].*)?$", re.I)
 DEFINE_SESSION_AUTH_VALUES = frozenset({"admin", "staff", "user", "authenticated", "member", "owner"})
 DEFINE_CRON_AUTH_VALUES = frozenset({"cron", "webhook", "token", "service"})
 DEFINE_VAULT_AUTH_VALUES = frozenset({"unlocked", "base", "authenticated", "session", "required"})
@@ -370,7 +370,7 @@ const importSpec = n => n && ts.isCallExpression(n) && n.expression.kind === K.I
 function analyze({rel, src, pages, route}) {
   const kind = /\.tsx$/.test(rel) ? ts.ScriptKind.TSX : /\.jsx$/.test(rel) ? ts.ScriptKind.JSX :
     /\.[cm]?js$/.test(rel) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
-  const sf = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, false, kind);
+  const sf = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true, kind);
   const scopes = new WeakMap(), top = new Map(), exported = new Map();
   const stars = [];
   const hasComments = route && /route-auth:|audit-coverage:|Public/i.test(src);
@@ -381,7 +381,7 @@ function analyze({rel, src, pages, route}) {
       for (const c of [...ts.getLeadingCommentRanges(src, st.pos) || [],
                        ...(leadingOnly ? [] : ts.getTrailingCommentRanges(src, st.end) || [])]) {
         const text = src.slice(c.pos, c.end);
-        if (/^\/\/\s*route-auth:\s*public\b/i.test(text)) markers.add('route-auth:public');
+        if (/^\/\/\s*(?:route-auth:\s*public|@public-route)\b/i.test(text)) markers.add('route-auth:public');
         if (/^\/\/\s*audit-coverage:\s*exempt\b/i.test(text)) markers.add('audit-coverage:exempt');
         if (/(?:\/\/|\*)\s*Public(?:\s*[:,\-]|\s+read-only)/.test(text)) markers.add('documented');
       }
@@ -665,12 +665,20 @@ function analyze({rel, src, pages, route}) {
         if (name === 'requirePermission' && lit(n.arguments[1])) mark('requirePermission:' + lit(n.arguments[1]));
         if (name === 'projectOptionsRoute' || name === 'projectMethodNotAllowedRoute') guard(n, name);
         if (name === 'cookies') mark('cookie');
+        if (/^(hostCheck|requireLocalhost|requireAuth|authenticateRequest)$/.test(name)) {
+          let parent = n.parent;
+          while (parent && (ts.isAwaitExpression(parent) || ts.isParenthesizedExpression(parent) ||
+                 ts.isPrefixUnaryExpression(parent))) parent = parent.parent;
+          if (parent && (ts.isExpressionStatement(parent) || ts.isVariableDeclaration(parent) ||
+              ts.isIfStatement(parent) || ts.isReturnStatement(parent))) guard(n, name);
+        }
         if (name === 'verifyAuthenticationResponse') guard(n, 'passkeyVerify');
         if (name === 'getChatGPTUser' || (/^(auth|currentUser|getAuth)$/.test(name) && b.spec?.startsWith('@clerk/'))) guard(n, 'providerSession');
         if (/^(?:buildClear\w*Cookie|clear(?:\w*Cookies?|PasswordFactor))$/.test(name)) mark('clear');
         if (/^getPublic(?:ServedFirmSummaries|Firms)$|^loadPublicModelManifestToolDataUncached$/.test(name)) mark('documented');
       }
       const op = key || name;
+      if (/^(?:buildClearSessionCookie|clearCookie|signOut)$/.test(op)) mark('logout');
       if (key && ts.isIdentifier(base) && lookup(base)?.param) mark('calls:' + key);
       if (key === 'setHeader' && lit(n.arguments[0])?.toLowerCase() === 'set-cookie') mark('issueCookie');
       if (key === 'get' && member(base) === 'headers') {
@@ -1203,9 +1211,11 @@ def _method_facts(rel, method, initial, records, targets, route_url):
             if directive in initial.get("annotations", ()):
                 guards.append(directive)
                 break
-    if (method == "DELETE" or route_url.endswith("/logout")) and "clear" in marks and not (
-        guards or clients or rpcs or tables or marks.intersection({"db", "env", "secret", "outbound"})
-    ):
+    logout = (method in ("DELETE", "POST") and re.search(r"/(?:auth|logout|sign-?out)(?:/|$)", route_url, re.I)
+              and "logout" in marks and not any(c in SERVICE_ROLE_CLIENTS for c in clients))
+    clear = (method == "DELETE" or route_url.endswith("/logout")) and "clear" in marks and not (
+        clients or marks.intersection({"env", "secret"}))
+    if (logout or clear) and not (guards or rpcs or tables or marks.intersection({"db", "outbound"})):
         guards.append("public:cookie-clear")
     guards = list(dict.fromkeys(guards))
     return {
@@ -1535,6 +1545,7 @@ def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list
     candidates: list[tuple[str, Path, bool]] = []
     read_errors: list[dict] = []
     root_res = root.resolve()
+    excluded = tuple(_shared()._repo_scope(root_res).get("exclude_prefixes", ()))
     search_rel_names: list[str] = ["src", "app", "lib", "pages"]
     for monorepo_root in ("web", "apps"):
         mr = root_res / monorepo_root
@@ -1707,7 +1718,7 @@ def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list
                         continue
                     read_errors.append({"file": rel, "error": "skipped symlink file"})
                     continue
-                if _match_cleanroom(rel):
+                if _match_cleanroom(rel) or rel.startswith(excluded) or _shared()._test_harness(rel):
                     continue
                 is_api = _is_api(rel)
                 candidates.append((rel, fp, is_api))

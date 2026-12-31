@@ -68,7 +68,8 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
   const mcp = /inputSchema|tools\/list|\.registerTool\s*\(|\.tool\s*\(/.test(src);
   const duck = /\bduckdb|\b(?:read_parquet|read_json_auto)\s*\(|ASOF\s+JOIN/i.test(src);
   const ddl = /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW)\b/i.test(src);
-  if (!http && !mcp && !ddl && !duck) return;
+  const authSource = /\b(?:hostCheck|requireLocalhost|requireAuth\w*|authenticateRequest|verifySession\w*|timingSafeEqual|verifyBearer\w*)\b/.test(src);
+  if (!http && !mcp && !ddl && !duck && !authSource) return;
   // Comments and lists of supported file extensions are not database usage.
   if (duck && rec.specs.some(s => /^(?:@duckdb\/|duckdb(?:$|[-/]))/i.test(s))) rec.duckdb_signal = true;
 
@@ -126,9 +127,9 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
     return path?.startsWith("/") ? [{path}] : [{}];
   }
   function authCall(ex) {
-    const id = name(ex);
+    const id = (ex && ts.isIdentifier(ex) && imports.get(ex.text)?.orig) || name(ex);
     if (/^(?:timingSafe(?:Hex)?Equal|(?:verify|check|require|authenticate)?Bearer\w*|bearer\w*)$/.test(id)) return "cron-or-token";
-    if (/^(?:verifySession\w*|requireAuth\w*|authenticate\w*)$/.test(id) ||
+    if (/^(?:verifySession\w*|requireAuth\w*|authenticate\w*|hostCheck|requireLocalhost)$/.test(id) ||
         name(ex?.expression) === "auth" && id.startsWith("verify")) return "session-rbac";
   }
   // A verifier returning a boolean can be used for an optional feature.
@@ -175,7 +176,8 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
     }
     if (ts.isExpressionStatement(st)) {
       const expr = unwrap(st.expression);
-      if (ts.isCallExpression(expr) && /^(?:requireAuth|verifySession)/.test(name(expr.expression)))
+      if (ts.isCallExpression(expr) && /^(?:requireAuth\w*|verifySession\w*|hostCheck|requireLocalhost|authenticateRequest)$/.test(
+            imports.get(key(expr.expression))?.orig || name(expr.expression)))
         return authCall(expr.expression);
     }
   }
@@ -191,10 +193,43 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
       }
     } else return evidence(n, vars) || authCall(n);
   }
+  // Only entry guards on named functions can flow to a delegated call.
+  // A guard on a sibling export never protects an unrelated route.
+  const entryGuards = new Map();
+  if (authSource) {
+    for (const st of sf.statements) {
+      const declarations = ts.isVariableStatement(st) ? st.declarationList.declarations : [st];
+      for (const d of declarations) {
+        const fn = ts.isVariableDeclaration(d) ? unwrap(d.initializer) : d;
+        if (!fn || !ts.isFunctionLike(fn) || !fn.body) continue;
+        const g = branchGate(fn, new Map());
+        if (g && key(d.name)) entryGuards.set(key(d.name), g);
+        if (g && st.modifiers?.some(m => m.kind === K.DefaultKeyword)) entryGuards.set("default", g);
+      }
+    }
+    if (entryGuards.size) rec.dispatch_guards = Object.fromEntries(entryGuards);
+  }
+  if (!http && !mcp && !ddl && !duck) return;
+  function delegate(node) {
+    let n = unwrap(node);
+    if (ts.isIfStatement(n)) n = n.thenStatement;
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) &&
+        verb.test(name(n.expression).toUpperCase())) n = n.arguments[n.arguments.length - 1];
+    if (n && ts.isFunctionLike(n)) n = n.body;
+    if (n && (ts.isBlock(n) || ts.isCaseClause(n))) n = n.statements[n.statements.length - 1];
+    if (n && (ts.isReturnStatement(n) || ts.isExpressionStatement(n))) n = n.expression;
+    n = unwrap(n);
+    if (n && ts.isCallExpression(n)) n = n.expression;
+    return key(n);
+  }
   function emit(method, path, auth, node) {
     if (!verb.test(method) || !path || !/^\/[^\s?#]*$/.test(path)) return;
     const route = path.replace(/:([A-Za-z_]\w*)/g, "{$1}").replace(/\/+$/, "") || "/";
-    rows.push([route, method, auth || "", line(node)]);
+    const target = delegate(node), imported = imports.get(target);
+    if (!auth && ts.getLeadingCommentRanges(src, node.pos)?.some(
+        c => /^\/\/\s*@public-route\b/i.test(src.slice(c.pos,c.end)))) auth = "public-explicit";
+    if (imported) (rec.http_delegates ??= []).push([rows.length, imported.mod, imported.orig]);
+    rows.push([route, method, auth || entryGuards.get(target) || "", line(node)]);
     // One server can dispatch many independent queries. Keep SQL literals
     // and imported names inside the matching branch, including ORM aliases.
     const deps = (rec.http_deps ??= Object.create(null));
@@ -312,8 +347,21 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
         toolResults(n.arguments[1]);
       if (mcp && first && (op === "tool" || op === "registerTool") &&
           /(?:server|mcp)$/i.test(name(n.expression.expression))) tools.add(first);
-      if (http && /^(app|router)$/.test(name(n.expression.expression)) && verb.test(op.toUpperCase()))
-        emit(op.toUpperCase(), first, n.arguments.slice(1).map(arg => branchGate(arg, vars)).find(Boolean) || shared, n);
+      const receiver = name(n.expression.expression);
+      if (http && /^(app|router)$/.test(receiver)) {
+        const middleware = "\0middleware:" + receiver;
+        const guards = vars.get(middleware) || [];
+        const check = arg => branchGate(arg, vars) || entryGuards.get(key(arg));
+        if (op === "use") {
+          const prefix = first || "/";
+          const g = n.arguments.slice(first ? 1 : 0).map(check).find(Boolean);
+          if (g && (first.startsWith("/") || !first && check(n.arguments[0])))
+            vars.set(middleware, [...guards, [prefix.replace(/\/+$/, ""), g]]);
+        } else if (verb.test(op.toUpperCase())) {
+          const scoped = guards.find(([p]) => first === p || first.startsWith(p + "/"));
+          emit(op.toUpperCase(), first, n.arguments.slice(1).map(check).find(Boolean) || scoped?.[1] || shared, n);
+        }
+      }
     }
     if (ddl && (ts.isStringLiteralLike(n) || ts.isTemplateExpression(n))) {
       const text = ts.isTemplateExpression(n) ? n.head.text : n.text;
@@ -2014,17 +2062,6 @@ def _fallback_client_calls(rel: str, text: str):
         yield {"path": path, "method": method, "file": rel, "line": text.count("\n", 0, match.start()) + 1}
 
 
-def _is_generated_type_file(rel: str) -> bool:
-    low = rel.lower()
-    if not low.endswith(".ts"):
-        return False
-    base = low.rsplit("/", 1)[-1]
-    return (
-        base in ("database.types.ts", "database.ts", "schema.gen.ts", "openapi.gen.ts")
-        and ("types/" in low or "supabase/" in low or base.endswith((".types.ts", ".gen.ts")))
-    ) or low.endswith((".generated.ts", ".gen.ts", "database.types.ts"))
-
-
 def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
     index_counter = 0
     indices = [-1] * len(nodes)
@@ -2083,9 +2120,10 @@ def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
 
 def _compute_hubs_and_cycles(
     languages: dict[str, str], imports: dict, type_imports: dict, exports: dict,
+    deprioritized=(),
 ) -> dict:
     """Rank in lexicographic order, retaining the original IEEE-754 accumulation order."""
-    names = sorted(f for f in languages if not _is_test_file(f))
+    names = sorted(f for f in languages if not _is_test_file(f) and not f.startswith(tuple(deprioritized)))
     n = len(names)
     ids = {name: i for i, name in enumerate(names)}
     schemas = {f for f in names if _is_generated_type_file(f)}
@@ -2644,6 +2682,15 @@ def _extract_code_graph(
     _check_cleanroom_strings(FLEET_SERVICE_REGISTRY, "fleet service registry")
     external_calls = []
     remote_tables = {}
+    env_vars: dict[str, set[str]] = collections.defaultdict(set)
+
+    def record_env(rel, names):
+        found = False
+        for name in names:
+            if _ENV_KEY.fullmatch(name) and not _match_cleanroom(name):
+                env_vars[name].add(rel)
+                found = True
+        return found
 
     def requests_for(rel, requests):
         found = [call for url, method in requests if (call := _http_call(rel, url, method))]
@@ -2704,6 +2751,8 @@ def _extract_code_graph(
             lang_map[rel] = "swift"
         elif rel.endswith(".ps1"):
             text, _ = _safe_read_text_rel(root_res, rel, max_bytes=_EXTERNAL_MAX_BYTES)
+            if text and record_env(rel, _source_env_names("powershell", text)):
+                lang_map[rel] = "powershell"
             if text and _external_source(rel, text):
                 clean = re.sub(r"(?ms)<#.*?#>|^[ \t]*#[^\n]*", "", text)
                 if ("/" + rel).endswith("/scripts/ai-capacity-web-connector.ps1"):
@@ -2770,6 +2819,9 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            # An env key can change independently of the import/export signature.
+            if not declaration:
+                record_env(rel, _source_env_names("js", _astro_script_source(txt) if rel.endswith(".astro") else txt))
             # Match route-auth-map's leading directive, never a label or a string in a body.
             if "use server" in txt and re.match(
                 r"""^\s*(?:['"]use server['"])\s*;?""", _strip_ts_comments_preserve_strings(txt)
@@ -2979,9 +3031,19 @@ def _extract_code_graph(
                 client_api_refs[rel].add(cr)
             if rel in ts_parsed and not _is_test_file(rel):
                 rec_s = ts_parsed[rel]
-                surface_routes.extend(_surface_routes(
-                    rel, "node-http", rec_s.get("http_routes", ()), rec_s.get("mcp_tools", ()),
-                ))
+                rows = rec_s.get("http_routes", ())
+                delegates = collections.defaultdict(set)
+                for idx, spec, symbol in rec_s.get("http_delegates", ()):
+                    target = _resolve_ts_spec(rel, spec, files_set, ts_ctx)
+                    if target:
+                        row = rows[idx]
+                        delegates[row[0]].add(target)
+                        if not row[2]:
+                            row[2] = ts_parsed.get(target, {}).get("dispatch_guards", {}).get(symbol, "")
+                for surface in _surface_routes(rel, "node-http", rows, rec_s.get("mcp_tools", ())):
+                    if surface["route"] in delegates:
+                        surface["handler_files"] = sorted({rel} | delegates[surface["route"]])
+                    surface_routes.append(surface)
                 if rec_s.get("ddl_tables"):
                     ddl_tables[rel] = rec_s["ddl_tables"]
                 if rec_s.get("duckdb_signal"):
@@ -3089,6 +3151,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            record_env(rel, _source_env_names("go", txt))
             clean = _go_without_comments(txt)
             if _external_source(rel, txt) and ("_URL" in txt or "_ORIGIN" in txt or "://" in txt):
                 requests_for(rel, _simple_requests(clean))
@@ -3197,6 +3260,8 @@ def _extract_code_graph(
                 tree = ast.parse(txt, filename=rel)
             except SyntaxError:
                 continue
+            if "environ" in txt or "getenv" in txt:
+                record_env(rel, _python_env_names(tree))
             if _external_source(rel, txt) and ("_URL" in txt or "_ORIGIN" in txt or "://" in txt):
                 requests_for(rel, _python_fleet_requests(tree))
             exps: list[str] = []
@@ -3258,6 +3323,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            record_env(rel, _source_env_names("rust", txt))
             if refs := _rust_test_refs(rel, txt):
                 test_api_refs[rel].update(refs)
             exps = list(dict.fromkeys(m.group(1) for m in RUST_PUB_RE.finditer(txt)))[:16]
@@ -3296,6 +3362,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            record_env(rel, _source_env_names("swift", txt))
             swift_sources[rel] = (_strip_ts_comments_preserve_strings(txt), _external_source(rel, txt))
             exps = list(dict.fromkeys(m.group(1) for m in swift_decl_re.finditer(txt)))[:24]
             if exps:
@@ -3355,7 +3422,8 @@ def _extract_code_graph(
         if lang_map.get(f) in ("python", "rust", "swift"):
             runtime_edges[f].update(tgts)
 
-    ranking = _compute_hubs_and_cycles(lang_map, edges, type_edges, exports_map) if only is None else {}
+    ranking = _compute_hubs_and_cycles(lang_map, edges, type_edges, exports_map,
+                                      _repo_scope(root_res).get("deprioritize_prefixes", ())) if only is None else {}
 
     # Build reverse import (all + runtime-only) & test linkage maps
     imported_by: dict[str, list[str]] = collections.defaultdict(list)
@@ -3384,6 +3452,7 @@ def _extract_code_graph(
         "package_contract": _package_contract(package_name, entries, exports_map, public_reexports, files_set, ts_ctx),
         "client_route_calls": sorted(client_calls, key=_client_call_key) if openapi else None,
         "external_http_calls": _project_external_calls(external_calls),
+        "env_vars": _environment_projection(env_vars),
         "supabase_clients": remote_clients,
         "imported_by": {k: sorted(set(v)) for k, v in sorted(imported_by.items())},
         "exports": exports_map,

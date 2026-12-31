@@ -35,7 +35,7 @@ import sys
 import time
 from pathlib import Path
 
-CACHE_VERSION = 12
+CACHE_VERSION = 13
 CLEANROOM_TOKENS = ("ledgercheck", "lcui", "fliff-kalshi-tracker")
 GIT_ENV_STRIP = (
     "GIT_DIR",
@@ -1963,6 +1963,7 @@ def build_index(root: Path) -> tuple[dict, float]:
 
     functions: dict[str, dict] = {}
     tables: dict[str, dict] = {}
+    retired_tables: dict[str, str] = {}
     function_defaults: dict[str, dict] = {}
     temporary: set[str] = set()
     views: dict[str, dict] = {}
@@ -2385,6 +2386,12 @@ def build_index(root: Path) -> tuple[dict, float]:
                 for col in parse_create_table_columns(tbl_body_full):
                     rec["columns"][col["name"]] = {"type": col["type"], "not_null": col["not_null"], "file": rel, "line": line}
                 tbl_body_masked = masked[open_p + 1 : close_p]
+                # LIKE and INHERITS require a source table replay. Never present
+                # the locally declared subset as a complete PostgREST schema.
+                rec["columns_incomplete"] = bool(
+                    any(re.match(r"\s*LIKE\b", item, re.I) for item in split_top_level_commas(tbl_body_masked))
+                    or re.match(r"\s*INHERITS\b", masked[close_p + 1:], re.I)
+                )
                 for fkm in FK_REF_RE.finditer(tbl_body_masked):
                     fk_pair = [norm_ident(fkm.group("schema")) or schema, norm_ident(fkm.group("table"))]
                     if fk_pair[1] and fk_pair not in rec["foreign_keys"]:
@@ -2421,6 +2428,7 @@ def build_index(root: Path) -> tuple[dict, float]:
                         rec["conditional_events"].append({"file": rel, "line": line, "op": "DROP TABLE"})
                     else:
                         rec["dropped"] = True
+                        retired_tables[tk] = rel
                         rec["columns"] = {}
                         rec["policies"] = {}
                         rec["triggers"] = {}
@@ -2479,6 +2487,7 @@ def build_index(root: Path) -> tuple[dict, float]:
                             continue
                         old_k = rec["key"]
                         new_k = tbl_key(rec["schema"], new_name)
+                        retired_tables[old_k] = rel
                         rec["name"] = new_name
                         rec["key"] = new_k
                         tables.pop(old_k, None)
@@ -2495,6 +2504,7 @@ def build_index(root: Path) -> tuple[dict, float]:
                             continue
                         old_k = rec["key"]
                         new_k = tbl_key(new_schema, rec["name"])
+                        retired_tables[old_k] = rel
                         rec["schema"] = new_schema
                         rec["key"] = new_k
                         tables.pop(old_k, None)
@@ -2741,6 +2751,8 @@ def build_index(root: Path) -> tuple[dict, float]:
         "view_count": len(views),
         "functions": functions,
         "tables": tables,
+        "retired_tables": {key: file for key, file in retired_tables.items()
+                           if (key not in tables or tables[key]["dropped"]) and not _text_has_cleanroom(key)},
         "views": views,
     }
     cpath = None if incomplete else save_cache(root, index)
@@ -3268,6 +3280,10 @@ def cmd_dump(root: Path, as_json: bool) -> int:
             "dropped": bool(rec.get("dropped", False)),
             "created_in": created_in,
             "defined": bool(created_in),
+            "columns": sorted(name for name in rec["columns"] if not _text_has_cleanroom(name)),
+            "columns_complete": bool(created_in and rec["columns"] and not rec.get("columns_incomplete")
+                                     and not rec.get("has_conditional_ddl")
+                                     and not any(_text_has_cleanroom(name) for name in rec["columns"])),
             "tenant_not_null_cols": sorted(c for c in TENANT_COLS if rec["columns"].get(c, {}).get("not_null")),
             "revoked_public": bool(rec.get("revoked_public")) and "public" not in rec.get("acl", {}),
             "granted_roles": sorted(rec.get("acl", {})),
@@ -3301,6 +3317,7 @@ def cmd_dump(root: Path, as_json: bool) -> int:
         "view_count": len(views_out),
         "functions": funcs_out,
         "tables": tables_out,
+        "retired_tables": idx.get("retired_tables", {}),
         "views": views_out,
     }
     print(json.dumps(out, indent=2 if as_json else None, sort_keys=True))

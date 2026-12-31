@@ -62,6 +62,31 @@ def _check_cleanroom_strings(value: object, label: str) -> None:
             pending.extend(item)
 
 
+def _strict_input_json(raw: bytes, label: str, *, field_allowed=None):
+    """Check all decoded strings, including values hidden by duplicate keys."""
+    text = raw.decode("utf-8")
+    _check_cleanroom_strings(text, label)
+    invalid = False
+
+    def checked_object(pairs):
+        nonlocal invalid
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                _check_cleanroom_strings(obj[key], label)
+                invalid = True
+            if field_allowed is not None and not field_allowed(key, value):
+                invalid = True
+            obj[key] = value
+        return obj
+
+    data = json.loads(text, object_pairs_hook=checked_object)
+    _check_cleanroom_strings(data, label)
+    if invalid:
+        raise ValueError("duplicate or disallowed JSON field")
+    return data
+
+
 if __name__ == "__main__":
     # Resolved paths, environment and Git metadata are checked by check_cleanroom.
     _check_cleanroom_strings(sys.argv[1:], "argument")
@@ -81,7 +106,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-TOOL_VERSION = "2.8.0"
+TOOL_VERSION = "2.9.0"
 VERSION = TOOL_VERSION
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -125,7 +150,7 @@ PRUNE_DIRS = frozenset({
     ".venv",
     "venv",
 })
-ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12})(?:[-_].*)?$", re.I)
+ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12}|fixes-\d{8})(?:[-_].*)?$", re.I)
 HTTP_METHODS_LOWER = ("get", "post", "put", "patch", "delete", "head", "options")
 WORKSPACE_ROOTS = ("apps/", "web/", "packages/", "libs/")
 HTTP_ROUTE_KINDS = frozenset({"api-route", "pages-api-route", "http-route"})
@@ -144,6 +169,8 @@ FLEET_SERVICE_REGISTRY = {
         "env_prefixes": ("FACILITY",), "mount_prefix": "/facility-api",
     },
     "komplex": {"hosts": (), "env_prefixes": ("KOMPLEX",), "external_target": True},
+    "bookclub": {"hosts": (), "env_prefixes": ("BOOKCLUB", "BOOK_CLUB")},
+    "komplex-v2": {"hosts": (), "env_prefixes": ("KOMPLEX_V2",)},
 }
 EXTERNAL_CALL_LIMIT = 200
 _check_cleanroom_strings(FLEET_SERVICE_REGISTRY, "fleet service registry")
@@ -174,7 +201,7 @@ def _ensure_cold_modules(*, incremental: bool = False) -> None:
     _load_section("_00_source")
     if incremental:
         # The overlay requests the other extractors only when their inputs change.
-        required = ("_30_code_graph", "_30_external", "_40_sql_routes", "_40_nodes", "_50_overlay_inc")
+        required = ("_30_code_graph", "_30_external", "_30_env", "_40_sql_routes", "_40_nodes", "_50_overlay_inc")
     else:
         required = tuple(k for k in _EMBEDDED if k.startswith(("_10_", "_30_", "_40_", "_50_")))
     for name in required:
@@ -446,13 +473,30 @@ def _check_contained_path(
     return full, None
 
 
-_EMBEDDED['_00_source'] = r'''def _openapi_file(rel: str) -> bool:
+_EMBEDDED['_00_source'] = r'''def _is_generated_type_file(rel: str) -> bool:
+    low = rel.lower()
+    if not low.endswith(".ts"):
+        return False
+    base = low.rsplit("/", 1)[-1]
+    return (
+        base in ("database.types.ts", "database.ts", "schema.gen.ts", "openapi.gen.ts")
+        and ("types/" in low or "supabase/" in low or base.endswith((".types.ts", ".gen.ts")))
+    ) or low.endswith((".generated.ts", ".gen.ts", "database.types.ts"))
+
+
+def _openapi_file(rel: str) -> bool:
     return (rel.rsplit("/", 1)[-1] in {"openapi.yaml", "openapi.yml", "openapi.json"}
             and not _match_cleanroom(rel) and not _is_test_file(rel))
 
 
+def _test_harness(rel: str) -> bool:
+    return bool(re.search(r"(?:^|/)scripts/e2e(?:/|[^/]*\.mjs$)|(?:^|/)[^/]*(?:stub|sink)[^/]*\.mjs$", rel, re.I))
+
+
 def _is_test_file(rel: str) -> bool:
     low = rel.lower()
+    if _test_harness(low):
+        return True
     if low.startswith(("e2e/", "test/", "tests/", "__tests__/", "benchmarks/", "evals/")):
         return True
     if any(part in low for part in ("/__tests__/", "/__mocks__/", "/fixtures/", "/tests/", "/test/")):
@@ -467,6 +511,8 @@ def _is_test_file(rel: str) -> bool:
 def _is_nonprod_fixture_file(rel: str) -> bool:
     """Detect non-production test fixtures / synthetic local harnesses (never counted as prod SQL callers)."""
     low = rel.lower()
+    if _test_harness(low):
+        return True
     if "fixture" not in low and "real-local" not in low and "src/test" not in low:
         return False
     if "/static-rule-fixtures/" in low or low.startswith("config/static-rule-fixtures/"):
@@ -629,6 +675,48 @@ def _safe_read_text_rel(
         os.close(fd)
 
 
+def _repo_scope(root: Path) -> dict[str, list[str]]:
+    """Normalize relative directory prefixes once per discovery pass. Never accept globbing or traversal."""
+    if not os.path.lexists(root / ".fleet-map.json"):
+        return {}
+    raw, _ = _safe_read_text_rel(root, ".fleet-map.json", max_bytes=65536)
+    try:
+        data = json.loads(raw or "")
+        _check_cleanroom_strings(data, "repository scope")
+        if not isinstance(data, dict):
+            raise ValueError
+        scope = {}
+        for key in ("exclude_prefixes", "deprioritize_prefixes"):
+            prefixes = data.get(key, [])
+            if not isinstance(prefixes, list):
+                raise ValueError
+            clean = set()
+            for prefix in prefixes:
+                if not isinstance(prefix, str) or re.search(r"[\x00-\x1f*?\\]", prefix):
+                    raise ValueError
+                rel = prefix.removesuffix("/")
+                if _validate_rel_spec(rel) != rel or not rel:
+                    raise ValueError
+                clean.add(rel + "/")
+            if clean:
+                scope[key] = sorted(clean)
+        return scope
+    except (ValueError, RecursionError):
+        sys.stderr.write("fleet-repo-map: invalid .fleet-map.json directory prefixes\n")
+        raise SystemExit(2)
+
+
+def _passive_tracked_path(root: Path, rel: str) -> bool:
+    """Called only for Git-tracked entries after repository identity checks."""
+    if not _match_cleanroom(rel):
+        return False
+    _, error = _check_contained_path(root, rel, check_name_cleanroom=False, require_regular=True,
+                                     allow_missing=True, allow_edge_whitespace=True)
+    if error:
+        _refuse("unsafe tracked clean-room path")
+    return True
+
+
 def _safe_read_text(path: Path, root_res: Path | None = None) -> str | None:
     if root_res is not None:
         try:
@@ -773,6 +861,7 @@ def _walk_repo_files(
     tracked: list[str] = []
     materialized: list[str] = []
     top_counts: dict[str, int] = collections.Counter()
+    excluded = tuple(_repo_scope(root_res).get("exclude_prefixes", ()))
     if os.path.lexists(root_res / ".git"):
         genv = _sanitized_git_env()
         if state is not None:
@@ -837,7 +926,7 @@ def _walk_repo_files(
             _, err = _check_contained_path(
                 root_res, norm, require_regular=True, check_name_cleanroom=False
             )
-            if _match_cleanroom(norm):
+            if _match_cleanroom(norm) or norm.startswith(excluded):
                 continue
             if err is None:
                 seen_tracked.add(norm)
@@ -876,7 +965,7 @@ def _walk_repo_files(
             if _prune_dir(d):
                 continue
             rel_d = dd.relative_to(root_res).as_posix()
-            if _match_cleanroom(rel_d):
+            if _match_cleanroom(rel_d) or (rel_d + "/").startswith(excluded):
                 continue
             next_dirs.append(d)
         dirnames[:] = next_dirs
@@ -1425,7 +1514,7 @@ def _inspect_python_swift_design(root_res: Path, files: list[str], stacks: list[
 # `slice` and `blast-radius` Subcommands.
 # ===========================================================================
 GRAPH_SCHEMA_VERSION = 1
-LIVE_CACHE_VERSION = 10
+LIVE_CACHE_VERSION = 11
 
 def _safe_int_env(key: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(key, "").strip()
@@ -1554,6 +1643,7 @@ CI_CACHE_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+-[0-9a-f]{12}\.json\.gz$")
 
 
 DIRECT_DISCOVERY_EXACT = frozenset({
+    ".fleet-map.json",
     "package.json", "tsconfig.json", ".codex/context-manifest.json", "docs/INDEX.md",
     "src/lib/api-route-manifest.generated.ts", "src/lib/runtime-migration-catalog.generated.ts",
     "api/openapi/openapi.yaml", "api/SCHEMA_SNAPSHOT.sql", "Cargo.toml", "designs.json",
@@ -1963,8 +2053,12 @@ def _compute_live_fingerprint(
             if _discovery_path(rel):
                 h.update(b"ignored:" + os.fsencode(rel) + b"\0")
         for xy, rel, old in state.changes:
-            if _match_cleanroom(rel) or (old and _match_cleanroom(old)):
+            if xy == "??" and _match_cleanroom(rel):
                 return None
+            if old:
+                _passive_tracked_path(git_top, old)
+            if _passive_tracked_path(git_top, rel):
+                continue
             h.update(os.fsencode(f"st:{xy}:{rel}\0{old or ''}\0"))
             p, err = _check_contained_path(git_top, rel, allow_missing=True, allow_edge_whitespace=True)
             if err or p is None:
@@ -2132,7 +2226,23 @@ def _ci_cache_filename(repo_name: str, head_sha: str) -> str | None:
     return f"{rn}-{head_sha[:12].lower()}.json.gz"
 
 
-def _check_external_nodes(graph: dict) -> None:
+_ENV_KEY = re.compile(r"[A-Z][A-Z0-9_]{2,}")
+
+
+def _valid_env_vars(items: object) -> bool:
+    """Hydrated rows must be names and source paths only, even on a cache hit."""
+    _check_cleanroom_strings(items, "environment references")
+    return isinstance(items, dict) and all(
+        isinstance(name, str) and _ENV_KEY.fullmatch(name)
+        and isinstance(paths, list) and paths and all(
+            isinstance(path, str) and _validate_rel_spec(path) == path
+            and path.endswith((*ROUTE_CODE_EXTS, ".astro", ".go", ".py", ".rs", ".swift", ".ps1"))
+            for path in paths
+        ) for name, paths in items.items()
+    )
+
+
+def _check_external_nodes(graph: dict) -> bool:
     """CI, live and delta graphs all cross the same decoded-data boundary."""
     nodes = graph.get("nodes")
     facts = graph.get("analysis")
@@ -2141,6 +2251,7 @@ def _check_external_nodes(graph: dict) -> None:
         _check_cleanroom_strings(nodes.get("external_http_calls"), "external calls")
     if isinstance(facts, dict):
         _check_cleanroom_strings(facts.get("supabase_clients"), "Supabase clients")
+    return not isinstance(nodes, dict) or _valid_env_vars(nodes.get("env_vars", {}))
 
 
 def _tool_version_compatible(
@@ -2323,8 +2434,8 @@ def _live_cache_load(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
             payload = data.get("payload")
             if kind == "graph" and isinstance(payload, dict):
                 record = payload.get("_ci_delta", payload)
-                if isinstance(record, dict):
-                    _check_external_nodes(record)
+                if isinstance(record, dict) and not _check_external_nodes(record):
+                    continue
             if kind == "graph" and isinstance(payload, dict) and "_ci_delta" in payload:
                 _load_section("_50_overlay_inc")
                 return _replay_cached_overlay(payload)
@@ -2442,19 +2553,7 @@ DEFAULT_OVERLAY_SAFELIST = (
 
 
 def _ci_cache_dir() -> Path:
-    override = os.environ.get("FLEET_REPO_MAP_STATE_DIR", "").strip()
-    if override:
-        _check_path_cleanroom(override, "env:FLEET_REPO_MAP_STATE_DIR")
-        return Path(override) / "ci-cache"
-    return Path.home() / ".local" / "state" / "fleet-repo-map" / "ci-cache"
-
-
-def _fleet_state_dir() -> Path:
-    override = os.environ.get("FLEET_REPO_MAP_STATE_DIR", "").strip()
-    if override:
-        _check_path_cleanroom(override, "env:FLEET_REPO_MAP_STATE_DIR")
-        return Path(override)
-    return Path.home() / ".local" / "state" / "fleet-repo-map"
+    return _fleet_state_dir() / "ci-cache"
 
 
 def _ensure_private_dir_no_symlink(p: Path) -> bool:
@@ -2497,7 +2596,8 @@ def _validate_ci_graph_obj(
     """
     if not isinstance(obj, dict):
         return None
-    _check_external_nodes(obj)
+    if not _check_external_nodes(obj):
+        return None
     if (
         type(obj.get("schema_version")) is not int or obj["schema_version"] != GRAPH_SCHEMA_VERSION
         or not _tool_version_compatible(
@@ -3036,7 +3136,8 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
   const mcp = /inputSchema|tools\/list|\.registerTool\s*\(|\.tool\s*\(/.test(src);
   const duck = /\bduckdb|\b(?:read_parquet|read_json_auto)\s*\(|ASOF\s+JOIN/i.test(src);
   const ddl = /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW)\b/i.test(src);
-  if (!http && !mcp && !ddl && !duck) return;
+  const authSource = /\b(?:hostCheck|requireLocalhost|requireAuth\w*|authenticateRequest|verifySession\w*|timingSafeEqual|verifyBearer\w*)\b/.test(src);
+  if (!http && !mcp && !ddl && !duck && !authSource) return;
   // Comments and lists of supported file extensions are not database usage.
   if (duck && rec.specs.some(s => /^(?:@duckdb\/|duckdb(?:$|[-/]))/i.test(s))) rec.duckdb_signal = true;
 
@@ -3094,9 +3195,9 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
     return path?.startsWith("/") ? [{path}] : [{}];
   }
   function authCall(ex) {
-    const id = name(ex);
+    const id = (ex && ts.isIdentifier(ex) && imports.get(ex.text)?.orig) || name(ex);
     if (/^(?:timingSafe(?:Hex)?Equal|(?:verify|check|require|authenticate)?Bearer\w*|bearer\w*)$/.test(id)) return "cron-or-token";
-    if (/^(?:verifySession\w*|requireAuth\w*|authenticate\w*)$/.test(id) ||
+    if (/^(?:verifySession\w*|requireAuth\w*|authenticate\w*|hostCheck|requireLocalhost)$/.test(id) ||
         name(ex?.expression) === "auth" && id.startsWith("verify")) return "session-rbac";
   }
   // A verifier returning a boolean can be used for an optional feature.
@@ -3143,7 +3244,8 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
     }
     if (ts.isExpressionStatement(st)) {
       const expr = unwrap(st.expression);
-      if (ts.isCallExpression(expr) && /^(?:requireAuth|verifySession)/.test(name(expr.expression)))
+      if (ts.isCallExpression(expr) && /^(?:requireAuth\w*|verifySession\w*|hostCheck|requireLocalhost|authenticateRequest)$/.test(
+            imports.get(key(expr.expression))?.orig || name(expr.expression)))
         return authCall(expr.expression);
     }
   }
@@ -3159,10 +3261,43 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
       }
     } else return evidence(n, vars) || authCall(n);
   }
+  // Only entry guards on named functions can flow to a delegated call.
+  // A guard on a sibling export never protects an unrelated route.
+  const entryGuards = new Map();
+  if (authSource) {
+    for (const st of sf.statements) {
+      const declarations = ts.isVariableStatement(st) ? st.declarationList.declarations : [st];
+      for (const d of declarations) {
+        const fn = ts.isVariableDeclaration(d) ? unwrap(d.initializer) : d;
+        if (!fn || !ts.isFunctionLike(fn) || !fn.body) continue;
+        const g = branchGate(fn, new Map());
+        if (g && key(d.name)) entryGuards.set(key(d.name), g);
+        if (g && st.modifiers?.some(m => m.kind === K.DefaultKeyword)) entryGuards.set("default", g);
+      }
+    }
+    if (entryGuards.size) rec.dispatch_guards = Object.fromEntries(entryGuards);
+  }
+  if (!http && !mcp && !ddl && !duck) return;
+  function delegate(node) {
+    let n = unwrap(node);
+    if (ts.isIfStatement(n)) n = n.thenStatement;
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) &&
+        verb.test(name(n.expression).toUpperCase())) n = n.arguments[n.arguments.length - 1];
+    if (n && ts.isFunctionLike(n)) n = n.body;
+    if (n && (ts.isBlock(n) || ts.isCaseClause(n))) n = n.statements[n.statements.length - 1];
+    if (n && (ts.isReturnStatement(n) || ts.isExpressionStatement(n))) n = n.expression;
+    n = unwrap(n);
+    if (n && ts.isCallExpression(n)) n = n.expression;
+    return key(n);
+  }
   function emit(method, path, auth, node) {
     if (!verb.test(method) || !path || !/^\/[^\s?#]*$/.test(path)) return;
     const route = path.replace(/:([A-Za-z_]\w*)/g, "{$1}").replace(/\/+$/, "") || "/";
-    rows.push([route, method, auth || "", line(node)]);
+    const target = delegate(node), imported = imports.get(target);
+    if (!auth && ts.getLeadingCommentRanges(src, node.pos)?.some(
+        c => /^\/\/\s*@public-route\b/i.test(src.slice(c.pos,c.end)))) auth = "public-explicit";
+    if (imported) (rec.http_delegates ??= []).push([rows.length, imported.mod, imported.orig]);
+    rows.push([route, method, auth || entryGuards.get(target) || "", line(node)]);
     // One server can dispatch many independent queries. Keep SQL literals
     // and imported names inside the matching branch, including ORM aliases.
     const deps = (rec.http_deps ??= Object.create(null));
@@ -3280,8 +3415,21 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
         toolResults(n.arguments[1]);
       if (mcp && first && (op === "tool" || op === "registerTool") &&
           /(?:server|mcp)$/i.test(name(n.expression.expression))) tools.add(first);
-      if (http && /^(app|router)$/.test(name(n.expression.expression)) && verb.test(op.toUpperCase()))
-        emit(op.toUpperCase(), first, n.arguments.slice(1).map(arg => branchGate(arg, vars)).find(Boolean) || shared, n);
+      const receiver = name(n.expression.expression);
+      if (http && /^(app|router)$/.test(receiver)) {
+        const middleware = "\0middleware:" + receiver;
+        const guards = vars.get(middleware) || [];
+        const check = arg => branchGate(arg, vars) || entryGuards.get(key(arg));
+        if (op === "use") {
+          const prefix = first || "/";
+          const g = n.arguments.slice(first ? 1 : 0).map(check).find(Boolean);
+          if (g && (first.startsWith("/") || !first && check(n.arguments[0])))
+            vars.set(middleware, [...guards, [prefix.replace(/\/+$/, ""), g]]);
+        } else if (verb.test(op.toUpperCase())) {
+          const scoped = guards.find(([p]) => first === p || first.startsWith(p + "/"));
+          emit(op.toUpperCase(), first, n.arguments.slice(1).map(check).find(Boolean) || scoped?.[1] || shared, n);
+        }
+      }
     }
     if (ddl && (ts.isStringLiteralLike(n) || ts.isTemplateExpression(n))) {
       const text = ts.isTemplateExpression(n) ? n.head.text : n.text;
@@ -4982,17 +5130,6 @@ def _fallback_client_calls(rel: str, text: str):
         yield {"path": path, "method": method, "file": rel, "line": text.count("\n", 0, match.start()) + 1}
 
 
-def _is_generated_type_file(rel: str) -> bool:
-    low = rel.lower()
-    if not low.endswith(".ts"):
-        return False
-    base = low.rsplit("/", 1)[-1]
-    return (
-        base in ("database.types.ts", "database.ts", "schema.gen.ts", "openapi.gen.ts")
-        and ("types/" in low or "supabase/" in low or base.endswith((".types.ts", ".gen.ts")))
-    ) or low.endswith((".generated.ts", ".gen.ts", "database.types.ts"))
-
-
 def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
     index_counter = 0
     indices = [-1] * len(nodes)
@@ -5051,9 +5188,10 @@ def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
 
 def _compute_hubs_and_cycles(
     languages: dict[str, str], imports: dict, type_imports: dict, exports: dict,
+    deprioritized=(),
 ) -> dict:
     """Rank in lexicographic order, retaining the original IEEE-754 accumulation order."""
-    names = sorted(f for f in languages if not _is_test_file(f))
+    names = sorted(f for f in languages if not _is_test_file(f) and not f.startswith(tuple(deprioritized)))
     n = len(names)
     ids = {name: i for i, name in enumerate(names)}
     schemas = {f for f in names if _is_generated_type_file(f)}
@@ -5612,6 +5750,15 @@ def _extract_code_graph(
     _check_cleanroom_strings(FLEET_SERVICE_REGISTRY, "fleet service registry")
     external_calls = []
     remote_tables = {}
+    env_vars: dict[str, set[str]] = collections.defaultdict(set)
+
+    def record_env(rel, names):
+        found = False
+        for name in names:
+            if _ENV_KEY.fullmatch(name) and not _match_cleanroom(name):
+                env_vars[name].add(rel)
+                found = True
+        return found
 
     def requests_for(rel, requests):
         found = [call for url, method in requests if (call := _http_call(rel, url, method))]
@@ -5672,6 +5819,8 @@ def _extract_code_graph(
             lang_map[rel] = "swift"
         elif rel.endswith(".ps1"):
             text, _ = _safe_read_text_rel(root_res, rel, max_bytes=_EXTERNAL_MAX_BYTES)
+            if text and record_env(rel, _source_env_names("powershell", text)):
+                lang_map[rel] = "powershell"
             if text and _external_source(rel, text):
                 clean = re.sub(r"(?ms)<#.*?#>|^[ \t]*#[^\n]*", "", text)
                 if ("/" + rel).endswith("/scripts/ai-capacity-web-connector.ps1"):
@@ -5738,6 +5887,9 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            # An env key can change independently of the import/export signature.
+            if not declaration:
+                record_env(rel, _source_env_names("js", _astro_script_source(txt) if rel.endswith(".astro") else txt))
             # Match route-auth-map's leading directive, never a label or a string in a body.
             if "use server" in txt and re.match(
                 r"""^\s*(?:['"]use server['"])\s*;?""", _strip_ts_comments_preserve_strings(txt)
@@ -5947,9 +6099,19 @@ def _extract_code_graph(
                 client_api_refs[rel].add(cr)
             if rel in ts_parsed and not _is_test_file(rel):
                 rec_s = ts_parsed[rel]
-                surface_routes.extend(_surface_routes(
-                    rel, "node-http", rec_s.get("http_routes", ()), rec_s.get("mcp_tools", ()),
-                ))
+                rows = rec_s.get("http_routes", ())
+                delegates = collections.defaultdict(set)
+                for idx, spec, symbol in rec_s.get("http_delegates", ()):
+                    target = _resolve_ts_spec(rel, spec, files_set, ts_ctx)
+                    if target:
+                        row = rows[idx]
+                        delegates[row[0]].add(target)
+                        if not row[2]:
+                            row[2] = ts_parsed.get(target, {}).get("dispatch_guards", {}).get(symbol, "")
+                for surface in _surface_routes(rel, "node-http", rows, rec_s.get("mcp_tools", ())):
+                    if surface["route"] in delegates:
+                        surface["handler_files"] = sorted({rel} | delegates[surface["route"]])
+                    surface_routes.append(surface)
                 if rec_s.get("ddl_tables"):
                     ddl_tables[rel] = rec_s["ddl_tables"]
                 if rec_s.get("duckdb_signal"):
@@ -6057,6 +6219,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            record_env(rel, _source_env_names("go", txt))
             clean = _go_without_comments(txt)
             if _external_source(rel, txt) and ("_URL" in txt or "_ORIGIN" in txt or "://" in txt):
                 requests_for(rel, _simple_requests(clean))
@@ -6165,6 +6328,8 @@ def _extract_code_graph(
                 tree = ast.parse(txt, filename=rel)
             except SyntaxError:
                 continue
+            if "environ" in txt or "getenv" in txt:
+                record_env(rel, _python_env_names(tree))
             if _external_source(rel, txt) and ("_URL" in txt or "_ORIGIN" in txt or "://" in txt):
                 requests_for(rel, _python_fleet_requests(tree))
             exps: list[str] = []
@@ -6226,6 +6391,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            record_env(rel, _source_env_names("rust", txt))
             if refs := _rust_test_refs(rel, txt):
                 test_api_refs[rel].update(refs)
             exps = list(dict.fromkeys(m.group(1) for m in RUST_PUB_RE.finditer(txt)))[:16]
@@ -6264,6 +6430,7 @@ def _extract_code_graph(
                 continue
             if err or txt is None:
                 continue
+            record_env(rel, _source_env_names("swift", txt))
             swift_sources[rel] = (_strip_ts_comments_preserve_strings(txt), _external_source(rel, txt))
             exps = list(dict.fromkeys(m.group(1) for m in swift_decl_re.finditer(txt)))[:24]
             if exps:
@@ -6323,7 +6490,8 @@ def _extract_code_graph(
         if lang_map.get(f) in ("python", "rust", "swift"):
             runtime_edges[f].update(tgts)
 
-    ranking = _compute_hubs_and_cycles(lang_map, edges, type_edges, exports_map) if only is None else {}
+    ranking = _compute_hubs_and_cycles(lang_map, edges, type_edges, exports_map,
+                                      _repo_scope(root_res).get("deprioritize_prefixes", ())) if only is None else {}
 
     # Build reverse import (all + runtime-only) & test linkage maps
     imported_by: dict[str, list[str]] = collections.defaultdict(list)
@@ -6352,6 +6520,7 @@ def _extract_code_graph(
         "package_contract": _package_contract(package_name, entries, exports_map, public_reexports, files_set, ts_ctx),
         "client_route_calls": sorted(client_calls, key=_client_call_key) if openapi else None,
         "external_http_calls": _project_external_calls(external_calls),
+        "env_vars": _environment_projection(env_vars),
         "supabase_clients": remote_clients,
         "imported_by": {k: sorted(set(v)) for k, v in sorted(imported_by.items())},
         "exports": exports_map,
@@ -6387,7 +6556,7 @@ _ENV_SERVICE = {prefix: svc for svc, config in FLEET_SERVICE_REGISTRY.items()
                 for prefix in config["env_prefixes"]}
 _HOST_SERVICE = {host: svc for svc, config in FLEET_SERVICE_REGISTRY.items() for host in config["hosts"]}
 _SUPABASE_ENV = {prefix + "_SUPABASE_URL": svc for prefix, svc in _ENV_SERVICE.items()}
-_FLEET_ENV_NAME = re.compile(r"(" + "|".join(map(re.escape, _ENV_SERVICE)) + r")(?:_[A-Z0-9]+)*_(?:URL|ORIGIN)")
+_FLEET_ENV_NAME = re.compile(r"(" + "|".join(map(re.escape, sorted(_ENV_SERVICE, key=len, reverse=True))) + r")(?:_[A-Z0-9]+)*_(?:URL|ORIGIN)")
 _ENV_MARK = "\x00env:"
 _TABLE_LITERAL = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", re.ASCII)
 
@@ -6849,6 +7018,95 @@ def _supabase_calls(records: dict, files: set[str], ts_ctx: dict, prior: dict, t
             calls.append({"kind": "xrepo-supabase", "target_service": service,
                           "file": rel, "tables": sorted(names)})
     return exported, calls
+'''
+
+# --- BEGIN MODULE: _36_env.py ---
+_EMBEDDED['_30_env'] = r'''# Scan only source already read by the code graph. Keep defaults, interpolated
+# values and dynamic keys out of every graph, including its incremental facts.
+_ENV_COMMENTS = r"//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|"
+_ENV_DOUBLE = r'"(?:\\[\s\S]|[^"\\])*"'
+_ENV_QUOTED = _ENV_DOUBLE + r"""|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`"""
+_ENV_JS = re.compile(
+    _ENV_COMMENTS + _ENV_QUOTED +
+    r"""|(?<![\w$.])process\s*\.\s*env\s*(?:\.\s*(\w+)(?![\w$])"""
+    r"""|\[\s*(["'`])(\w+)\2\s*\])(?!\s*=(?!=))"""
+)
+_ENV_GO = re.compile(
+    _ENV_COMMENTS + _ENV_QUOTED +
+    r'|(?<![\w.])os\s*\.\s*Getenv\s*\(\s*(["`])(\w+)\1\s*\)'
+)
+_ENV_RUST = re.compile(
+    _ENV_COMMENTS + r'r(#+)"[\s\S]*?"\1|' + _ENV_DOUBLE +
+    r'|\b(?:std\s*::\s*)?env\s*::\s*var\s*\(\s*"(\w+)"\s*\)'
+)
+_ENV_SWIFT = re.compile(
+    _ENV_COMMENTS + r'"""[\s\S]*?"""|' + _ENV_DOUBLE +
+    r'|\bProcessInfo\s*\.\s*processInfo\s*\.\s*environment\s*\[\s*"(\w+)"\s*\]'
+    r'|\bgetenv\s*\(\s*"(\w+)"\s*\)'
+)
+_ENV_PS = re.compile(
+    r"""<#.*?(?:#>|\Z)|#[^\n]*|'(?:''|[^'])*'|"(?:`.|[^"`])*"|"""
+    r"""(?<!`)\$(?i:env):(\w+)(?!\w|\s*=)""", re.S
+)
+_ENV_PS_INTERPOLATION = re.compile(r"(?<!`)\$(?i:env):(\w+)")
+
+
+def _source_env_names(lang: str, text: str):
+    """Yield static read operands. Quoted examples and comments are opaque."""
+    if lang == "powershell":
+        if "$env:" in text.lower():
+            for match in _ENV_PS.finditer(text):
+                if match[1]:
+                    yield match[1]
+                elif match[0].startswith('"'):
+                    yield from _ENV_PS_INTERPOLATION.findall(match[0])
+    elif lang == "js":
+        if "process" in text and "env" in text:
+            for match in _ENV_JS.finditer(text):
+                if match[1] or match[3]:
+                    yield match[1] or match[3]
+                elif match[0].startswith("`"):
+                    for expr in re.findall(r"(?<!\\)\$\{([^{}]*)\}", match[0]):
+                        yield from _source_env_names("js", expr)
+    elif lang == "go" and "Getenv" in text:
+        yield from (match[2] for match in _ENV_GO.finditer(text) if match[2])
+    elif lang == "rust" and "env" in text:
+        yield from (match[2] for match in _ENV_RUST.finditer(text) if match[2])
+    elif lang == "swift" and ("environment" in text or "getenv" in text):
+        for match in _ENV_SWIFT.finditer(text):
+            if match[1] or match[2]:
+                yield match[1] or match[2]
+
+
+def _python_env_names(tree):
+    import ast
+
+    def attribute(node, name):
+        return isinstance(node, ast.Attribute) and node.attr == name
+
+    def os_module(node):
+        return isinstance(node, ast.Name) and node.id == "os"
+
+    def environ(node):
+        return attribute(node, "environ") and os_module(node.value)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and environ(node.value):
+            key = node.slice
+        elif (isinstance(node, ast.Call) and node.args and
+              (attribute(node.func, "get") and environ(node.func.value)
+               or attribute(node.func, "getenv") and os_module(node.func.value))):
+            key = node.args[0]
+        else:
+            continue
+        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+            yield key.value
+
+
+def _environment_projection(callers: dict) -> dict:
+    return {name: sorted(paths) for name, paths in sorted(callers.items()) if paths}
+
+
 '''
 
 # --- BEGIN MODULE: _40_sql_routes.py ---
@@ -8953,6 +9211,8 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
     info: _GitInfo | None,
 ) -> dict:
     files, materialized_files, _top_counts, used_git, sparse_info, _skip_wt = _walk_repo_files(root_res, state=state)
+    scope = _repo_scope(root_res)
+    excluded = tuple(scope.get("exclude_prefixes", ()))
     stacks = _detect_stacks(root_res, files)
     workflows = _parse_workflows(root_res, materialized_files)
     manifest_routes = _load_manifest_routes(root_res)
@@ -9081,11 +9341,14 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
             routes_items.extend(gr for gr in go_routes if gr.get("route") not in existing_rpaths)
 
     routes_items.extend(cg["surface_routes"])
+    routes_items = [row for row in routes_items if not row["file"].startswith(excluded) and not _test_harness(row["file"])]
 
     _attach_route_tests(routes_items, cg["tested_by"], cg["test_api_refs"], cg["go_test_handlers"])
 
-    active_sql_funcs = {k: v for k, v in sorted(sql_dump.get("functions", {}).items()) if not v.get("dropped")}
-    active_sql_tables = {k: v for k, v in sorted(sql_dump.get("tables", {}).items()) if not v.get("dropped")}
+    active_sql_funcs = {k: v for k, v in sorted(sql_dump.get("functions", {}).items())
+                        if not v.get("dropped") and not v.get("file", "").startswith(excluded)}
+    active_sql_tables = {k: v for k, v in sorted(sql_dump.get("tables", {}).items())
+                         if not v.get("dropped") and not v.get("file", "").startswith(excluded)}
     duck_tables, duck_views = _extract_duckdb_tables_and_views(root_res, set(materialized_files), cg)
     # A DuckDB project can also name its SQL directory db/. Attribute a
     # physical DDL source to one dialect only.
@@ -9208,6 +9471,8 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
         "schema_version": GRAPH_SCHEMA_VERSION,
         "tool_version": VERSION,
         "repo": repo_name,
+        **({"scope": scope} if scope else {}),
+        **({"retired_sql_tables": sql_dump["retired_tables"]} if sql_dump.get("retired_tables") else {}),
         **cg["package_contract"],
         **({"openapi_paths": openapi_paths, "client_route_calls": cg["client_route_calls"]}
            if cg["client_route_calls"] is not None else {}),
@@ -9245,6 +9510,7 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
             "files": file_nodes,
             "routes": routes_items,
             "external_http_calls": cg["external_http_calls"],
+            "env_vars": cg["env_vars"],
             "sql_rpcs": sql_rpcs_out,
             "sql_tables": sql_tables_out,
             **({"sql_views": sql_views_out} if sql_views_out else {}),
@@ -9303,6 +9569,7 @@ INCREMENTAL_INVALIDATOR_BASENAMES = frozenset({
     "next.config.ts", "next.config.js", "next.config.mjs",
 })
 INCREMENTAL_INVALIDATOR_EXACT = frozenset({
+    ".fleet-map.json",
     ".codex/context-manifest.json", ".doc-hygiene.json", "docs/INDEX.md", "docs/repo-map.md",
     "docs/generated/REPO-MAP.md", "REPO-MAP.md", "src/lib/api-route-manifest.generated.ts",
     "src/lib/runtime-migration-catalog.generated.ts", "api/openapi/openapi.yaml", "api/SCHEMA_SNAPSHOT.sql",
@@ -9336,10 +9603,15 @@ def _tracked_delta(state: _GitState, base_sha: str) -> tuple[set[str], set[str],
             continue
         if "T" in xy or "U" in xy or xy in ("AA", "DD") or not set(xy) <= set(" AMDRC"):
             return None
+        if old and _passive_tracked_path(state.root, old):
+            old = None
+            xy = "A " if "D" not in xy else xy
         if old and _invalidates_graph(old):
             return None
         if old and "R" in xy:
             deleted.add(old)
+        if _passive_tracked_path(state.root, rel):
+            continue
         if xy.endswith("D") and xy[0] in "ARC":
             continue  # staged addition removed in the worktree
         if "D" in xy:
@@ -9369,7 +9641,13 @@ def _tracked_delta(state: _GitState, base_sha: str) -> tuple[set[str], set[str],
             if (not path or len(fields) != 5 or fields[-1] not in (b"A", b"M", b"D")
                     or any(mode not in (b"100644", b"100755", b"000000") for mode in fields[:2])):
                 return None
+            if _passive_tracked_path(state.root, path):
+                continue
             {b"A": added, b"M": modified, b"D": deleted}[fields[-1]].add(path)
+    excluded = tuple(_repo_scope(state.root).get("exclude_prefixes", ()))
+    if excluded:
+        for entries in (added, modified, deleted):
+            entries.difference_update({p for p in entries if p.startswith(excluded)})
     delta = added | modified | deleted
     if len(delta) > INCREMENTAL_MAX_DIRTY or any(_invalidates_graph(path) for path in delta):
         return None
@@ -9619,6 +9897,7 @@ def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str])
             {f: n["imports"] for f, n in nodes.items() if "imports" in n},
             {f: n["type_imports"] for f, n in nodes.items() if "type_imports" in n},
             {f: n["exports"] for f, n in nodes.items() if "exports" in n},
+            graph.get("scope", {}).get("deprioritize_prefixes", ()),
         )
         for field in ("hubs", "schema_type_files", "cycles", "type_cycles"):
             graph[field] = ranking[field]
@@ -9889,6 +10168,10 @@ def _apply_incremental_overlay(
         graph["nodes"]["external_http_calls"] = _project_external_calls(
             [row for row in external if row["file"] not in touched] + cg["external_http_calls"]
         )
+        callers = {name: set(paths) - touched for name, paths in graph["nodes"]["env_vars"].items()}
+        for name, paths in cg["env_vars"].items():
+            callers.setdefault(name, set()).update(paths)
+        graph["nodes"]["env_vars"] = _environment_projection(callers)
         if cg["client_route_calls"] is not None:
             calls = [row for row in graph.get("client_route_calls", []) if row["file"] not in touched]
             graph["client_route_calls"] = sorted(calls + cg["client_route_calls"], key=_client_call_key)
@@ -9963,14 +10246,14 @@ except ImportError:  # Python builds without _sqlite3 can still run every comman
     sqlite3 = None
 
 
-SQLITE_IDX_SCHEMA_VERSION = 2
-SQLITE_CACHE_MAX_FILES = 16
-SQLITE_CACHE_MAX_BYTES = 128 * 1024 * 1024
+SQLITE_IDX_SCHEMA_VERSION = 3
+SQLITE_CACHE_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_FILES", 4, 1)
+SQLITE_CACHE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_MB", 60, 1) * 1024 * 1024
 SQLITE_CACHE_TTL_S = 14 * 86400
 # Evict both the original SHA-only names and worktree-specific CI names.
 SQLITE_CACHE_FILE_RE = re.compile(r"^graph-idx-(?:ci-[A-Za-z0-9._-]+-[0-9a-f]{12}(?:-[0-9a-f]{12})?|live-[0-9a-f]{24})\.sqlite$")
 INDEXED_COMMANDS = frozenset({
-    "health", "risk-rank", "slice", "blast-radius", "diff-impact", "tests-for", "pack", "brief",
+    "health", "risk-rank", "slice", "blast-radius", "diff-impact", "tests-for", "pack", "brief", "env-audit",
 })
 _INDEX_ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, AttributeError, OverflowError,
                  RecursionError) + ((sqlite3.Error,) if sqlite3 is not None else ())
@@ -10020,6 +10303,70 @@ def _private_index_file(st: os.stat_result) -> bool:
             and st.st_nlink == 1 and st.st_uid == os.getuid())
 
 
+def _sqlite_owned_stat(dfd: int, name: str):
+    """Only single-link regular files owned by this UID in verified private directories."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1:
+            return st
+    finally:
+        os.close(fd)
+    return None
+
+
+def _sweep_sqlite_indexes(directories, keep=None) -> None:
+    """Share one newest-first budget across tmpfs and fallback directories.
+
+    Writers populate private temporary databases without journals and readers
+    open immutable files. Any WAL/SHM siblings of published indexes are stale.
+    """
+    opened, seen, entries = [], set(), []
+    now = time.time()
+    try:
+        for directory in directories:
+            dfd = _open_verified_private_dir_safe(directory, create=False)
+            if dfd is None:
+                continue
+            opened.append(dfd)
+            st = os.fstat(dfd)
+            identity = (st.st_dev, st.st_ino)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            for name in os.listdir(dfd):
+                base = name.removesuffix("-wal").removesuffix("-shm")
+                if not SQLITE_CACHE_FILE_RE.fullmatch(base) or name not in (base, base + "-wal", base + "-shm"):
+                    continue
+                try:
+                    entry = _sqlite_owned_stat(dfd, name)
+                except OSError:
+                    continue
+                if entry:
+                    current = keep is not None and os.path.samestat(keep, entry)
+                    entries.append((not current, -entry.st_mtime_ns, name, dfd, entry))
+        count = size = 0
+        for _, _, name, dfd, st in sorted(entries):
+            if (name.endswith(".sqlite") and now - st.st_mtime <= SQLITE_CACHE_TTL_S
+                    and count < SQLITE_CACHE_MAX_FILES and size + st.st_size <= SQLITE_CACHE_MAX_BYTES):
+                count += 1
+                size += st.st_size
+                continue
+            try:
+                live = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                if (os.path.samestat(live, st) and live.st_uid == os.getuid() and live.st_nlink == 1
+                        and live.st_mtime_ns == st.st_mtime_ns):
+                    os.unlink(name, dir_fd=dfd)
+            except OSError:
+                continue
+    except OSError:
+        pass  # Cache housekeeping must not prevent authoritative JSON queries.
+    finally:
+        for dfd in opened:
+            os.close(dfd)
+
+
+
 _EMBEDDED['_60_writer'] = r'''_load_section("_20_json")
 
 _INDEX_SCHEMA = """
@@ -10028,6 +10375,7 @@ PRAGMA synchronous=OFF;
 PRAGMA temp_store=MEMORY;
 PRAGMA trusted_schema=OFF;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE env_vars (name TEXT PRIMARY KEY, callers TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE files (key TEXT PRIMARY KEY, data TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE file_edges (src TEXT, kind TEXT, dst TEXT, PRIMARY KEY(src, kind, dst)) WITHOUT ROWID;
 CREATE INDEX edges_reverse ON file_edges(dst, kind, src);
@@ -10079,6 +10427,12 @@ def _populate_index(db, key: str, fp: str, graph: dict, live_stamp: str) -> None
         "risk_rank_top200_json": _index_json(_compute_risk_rank(graph, top_n=200)),
     }
     db.executemany("INSERT INTO meta VALUES (?,?)", meta.items())
+    env_vars = nodes.get("env_vars", {})
+    if not _valid_env_vars(env_vars):
+        raise ValueError("invalid environment references")
+    db.executemany("INSERT INTO env_vars VALUES (?,?)", (
+        (name, _index_json(paths)) for name, paths in env_vars.items()
+    ))
     reverse = ("imported_by", "tested_by")
     db.executemany("INSERT INTO files VALUES (?,?)", (
         (name, _index_json({k: v for k, v in node.items() if k not in reverse}))
@@ -10145,6 +10499,8 @@ def _save_sqlite_index(graph: dict, fp: str, root: Path) -> Path | None:
             os.fchmod(fd, 0o600)
             db = sqlite3.connect(_index_uri(directory, dfd, tmp, "mode=rw"), uri=True, timeout=0)
             try:
+                page_size = db.execute("PRAGMA page_size").fetchone()[0]
+                db.execute(f"PRAGMA max_page_count={max(1, SQLITE_CACHE_MAX_BYTES // page_size)}")
                 _populate_index(db, key, fp, graph, _live_graph_stamp(dfd, root))
             finally:
                 db.close()
@@ -10154,8 +10510,7 @@ def _save_sqlite_index(graph: dict, fp: str, root: Path) -> Path | None:
                 return None
             os.fsync(fd)
             os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
-            _evict_cache_family(dfd, directories, name, SQLITE_CACHE_MAX_FILES, SQLITE_CACHE_MAX_BYTES,
-                                SQLITE_CACHE_TTL_S, SQLITE_CACHE_FILE_RE)
+            _sweep_sqlite_indexes(directories, st)
             return directory / name
         except _INDEX_ERRORS:
             return None
@@ -10298,6 +10653,11 @@ def _indexed_graph(db, key: str, fp: str, cmd: str, head_sha: str | None, live_s
     if not isinstance(calls, list) or len(calls) > EXTERNAL_CALL_LIMIT or not all(isinstance(c, dict) for c in calls):
         raise ValueError("invalid external calls")
     graph["nodes"]["external_http_calls"] = calls
+    if cmd == "env-audit":
+        env_vars = {name: json.loads(paths) for name, paths in db.execute("SELECT name,callers FROM env_vars")}
+        if not _valid_env_vars(env_vars):
+            raise ValueError("invalid environment references")
+        graph["nodes"]["env_vars"] = env_vars
     return graph
 
 
@@ -10306,7 +10666,8 @@ def _run_indexed_query(cmd, args, root: Path, state: _GitState, fp: str, diff_fi
     if sqlite3 is None:
         return None
     keys = tuple(_index_candidates(root, state, fp))
-    for directory in _candidate_cache_dirs():
+    directories = _candidate_cache_dirs()
+    for directory in directories:
         dfd = _open_verified_private_dir_safe(directory, create=False)
         if dfd is None:
             continue
@@ -10330,6 +10691,11 @@ def _run_indexed_query(cmd, args, root: Path, state: _GitState, fp: str, diff_fi
                             or not os.path.samestat(st, os.stat(name, dir_fd=dfd, follow_symlinks=False))):
                         continue
                     graph = _indexed_graph(db, key, fp, cmd, state.head_sha, _live_graph_stamp(dfd, root))
+                    try:
+                        os.utime(fd, None)
+                    except OSError:
+                        pass
+                    _sweep_sqlite_indexes(directories, st)
                     return _run_graph_query(cmd, args, root, graph, True, diff_files)
                 except _INDEX_ERRORS:
                     continue
@@ -10340,6 +10706,7 @@ def _run_indexed_query(cmd, args, root: Path, state: _GitState, fp: str, diff_fi
                         os.close(fd)
         finally:
             os.close(dfd)
+    _sweep_sqlite_indexes(directories)
     return None
 
 # --- BEGIN MODULE: _65_invariants.py ---
@@ -10350,6 +10717,7 @@ _INVARIANT_RULES = frozenset({
     "rls_disabled_exposed_table", "permissive_rls_write", "secdef_missing_search_path",
     "secdef_public_execute", "route_unguarded_method", "route_unclassified_auth",
     "vault_core_symbol_drift", "openapi_client_route_drift",
+    "xrepo_contract_breakage", "sql_column_drift", "webhook_signature_missing",
 })
 _PUBLIC_ROLES = frozenset({"public", "anon", "authenticated"})
 _TENANT_COLUMNS = frozenset({"facility_id", "tenant_id", "workspace_id"})
@@ -10383,7 +10751,7 @@ def _read_invariant_allowlist(root: Path | None, explicit: str | None) -> dict[t
     if raw is None:
         _invariant_input_error(error or "unreadable invariant allowlist")
     try:
-        entries = json.loads(raw.decode("utf-8"))
+        entries = _strict_input_json(raw, "invariant allowlist")
     except (UnicodeError, ValueError, RecursionError):
         _invariant_input_error("invalid invariant allowlist JSON")
     if isinstance(entries, dict):
@@ -10608,6 +10976,252 @@ def _openapi_findings(graph: dict, paths, checks: dict):
                             path=path, method=method, declared_methods=methods or [])
 
 
+def _contract_findings(graph: dict, fleet: dict, paths: set[str] | None):
+    """Provider review is driven by edited definitions, never by downstream readership alone."""
+    if not fleet:
+        return
+    _load_section("_68_contracts")
+    nodes = graph["nodes"]
+    routes = nodes["routes"]
+    route_index = collections.defaultdict(list)
+    if not isinstance(routes, _IndexedRoutes):
+        for route in routes:
+            route_index[route.get("route")].append(route)
+    changes = {}
+    for edge in _verified_edges(fleet):
+        if edge["receiver_repo"] != graph["repo"]:
+            continue
+        files = _receiver_files(edge)
+        source = {"file": edge["receiver_file"] if _contract_file(edge.get("receiver_file")) else ""}
+        if "table" in edge:
+            target = edge["table"]
+            keys, ambiguous = _resolve_sql_table_ref(target, nodes["sql_tables"])
+            if ambiguous:
+                continue
+            table = nodes["sql_tables"][keys[0]] if len(keys) == 1 else {}
+            exists = bool(table and table.get("defined", True) and not table.get("dropped"))
+            if exists:
+                source = table
+                files.update(table.get("sql_files") or [])
+                files.add(table.get("file", ""))
+            elif retired := graph.get("retired_sql_tables", {}).get(target):
+                files.add(retired)
+                source = {"file": retired}
+        else:
+            target = edge["route"]
+            method = edge.get("method")
+            candidates = routes.by_url(target) if isinstance(routes, _IndexedRoutes) else route_index[target]
+            matches = [r for r in candidates if r.get("route") == target and r.get("kind", "api-route") in HTTP_ROUTE_KINDS
+                       and (not method or not r.get("methods") or any(
+                           verb in (method, "*", "ANY") for verb in r["methods"]))]
+            if len(matches) > 1 and files:
+                matches = [r for r in matches if r["file"] in files]
+            exists = bool(matches)
+            for route in matches:
+                source = route
+                files.add(route["file"])
+                files.update(route.get("handler_files", []))
+        touched = paths is not None and files.intersection(paths)
+        if paths is not None and not touched:
+            continue
+        if not touched and (exists or graph.get("incomplete") or graph.get("sparse")):
+            continue
+        key = (target, source.get("file", ""))
+        if key not in changes:
+            reason = "modified" if exists else "missing"
+            changes[key] = _rule_finding(
+                "xrepo_contract_breakage", target, source, f"Verified provider contract {reason}. Review consumers.",
+                reason=reason, consumers=[],
+            )
+        changes[key]["consumers"].append(edge["caller_repo"])
+    for finding in changes.values():
+        finding["consumers"] = sorted(set(finding["consumers"]))
+        yield finding
+
+
+# Keep quotes on string tokens to distinguish literal arguments from identifiers.
+# Only identifier-shaped column names are ever copied into a report.
+_JS_CHECK_TOKEN = re.compile(
+    r"""//[^\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[\w$]+|[^\s]"""
+)
+_COLUMN_NAME = re.compile(r"[a-zA-Z_][a-zA-Z_0-9]*")
+
+
+def _check_tokens(text: str):
+    tokens, lines, end, stack = [], [], {}, []
+    line, start = 1, 0
+    for match in _JS_CHECK_TOKEN.finditer(text):
+        token = match[0]
+        if token.startswith(("//", "/*")):
+            continue
+        line += text.count("\n", start, match.start())
+        start = match.start()
+        if token in ("(", "{", "["):
+            stack.append(len(tokens))
+        elif token in (")", "}", "]") and stack:
+            opening = stack.pop()
+            if tokens[opening] == {")": "(", "}": "{", "]": "["}[token]:
+                end[opening] = len(tokens)
+        tokens.append(token)
+        lines.append(line)
+    return tokens, lines, end
+
+
+def _js_literal(token: str) -> str:
+    return token[1:-1] if len(token) >= 2 and token[0] in "'\"`" and token[-1] == token[0] and "\\" not in token else ""
+
+
+def _selected_columns(value: str):
+    depth, start = 0, 0
+    for i, char in enumerate(value + ","):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return
+        elif char == "," and not depth:
+            name = value[start:i].strip()
+            if _COLUMN_NAME.fullmatch(name):
+                yield name
+            start = i + 1
+
+
+def _insert_columns(tokens: list, end: dict, start: int):
+    """Object-literal keys only. Ignore spreads, computed keys, methods and nested payloads."""
+    i = start + 1
+    while i < end[start]:
+        key = _js_literal(tokens[i]) or tokens[i]
+        if _COLUMN_NAME.fullmatch(key) and tokens[i + 1] in (":", ",", "}"):
+            yield key
+        while i < end[start] and tokens[i] != ",":
+            i = end.get(i, i) + 1
+        i += 1
+
+
+def _column_references(text: str):
+    tokens, lines, end = _check_tokens(text)
+    for i, token in enumerate(tokens):
+        if token != "from" or i < 2 or tokens[i - 1] != "." or tokens[i - 2] in ("storage", "Array", "Buffer"):
+            continue
+        if tokens[i + 1:i + 2] != ["("] or end.get(i + 1) != i + 3:
+            continue
+        table = _js_literal(tokens[i + 2])
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", table, re.ASCII):
+            continue
+        if tokens[i - 2] == ")" and i >= 6 and tokens[i - 5:i - 3] == ["schema", "("]:
+            schema = _js_literal(tokens[i - 3])
+            if not _COLUMN_NAME.fullmatch(schema):
+                continue
+            table = f"{schema}.{table}"
+        j = i + 4
+        while j + 3 < len(tokens) and tokens[j] == "." and tokens[j + 2] == "(" and j + 2 in end:
+            method, arg, stop = tokens[j + 1], j + 3, end[j + 2]
+            if method in ("select", "eq") and arg < stop and tokens[arg + 1] in (",", ")"):
+                value = _js_literal(tokens[arg])
+                if method == "select":
+                    for name in _selected_columns(value):
+                        yield table, name, lines[j + 1]
+                elif _COLUMN_NAME.fullmatch(value):
+                    yield table, value, lines[j + 1]
+            elif method == "insert" and tokens[arg] == "{" and arg in end and tokens[end[arg] + 1] in (",", ")"):
+                for name in _insert_columns(tokens, end, arg):
+                    yield table, name, lines[j + 1]
+            j = stop + 1
+
+
+def _column_findings(graph: dict, root: Path | None, paths: set[str] | None):
+    nodes = graph["nodes"]
+    tables = nodes["sql_tables"]
+    if root is None or not tables or graph.get("incomplete") or graph.get("sparse"):
+        return
+    changed_tables = set()
+    if paths is not None:
+        for rel in paths:
+            if not rel.endswith(".sql"):
+                continue
+            if isinstance(tables, _IndexedRecords):
+                changed_tables.update(tables.for_file(rel))
+            else:
+                changed_tables.update(key for key, row in tables.items()
+                                      if row.get("file") == rel or rel in row.get("sql_files", ()))
+    remote = {(row.get("file"), name.lower().split(".")[-1]) for row in nodes.get("external_http_calls", [])
+              if row.get("kind") == "xrepo-supabase" for name in row.get("tables", []) if isinstance(name, str)}
+    candidates = nodes["files"] if paths is None or changed_tables else paths
+    seen, resolved = set(), {}
+    for rel in sorted(candidates):
+        if (not rel.endswith(ROUTE_CODE_EXTS) or rel.endswith(TS_DECLARATION_EXTS) or rel not in nodes["files"]
+                or _is_test_file(rel) or _is_nonprod_fixture_file(rel) or _is_generated_type_file(rel)):
+            continue
+        text, _ = _safe_read_text_rel(root, rel, max_bytes=SOURCE_FILE_MAX_BYTES)
+        if not text or "from" not in text:
+            continue
+        for name, column, line in _column_references(text):
+            if (rel, name.lower().split(".")[-1]) in remote or _match_cleanroom(column) or _match_cleanroom(name):
+                continue
+            if name not in resolved:
+                resolved[name] = _resolve_sql_table_ref(name, tables)[0]
+            matches = resolved[name]
+            if len(matches) != 1:
+                continue
+            key = matches[0]
+            if paths is not None and rel not in paths and key not in changed_tables:
+                continue
+            table = tables[key]
+            columns = table.get("columns")
+            if (not isinstance(columns, (list, dict)) or not columns or column in columns or not table.get("columns_complete", True)
+                    or table.get("incomplete") or table.get("has_conditional_ddl") or not table.get("defined", True)
+                    or table.get("kind", "sql-table") != "sql-table" or table.get("dialect") in ("sqlite", "duckdb")
+                    or (rel, key, column) in seen):
+                continue
+            seen.add((rel, key, column))
+            yield _rule_finding("sql_column_drift", f"{key}.{column}", {"file": rel, "line": line},
+                                "Literal column is absent from the replayed table.",
+                                severity="error" if paths is not None else "warn", table=key, column=column)
+
+
+_WEBHOOK_SERVICE = re.compile(r"(?:^|[/-])(stripe|clerk|resend|stream|twilio|usdc|plaid)(?=[/-]|$)", re.I)
+_SIGNATURE_CALL = re.compile(r"(?:constructEvent(?:Async)?|construct_event|Webhook|verify|verifyWebhook|validateRequest|"
+                             r"createHmac|timingSafeEqual|verifySignature|verify_signature|compare_digest|svix)", re.I)
+
+
+def _signature_evidence(text: str) -> bool:
+    tokens, _, _ = _check_tokens(text)
+    for i, token in enumerate(tokens):
+        if _SIGNATURE_CALL.fullmatch(token) and tokens[i + 1:i + 2] == ["("] and (not i or tokens[i - 1] != "function"):
+            return True
+        if (_js_literal(token).lower() in {"x-signature", "stripe-signature", "x-twilio-signature", "svix-signature"}
+                and i >= 2 and (tokens[i - 1] == "[" or tokens[i - 2:i] in (["get", "("], ["header", "("]))):
+            return True
+    return False
+
+
+def _webhook_findings(graph: dict, root: Path | None, routes, paths):
+    if root is None:
+        return
+    files = graph["nodes"]["files"]
+    evidence = {}
+    for route in routes:
+        target = route.get("route", "")
+        if (route.get("kind") not in HTTP_ROUTE_KINDS or not re.search(r"(?:^|[/-])webhooks?(?:[/-]|$)", target, re.I)
+                or not (provider := _WEBHOOK_SERVICE.search(target))):
+            continue
+        handlers = {route["file"], *route.get("handler_files", [])}
+        helpers = {dep for file in handlers for dep in files.get(file, {}).get("imports", [])
+                   if dep in files and dep not in files.get(file, {}).get("type_imports", [])}
+        if paths is not None and not paths.intersection(handlers | helpers):
+            continue
+        for file in sorted(handlers | helpers):
+            if file not in evidence:
+                text, error = _safe_read_text_rel(root, file, max_bytes=SOURCE_FILE_MAX_BYTES)
+                evidence[file] = None if error else _signature_evidence(text)
+        if all(evidence[f] is False for f in handlers | helpers):
+            yield _rule_finding("webhook_signature_missing", target, route,
+                                "Handler and directly imported helpers lack mapped signature verification evidence.",
+                                provider=provider[1].lower())
+
+
+
 def _review_tokens(path: str) -> set[str]:
     # Split words at separators and camel-case boundaries. Never match arbitrary substrings.
     parts = re.findall(r"[a-z0-9]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", path).lower())
@@ -10683,6 +11297,7 @@ def _review_tier(graph: dict, impact: dict, routes, errors: list[dict], binary: 
             refs.add("SA-L270")
     return {
         "review_tier": ("standard", "protected_light", "protected_two_family")[families],
+        "review_tier_code": ("TIER_1" if paths else "TIER_0", "TIER_2", "TIER_3")[families],
         "requires_two_family": families == 2, "min_non_author_families": families,
         "protected_labels": sorted(labels), "standing_policy_refs": sorted(refs),
         "review_reasons": sorted(reasons),
@@ -10697,6 +11312,15 @@ def _invariant_report(graph: dict, root: Path | None, args, impact: dict | None 
     rows = list(_security_findings(graph, impact, routes))
     paths = None if impact is None else {row["file"] for row in impact["changed_files"]}
     checks = {}
+    if "xrepo_contract_breakage" in selected or impact is not None:
+        contracts = list(_contract_findings(graph, getattr(args, "fleet_data", {}), paths))
+        rows.extend(contracts)
+        if contracts and impact is not None:
+            impact["risk_flags"] = sorted(set(impact["risk_flags"]) | {"cross_repo_contract"})
+    if "sql_column_drift" in selected or impact is not None:
+        rows.extend(_column_findings(graph, root, paths))
+    if "webhook_signature_missing" in selected or impact is not None:
+        rows.extend(_webhook_findings(graph, root, routes, paths))
     if "vault_core_symbol_drift" in selected or impact is not None:
         rows.extend(_vault_core_findings(graph, args, paths, checks))
     if "openapi_client_route_drift" in selected or impact is not None:
@@ -10725,6 +11349,128 @@ def _invariant_report(graph: dict, root: Path | None, args, impact: dict | None 
         # Presentation filters never demote a review required by a different rule.
         result.update(_review_tier(graph, impact, routes, errors, getattr(args, "binary_tier", False)))
     return result
+def _health_ratchet(graph: dict, root: Path, args, health: dict) -> dict:
+    try:
+        limits = _context_json(root / ".fleet-map-ratchet.json", "health ratchet", required=True)
+    except ValueError as exc:
+        _invariant_input_error(str(exc))
+    current = {
+        "max_runtime_cycles": health["cycles"]["runtime_count"],
+        "min_auth_pct": health["auth"]["pct"],
+        "max_untested_routes": health["tests"]["api_routes_untested"],
+    }
+    if "max_invariant_errors" in limits:
+        current["max_invariant_errors"] = _invariant_report(graph, root, args)["errors"]
+    if not limits or set(limits).difference(current):
+        _invariant_input_error("expected one or more known health ratchet limits")
+    violations = []
+    for name, limit in sorted(limits.items()):
+        minimum = name == "min_auth_pct"
+        if (minimum and (type(limit) not in (int, float) or not 0 <= limit <= 100)
+                or not minimum and (type(limit) is not int or limit < 0)):
+            _invariant_input_error(f"invalid health ratchet limit for {name}")
+        value = current[name]
+        if value is not None and (value < limit if minimum else value > limit):
+            violations.append({"metric": name, "limit": limit, "actual": value, "delta": round(value - limit, 4)})
+    return {"ok": not violations and not health["incomplete"], "limits": limits,
+            "actual": {key: current[key] for key in limits}, "violations": violations}
+
+
+'''
+
+# --- BEGIN MODULE: _66_env_audit.py ---
+_EMBEDDED['_66_env_audit'] = r'''def _read_environment_plan(path: Path) -> dict[str, set[str]]:
+    """Decode a names-only plan once. No plan contents enter graph storage."""
+    raw, _ = _safe_read_external_bytes(path, "--plan", 16 * 1024 * 1024)
+    if raw is None:
+        raise ValueError
+
+    def names_only(field, value):
+        compact = field.lower().replace("_", "").replace("-", "")
+        if compact in ("value", "values", "secretvalue", "secretvalues", "plaintext"):
+            return False
+        return compact != "valuesincluded" or value is False
+
+    plan = _strict_input_json(raw, "environment plan", field_allowed=names_only)
+    if not isinstance(plan, dict) or ("repos" in plan) == ("projects" in plan):
+        raise ValueError
+
+    groups: dict[str, set[str]] = {}
+
+    def add(repo, names):
+        if not isinstance(repo, str) or not re.fullmatch(r"(?:[\w.-]+/)?[\w.-]+", repo):
+            raise ValueError
+        if not isinstance(names, list) or not all(isinstance(k, str) and _ENV_KEY.fullmatch(k) for k in names):
+            raise ValueError
+        groups.setdefault(repo.rsplit("/", 1)[-1].lower(), set()).update(names)
+
+    if "repos" in plan:
+        if not isinstance(plan["repos"], dict):
+            raise ValueError
+        for repo, names in plan["repos"].items():
+            add(repo, names)
+        return groups
+
+    # Infisical sync-plan-v2. Only active destinations declare expected keys.
+    # Dropped syncs, paths, counts and reference expressions are not key names.
+    if not isinstance(plan["projects"], dict) or not isinstance(plan.get("secret_references", []), list):
+        raise ValueError
+    for project, spec in plan["projects"].items():
+        if not isinstance(spec, dict) or not isinstance(spec.get("syncs", []), list):
+            raise ValueError
+        slug = spec.get("project_slug") or project
+        add(slug, [])
+        for sync in spec.get("syncs", []):
+            if not isinstance(sync, dict):
+                raise ValueError
+            names = sync.get("expected_keys", [])
+            add(sync.get("repo") or slug, names)
+            if not sync.get("repo") and sync.get("project"):
+                add(sync["project"], names)
+    for ref in plan.get("secret_references", []):
+        if not isinstance(ref, dict):
+            raise ValueError
+        add(ref.get("project"), [ref.get("key")])
+    return groups
+
+
+def _environment_audit(graph: dict, plan: dict[str, set[str]]) -> dict:
+    repo = graph["repo"]
+    callers = graph["nodes"].get("env_vars")
+    _check_cleanroom_strings(repo, "environment audit")
+    if not _valid_env_vars(callers) or graph.get("incomplete") or graph.get("sparse") is not None:
+        raise ValueError
+    planned = plan.get(repo.lower(), set())
+    code = set(callers)
+    return {
+        "repo": repo, "tool_version": VERSION, "repo_in_plan": repo.lower() in plan,
+        "referenced_count": len(code), "planned_count": len(planned),
+        "missing_from_plan": sorted(code - planned),
+        "unreferenced_in_code": sorted(planned - code),
+    }
+
+
+def _run_environment_audit(graph, args, cache_hit) -> int:
+    try:
+        result = _environment_audit(graph, args.env_plan)
+    except ValueError:
+        sys.stderr.write("fleet-repo-map: env-audit needs a complete graph with environment references\n")
+        return 1
+    result["cache_hit"] = cache_hit
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"Environment audit for {result['repo']} ({result['referenced_count']} referenced, "
+              f"{result['planned_count']} planned)")
+        if not result["repo_in_plan"]:
+            print("Repository absent from plan")
+        for key in ("missing_from_plan", "unreferenced_in_code"):
+            print(f"{key} ({len(result[key])})")
+            for name in result[key]:
+                print(f"  {name}")
+    return 0
+
+
 '''
 
 # --- BEGIN MODULE: _68_fleet_contracts.py ---
@@ -10802,10 +11548,19 @@ def _stitch_service_calls(loaded: dict) -> dict:
             if not isinstance(call, dict) or not _contract_file(call.get("file")):
                 continue
             kind, target = call.get("kind"), call.get("target_service")
+            embedded = (repo == target == "flywheel-facility" and kind == "mobile"
+                        and "flywheel-control-ios" in call["file"].lower().split("/")[:-1]
+                        and call["file"].endswith(".swift"))
             if (not isinstance(target, str) or not _safe_repo_token(target)
-                    or target == repo or kind not in ("http", "mobile", "xrepo-supabase")):
+                    or (target == repo and not embedded) or kind not in ("http", "mobile", "xrepo-supabase")):
                 continue
-            edge = {"caller_repo": repo, "caller_file": call["file"], "kind": kind, "receiver_repo": target}
+            edge = {"caller_repo": "flywheel-control-ios" if embedded else repo,
+                    "caller_file": call["file"], "kind": kind, "receiver_repo": target}
+            if embedded:
+                edge.update(caller_checkout=repo, intra_monorepo=True)
+            tests = graph["nodes"].get("files", {}).get(call["file"], {}).get("tested_by", [])
+            if tests:
+                edge["caller_tests"] = sorted({test for test in tests if _contract_file(test)})
             service = FLEET_SERVICE_REGISTRY.get(target)
             reason = ""
             if service is None:
@@ -10862,6 +11617,123 @@ def _stitch_service_calls(loaded: dict) -> dict:
     return contracts
 
 
+def _verified_edges(fleet: dict):
+    """Only project typed, verified edges, never diagnostic candidates or raw call text."""
+    contracts = fleet.get("contracts")
+    if not isinstance(contracts, dict):
+        return
+    for section, kind in zip(_VERIFIED_SECTIONS, ("http", "mobile", "xrepo-supabase")):
+        rows = contracts.get(section, [])
+        if not isinstance(rows, list):
+            continue
+        for edge in rows:
+            if not isinstance(edge, dict) or edge.get("verified") is not True:
+                continue
+            if not all(isinstance(edge.get(key), str) and _safe_repo_token(edge[key]) and edge[key] not in (".", "..")
+                       for key in ("caller_repo", "receiver_repo")) or not _contract_file(edge.get("caller_file")):
+                continue
+            if kind == "xrepo-supabase":
+                if not isinstance(edge.get("table"), str) or not _TABLE_LITERAL.fullmatch(edge["table"]):
+                    continue
+            else:
+                route = edge.get("route")
+                if (not isinstance(route, str) or "?" in route or "#" in route
+                        or not _normalized_fleet_path(route, edge["receiver_repo"])):
+                    continue
+            record = {key: edge[key] for key in ("caller_repo", "caller_file", "caller_checkout", "receiver_repo", "receiver_file",
+                                                "receiver_files", "caller_tests", "tested_by", "method") if key in edge}
+            target = "table" if kind == "xrepo-supabase" else "route"
+            yield {**record, "kind": kind, target: edge[target]}
+
+
+def _receiver_files(edge: dict) -> set[str]:
+    files = edge.get("receiver_files", [])
+    return {f for f in [edge.get("receiver_file"), *(files if isinstance(files, list) else [])] if _contract_file(f)}
+
+
+def _package_edges(graph: dict, fleet: dict, paths: set[str]):
+    """Join package import specs to the entrypoint and any known re-export sources."""
+    shared = (fleet.get("contracts") or {}).get("shared_packages", {})
+    if not isinstance(shared, dict):
+        return
+    for package in ("@kj/vault-core", "@kjgryboski/vault-core"):
+        info = shared.get(package)
+        if not isinstance(info, dict) or not isinstance(info.get("consumers"), dict):
+            continue
+        provider = info.get("provider_repo")
+        if not isinstance(provider, str) or not _safe_repo_token(provider) or provider in (".", ".."):
+            continue
+        local = provider == graph["repo"]
+        sources = graph.get("package_export_sources") if local else None
+        sources = sources or info.get("provider_export_sources", {})
+        exports = info.get("provider_exports", {})
+        if not isinstance(exports, dict) or not isinstance(sources, dict):
+            continue
+        for peer, imports in sorted(info["consumers"].items()):
+            if (not _safe_repo_token(peer) or peer in (".", "..") or not isinstance(imports, list)
+                    or not (local or peer == graph["repo"])):
+                continue
+            for row in imports:
+                if not isinstance(row, dict) or not _contract_file(row.get("file")):
+                    continue
+                specs = row.get("specs") or [row.get("spec", package)]
+                if not isinstance(specs, list):
+                    continue
+                for spec in specs:
+                    if not isinstance(spec, str) or not (spec == package or spec.startswith(package + "/")):
+                        continue
+                    sub = "." + spec[len(package):]
+                    if sub != "." and not _contract_file(sub[2:]):
+                        continue
+                    origins = sources.get(sub)
+                    if isinstance(origins, dict):
+                        files = {path for path in origins if _contract_file(path)}
+                    else:
+                        # Older fleet graphs only list source files with public exports.
+                        files = {path for path in exports if _contract_file(path)
+                                 and (sub == "." or Path(path).stem == Path(sub).name)}
+                        if not files and local and not exports and not sources:
+                            files = {path for path in paths if path.startswith("src/") and
+                                     (sub == "." or Path(path).stem == Path(sub).name)}
+                    yield {"caller_repo": peer, "caller_file": row["file"], "caller_tests": row.get("tested_by"),
+                           "receiver_repo": provider, "receiver_files": sorted(files | {"package.json"}),
+                           "kind": "package", "package": spec}
+
+
+def _context_edges(graph: dict, fleet: dict, paths, routes, tables):
+    """Return local direction and the underlying edge, retaining tests for tests-for."""
+    import itertools
+    if not fleet or not isinstance(fleet.get("contracts"), dict):
+        return
+    repo = graph["repo"]
+    paths = {p.removeprefix("./") for p in paths}
+    urls = {r["route"] for r in routes if r.get("route")}
+    paths.update(r["file"] for r in routes if r.get("file"))
+    for edge in itertools.chain(_verified_edges(fleet), _package_edges(graph, fleet, paths)):
+        if repo == edge["receiver_repo"]:
+            target = edge.get("route") or edge.get("table") or edge.get("package")
+            if (_receiver_files(edge) & paths or target in paths or target in urls or target in tables
+                    or "table" in edge and target.rsplit(".", 1)[-1] in paths):
+                yield "xrepo_callers", edge
+        if repo in (edge["caller_repo"], edge.get("caller_checkout")) and edge["caller_file"] in paths:
+            yield "xrepo_providers", edge
+
+
+def _context_peers(graph: dict, fleet: dict, paths, routes, tables) -> dict:
+    peers = {"xrepo_callers": set(), "xrepo_providers": set()}
+    for direction, edge in _context_edges(graph, fleet, paths, routes, tables):
+        inbound = direction == "xrepo_callers"
+        repo = edge["caller_repo" if inbound else "receiver_repo"]
+        target = edge.get("package") or edge.get("table") or edge["route"]
+        files = {edge["caller_file"]} if inbound else _receiver_files(edge)
+        if not inbound and edge["kind"] == "package" and len(files) > 1:
+            files.discard("package.json")
+        for file in files or {""}:
+            peers[direction].add((repo, file, edge["kind"], target))
+    return {key: [{"repo": r, "file": f, "kind": k, "target": t} for r, f, k, t in sorted(rows)]
+            for key, rows in peers.items()}
+
+
 def _service_markdown(contracts: dict) -> list[str]:
     lines = []
     for key, title in (
@@ -10894,7 +11766,7 @@ def _service_impact(contracts: dict, repo: str, target: str, matched_files: list
     files.add(target.removeprefix("./").replace("\\", "/"))
 
     def matches(row: dict, side: str) -> bool:
-        if row.get(side + "_repo") != repo:
+        if row.get(side + "_repo") != repo and (side != "caller" or row.get("caller_checkout") != repo):
             return False
         if not target or row.get(side + "_file") in files or files.intersection(row.get(side + "_files", ())):
             return True
@@ -10931,6 +11803,300 @@ def _service_impact(contracts: dict, repo: str, target: str, matched_files: list
             hits[section].append(edge)
     hits["external_webhooks"] = [row for row in contracts["external_webhooks"] if matches(row, "receiver")]
     return hits, providers
+'''
+
+# --- BEGIN MODULE: _69_context.py ---
+def _fleet_state_dir() -> Path:
+    override = os.environ.get("FLEET_REPO_MAP_STATE_DIR", "").strip()
+    if override:
+        _check_path_cleanroom(override, "env:FLEET_REPO_MAP_STATE_DIR")
+        return Path(override)
+    return Path.home() / ".local" / "state" / "fleet-repo-map"
+
+
+_EMBEDDED['_69_context'] = r'''# Query-only inputs stay outside graph fingerprints, hydrated graphs and sidecars.
+_load_section("_70_inputs")
+_load_section("_68_contracts")
+
+
+def _context_json(path: Path, label: str, *, required: bool = False) -> dict:
+    data, error = _safe_read_external_json(path, label)
+    if error and required:
+        raise ValueError(f"invalid or unreadable {label}")
+    return data or {}
+
+
+def _query_fleet(args: argparse.Namespace) -> dict:
+    explicit = getattr(args, "fleet_graph", None)
+    path = Path(explicit) if explicit else _fleet_state_dir() / "fleet-graph.json"
+    data = _context_json(path, "fleet graph", required=explicit is not None)
+    if explicit and not isinstance(data.get("contracts"), dict):
+        raise ValueError("fleet graph requires a contracts object")
+    return data
+
+
+def _traffic_band(hits: int, days: float) -> str:
+    if not hits:
+        return "cold"
+    return "hot" if hits >= 100 * days else "warm"
+
+
+def _route_traffic(repo: str, directory: str | None) -> dict:
+    """Prefer exact HTTP buckets. Replace duplicates and never sum overlapping intervals."""
+    if not _safe_repo_token(repo):
+        return {}
+    root = Path(directory) if directory else _fleet_state_dir() / "telemetry"
+    raw, _ = _safe_read_external_bytes(root / f"{repo}-snapshots.jsonl", "telemetry", 16 * 1024 * 1024)
+    if not raw:
+        return {}
+    buckets, latest = {}, None
+    oldest = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    for idx, line in enumerate(raw.splitlines()):
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        _check_cleanroom_strings(row, "telemetry")
+        if (not isinstance(row, dict) or row.get("repo", repo) != repo
+                or row.get("environment", row.get("env", "prod")) not in ("prod", "production")
+                or row.get("http_overlap_conflict") or not isinstance(row.get("routes"), list)):
+            continue
+        counts = collections.Counter()
+        for record in row["routes"]:
+            if not isinstance(record, dict):
+                continue
+            route, hits = record.get("route"), record.get("hits", record.get("requests"))
+            if isinstance(route, str) and route.startswith("/") and type(hits) is int and 0 <= hits < 2**63:
+                counts[route.rstrip("/") or "/"] += hits
+        if not counts:
+            continue
+        stamp = (_parse_iso_dt(row.get("collected_at")) or oldest, idx)
+        if "http_bucket_start" in row or "http_bucket_end" in row:
+            start, end = (_parse_iso_dt(row.get("http_bucket_" + key)) for key in ("start", "end"))
+            if start and end and end > start:
+                key = (start, end)
+                if key not in buckets or stamp > buckets[key][0]:
+                    buckets[key] = (stamp, counts)
+        else:
+            days = row.get("http_window_days", row.get("window_days"))
+            if (type(days) in (int, float) and 0 < days <= 36500
+                    and (latest is None or stamp > latest[0])):
+                latest = (stamp, counts, days)
+    totals, days = collections.Counter(), collections.Counter()
+    last = None
+    for (start, end), (_, counts) in sorted(buckets.items()):
+        if last and start < last:
+            continue
+        last = end
+        totals.update(counts)
+        for route in counts:
+            days[route] += (end - start).total_seconds() / 86400
+    if not buckets and latest:
+        _, totals, window = latest
+        days = dict.fromkeys(totals, window)
+    return {route: {"prod_hits": hits, "prod_window_days": round(days[route], 6),
+                    "traffic_band": _traffic_band(hits, days[route])} for route, hits in totals.items()}
+
+
+def _route_heat(route: dict, traffic: dict | None) -> dict:
+    return (traffic or {}).get((route.get("route") or "").rstrip("/") or "/",
+                               {"prod_hits": None, "prod_window_days": None, "traffic_band": "unobserved"})
+
+
+def _fsfs_hits(exe: str, root: Path, index: Path, query: str) -> list:
+    # Disable the CLI's independent update check as well as network search.
+    env = dict(os.environ, FSFS_CHECK_UPDATES="0", FRANKENSEARCH_CHECK_UPDATES="0", FRANKENSEARCH_OFFLINE="1")
+    timed_out = False
+    try:
+        result = subprocess.run(
+            [exe, "search", "--format", "json", "--limit", "15", "--fast-only", "--no-daemon",
+             "--offline", "--index-dir", str(index.absolute()), "--", query],
+            cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=1.5, check=False,
+        )
+        if result.returncode:
+            return []
+        raw = result.stdout
+    except subprocess.TimeoutExpired as exc:
+        # Some builds finish writing JSON before stalling during shutdown.
+        # Only a complete, explicitly successful envelope is usable here.
+        timed_out = True
+        raw = exc.stdout
+    except OSError:
+        return []
+    if not raw or len(raw) > 1024 * 1024:
+        return []
+    try:
+        rows = _strict_input_json(raw, "fsfs results")
+    except (ValueError, RecursionError):
+        return []
+    if timed_out and not (isinstance(rows, dict) and rows.get("ok") is True and isinstance(rows.get("data"), dict)):
+        return []
+    if isinstance(rows, dict):
+        if rows.get("ok", True) is not True:
+            return []
+        data = rows.get("data")
+        if isinstance(data, dict) and ("hits" in data or "results" in data):
+            rows = data
+        rows = rows.get("hits", rows.get("results"))
+    return rows if isinstance(rows, list) else []
+
+
+def _fsfs_docs(root: Path, targets: list[str], repo: str = "") -> list[str]:
+    """Use only repository-local documentation paths. Never publish snippets or run an indexer."""
+    _check_cleanroom_strings(repo, "fsfs repository")
+    if not isinstance(repo, str) or repo in (".", "..") or (repo and not _safe_repo_token(repo)):
+        return []
+    if not targets or os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        return []
+    words = re.findall(r"[\w-]+", " ".join(targets[:8]))
+    if not words:
+        return []
+    exe = shutil.which("fsfs")
+    if not exe:
+        return []
+    _check_path_cleanroom(exe, "fsfs")
+    configured = os.environ.get("FSFS_INDEX_DIR")
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    candidates = [state / "fsfs-indexes" / repo] if repo else []
+    candidates.extend([root / ".fsfs/index", root / ".fsfs", data / "frankensearch/index", data / "fsfs/index"])
+    if configured:
+        candidates = [Path(configured)]
+    for index in candidates:
+        fd = _open_dir_fd_no_symlink(index)
+        if fd is None:
+            continue
+        current = None
+        try:
+            rows = _fsfs_hits(exe, root, index, " ".join(words)[:300])
+            # fsfs opens the index by name. Discard hits if any component
+            # became a symlink or the directory changed during the lookup.
+            current = _open_dir_fd_no_symlink(index)
+            if current is None or not os.path.sameopenfile(fd, current):
+                return []
+        finally:
+            os.close(fd)
+            if current is not None:
+                os.close(current)
+        break
+    else:
+        return []
+    docs = []
+    for hit in rows:
+        if not isinstance(hit, dict):
+            continue
+        meta = hit.get("metadata")
+        raw = (hit.get("path") or hit.get("file") or hit.get("doc_path") or hit.get("file_path")
+               or (meta.get("path") if isinstance(meta, dict) else None) or hit.get("doc_id"))
+        if not isinstance(raw, str) or "\x00" in raw:
+            continue
+        path = Path(raw.removeprefix("file://"))
+        if path.is_absolute():
+            if not path.is_relative_to(root):
+                continue
+            path = path.relative_to(root)
+        rel = path.as_posix()
+        if (not re.search(r"(?:^|[/_.-])(?:adrs?|runbooks?)(?:[/_.-]|$)", rel, re.I)
+                or path.suffix.lower() not in (".md", ".mdx", ".rst") or not _contract_file(rel)
+                or _check_contained_path(root, rel, require_regular=True)[1] or rel in docs):
+            continue
+        docs.append(rel)
+        if len(docs) == 3:
+            break
+    return docs
+
+
+def _peer_lines(payload: dict) -> list[str]:
+    lines = []
+    for key, title in (("xrepo_callers", "Cross-repo callers"), ("xrepo_providers", "Cross-repo providers")):
+        rows = payload.get(key)
+        if rows:
+            lines.append(f"- **{title}** " + ", ".join(
+                f"`{r['repo']}:{r['file']}` ({r['kind']} `{r['target']}`)" for r in rows[:8]))
+    return lines
+
+
+def _consumer_tests(graph: dict, fleet: dict, paths, routes, tables) -> list[dict]:
+    """Old graphs lack caller_tests. Resolve only their matching caller files in local CI artifacts."""
+    consumers = collections.defaultdict(set)
+    missing = collections.defaultdict(set)
+    for direction, edge in _context_edges(graph, fleet, paths, routes, tables):
+        if direction != "xrepo_callers":
+            continue
+        # A logical app can share the provider's checkout. Group by the
+        # checkout so hydration, timings and commands all use the same repo.
+        repo = edge.get("caller_checkout") or edge["caller_repo"]
+        if not isinstance(repo, str) or repo in (".", "..") or not _safe_repo_token(repo):
+            continue
+        tests = edge.get("caller_tests", edge.get("tested_by"))
+        if isinstance(tests, list) and tests:
+            consumers[repo].update(t for t in tests if _contract_file(t))
+        else:
+            missing[repo].add(edge["caller_file"])
+    if missing:
+        _load_section("_70_fleet")
+    for repo, files in sorted(missing.items()):
+        record = _load_all_hydrated_graphs(only_repo=repo).get(repo)
+        if record:
+            nodes = record[1]["nodes"]["files"]
+            for path in files:
+                consumers[repo].update(t for t in nodes.get(path, {}).get("tested_by", []) if _contract_file(t))
+    result = []
+    for repo, tests in sorted(consumers.items()):
+        if not tests:
+            continue
+        groups, command = _group_tests_by_runner(sorted(tests), [], uncapped=True)
+        result.append({"repo": repo, "files": sorted(tests), "by_runner": groups, "hz_command": command})
+    return result
+
+
+def _shard_tests(result: dict, root: Path | None, max_seconds: int, timings: str | None) -> None:
+    """Deterministic first-fit decreasing over the smallest runnable units (e.g. Go packages)."""
+    repo = result["repo"]
+    specs = _context_json(Path(timings) if timings else _fleet_state_dir() / "test-timings" / f"{repo}.json",
+                          "test timings", required=timings is not None) if _safe_repo_token(repo) else {}
+    specs = specs.get("files", specs)
+    if not isinstance(specs, dict):
+        raise ValueError("test timings must map test paths to seconds")
+
+    def estimate(path):
+        value = specs.get(path)
+        if isinstance(value, dict):
+            value = value.get("duration_s", value.get("seconds"))
+        return value if type(value) in (float, int) and 0 < value <= 86400 else 3
+
+    units = collections.defaultdict(list)
+    _group_tests_by_runner(result.get("affected_tests", result.get("files", [])), [], root, units=units)
+    weighted = [(sum(estimate(t) for t in tests), tests) for tests in units.values()]
+    bins = []
+    for seconds, tests in sorted(weighted, key=lambda unit: (-unit[0], unit[1])):
+        for shard in bins:
+            if shard["estimated_s"] + seconds <= max_seconds:
+                break
+        else:
+            shard = {"estimated_s": 0, "files": []}
+            bins.append(shard)
+        shard["files"].extend(tests)
+        shard["estimated_s"] += seconds
+    commands = []
+    for shard in bins:
+        shard["files"].sort()
+        shard["over_budget"] = shard["estimated_s"] > max_seconds
+        _, command = _group_tests_by_runner(shard["files"], [], root, uncapped=True)
+        commands.append(command)
+    result.update(max_slot_s=max_seconds, shards=bins, sharded_cmds=commands)
+
+
+def _test_commands(result: dict):
+    import shlex
+    for entry in (result, *result.get("cross_repo_tests", [])):
+        checkout = entry["repo"]
+        for command in entry.get("sharded_cmds", [entry.get("hz_command")]):
+            if command:
+                if checkout != result["repo"]:
+                    command = f"(cd {shlex.quote('../' + checkout)} && {command})"
+                yield command
 '''
 
 # --- BEGIN MODULE: _70_queries_cli.py ---
@@ -11580,14 +12746,19 @@ _EMBEDDED['_70_changes'] = r'''def _build_staged_snapshot_graph(root_res: Path, 
         )
         if r_ls.returncode != 0:
             return None, f"git ls-files --stage failed rc={r_ls.returncode}"
+        selected = []
         for ent in r_ls.stdout.split(b"\x00"):
             if not ent or b"\t" not in ent:
                 continue
             meta_b, path_b = ent.split(b"\t", 1)
             rel = os.fsdecode(path_b).replace("\\", "/")
-            if _match_cleanroom(rel):
-                _refuse(f"staged index entry matched clean-room token: {rel!r}")
             parts = meta_b.decode("ascii", errors="replace").split()
+            if _match_cleanroom(rel):
+                if not parts or parts[0] not in ("100644", "100755"):
+                    _refuse("unsafe staged clean-room entry")
+                _passive_tracked_path(root_res, rel)
+                continue
+            selected.append(path_b + b"\x00")
             if parts and parts[0] == "120000" and len(parts) >= 2:
                 r_cat = subprocess.run(
                     _git_cmd(root_res, ["cat-file", "blob", parts[1]]),
@@ -11605,7 +12776,8 @@ _EMBEDDED['_70_changes'] = r'''def _build_staged_snapshot_graph(root_res: Path, 
     repo_label = _repo_name(root_res)
     try:
         r_co = subprocess.run(
-            _git_cmd(root_res, ["checkout-index", "--all", "--force", "--ignore-skip-worktree-bits", f"--prefix={snap_dir}/"]),
+            _git_cmd(root_res, ["checkout-index", "--stdin", "-z", "--force", "--ignore-skip-worktree-bits", f"--prefix={snap_dir}/"]),
+            input=b"".join(selected),
             capture_output=True,
             env=genv,
             timeout=60,
@@ -11662,7 +12834,7 @@ def _read_changed_files(root_res: Path, source: str) -> list[str]:
 
 def _git_changed_files(
     root_res: Path, base_ref: str = "origin/main", staged: bool = False, include_worktree_status: bool = True,
-    state: _GitState | None = None,
+    state: _GitState | None = None, *, verified_repo: bool = False,
 ) -> tuple[list[str], str | None]:
     if not (root_res / ".git").exists():
         return [], "not a git repository"
@@ -11692,9 +12864,16 @@ def _git_changed_files(
             )
         if r.returncode:
             return [], f"git diff failed rc={r.returncode}: {r.stderr.decode('utf-8', errors='replace').strip()[:160]}"
-        changed.update(os.fsdecode(p).replace("\\", "/") for p in r.stdout.split(b"\x00") if p)
-        if any(_match_cleanroom(f) for f in changed):
-            _refuse("git diff path matched clean-room token")
+        for raw in r.stdout.split(b"\x00"):
+            if not raw:
+                continue
+            rel = os.fsdecode(raw).replace("\\", "/")
+            if _match_cleanroom(rel):
+                if not verified_repo:
+                    _refuse("git diff path matched clean-room token")
+                _passive_tracked_path(root_res, rel)
+                continue
+            changed.add(rel)
         if not staged and include_worktree_status:
             if state is not None:
                 changes = state.changes
@@ -11707,8 +12886,17 @@ def _git_changed_files(
                     return [], f"git status failed rc={r2.returncode}: {r2.stderr.decode('utf-8', errors='replace').strip()[:160]}"
                 changes = list(_status_records(r2.stdout))
             for xy, rel, old in changes:
+                # Status can collapse the deletion side of a rename. Retain
+                # visible sources even if the destination is passively pruned.
+                if old and "R" in xy and not _match_cleanroom(old):
+                    changed.add(old.replace("\\", "/"))
                 if _match_cleanroom(rel) or (old and _match_cleanroom(old)):
-                    _refuse("git status path matched clean-room token")
+                    if not verified_repo or xy in ("??", "!!") or "T" in xy:
+                        _refuse("git status path matched clean-room token")
+                    if old:
+                        _passive_tracked_path(root_res, old)
+                    if _passive_tracked_path(root_res, rel):
+                        continue
                 changed.add(rel.replace("\\", "/"))
     except ValueError as exc:
         return [], str(exc)
@@ -11823,6 +13011,7 @@ def _query_diff_impact(
         rec = {
             "route": rt.get("route"),
             **({"kind": rt["kind"]} if rt.get("kind") in SURFACE_ROUTE_KINDS else {}),
+            **({"handler_files": rt["handler_files"]} if rt.get("handler_files") else {}),
             "file": rt.get("file"),
             "methods": rt.get("methods", []),
             "auth_class": rt.get("auth_class"),
@@ -11999,13 +13188,20 @@ def _query_diff_impact(
         "affected_test_count": len(tests_sorted),
         "hz_test_command": _suggest_hz_test_command(tests_sorted, graph.get("stacks", []), root_res),
     }
+    if getattr(review_args, "fleet_data", None):
+        result.update(_context_peers(graph, review_args.fleet_data, changed_set | importers_1 | importers_2,
+                                     all_impacted_routes, impacted_table_keys))
     if review:
         _load_section("_65_invariants")
         report = _invariant_report(graph, root_res, review_args, result, all_impacted_routes)
         result["invariant_errors"] = report["errors"]
+        result["invariants"] = {
+            "errors": report["errors"], "warnings": report["warnings"], "suppressed": len(report["suppressed"]),
+            "by_rule": dict(sorted(collections.Counter(r["rule"] for r in report["findings"]).items())),
+        }
         if "impacted_package_consumers" in report:
             result["impacted_package_consumers"] = report["impacted_package_consumers"]
-        for field in ("review_tier", "requires_two_family", "min_non_author_families", "protected_labels",
+        for field in ("review_tier", "review_tier_code", "requires_two_family", "min_non_author_families", "protected_labels",
                       "standing_policy_refs", "review_reasons"):
             result[field] = report[field]
     return result
@@ -12027,20 +13223,30 @@ def _render_diff_impact_markdown(res: dict) -> str:
     lines.append("|---|---|")
     lines.append(f"| Changed files | `{res.get('changed_count', 0)}` |")
     if "review_tier" in res:
-        lines.append(f"| Review tier | `{res['review_tier']}` |")
+        badge = " **2-family review REQUIRED**" if res["requires_two_family"] else ""
+        lines.append(f"| Review tier (`review_tier`) | `{res['review_tier_code']}` · `{res['review_tier']}`{badge} |")
         lines.append(f"| Requires two families | {'yes' if res['requires_two_family'] else 'no'} |")
         lines.append(f"| Minimum non-author families | {res['min_non_author_families']} |")
         for label, key in (("Protected labels", "protected_labels"), ("Review reasons", "review_reasons"),
                            ("Standing policy", "standing_policy_refs")):
             values = ", ".join(f"`{value}`" for value in res[key])
             lines.append(f"| {label} | {values or 'none'} |")
-        lines.append(f"| Invariant errors | {res['invariant_errors']} |")
+        counts = res["invariants"]
+        rules = ", ".join(f"`{rule}` ({n})" for rule, n in counts["by_rule"].items())
+        errors = "error" if counts["errors"] == 1 else "errors"
+        warnings = "warning" if counts["warnings"] == 1 else "warnings"
+        lines.append(f"| Invariants | {counts['errors']} {errors} · {counts['warnings']} {warnings} · "
+                     f"{counts['suppressed']} allowed{' · ' + rules if rules else ''} |")
+        lines.append("| Policy | `STANDING-AUTHORIZATIONS-ACTIVE.md` |")
     lines.append(f"| Risk flags | {', '.join(f'`{f}`' for f in flags) if flags else '`none`'} |")
     lines.append(f"| Impacted API routes | `{len(routes)}` |")
     lines.append(f"| Impacted SQL tables / RPCs | `{len(tables)}` tables / `{len(rpcs)}` RPCs |")
     lines.append(f"| Untested changed source files | `{res.get('untested_changed_count', len(untested))}` |")
     lines.append(f"| Touched runtime cycles | `{res.get('touched_runtime_cycle_count', len(cycles))}` |")
     lines.append(f"| Affected tests | `{res.get('affected_test_count', 0)}` |")
+    if res.get("xrepo_callers") or res.get("xrepo_providers"):
+        lines.append("")
+        lines.extend(_peer_lines(res))
 
     def _rpc_note(record: dict) -> str:
         if not record.get("via_rpc"):
@@ -12435,7 +13641,7 @@ def _imports_node_test(root_res: Path | None, rel: str) -> bool:
 
 
 def _group_tests_by_runner(
-    tests: list[str], stacks: list[str], root_res: Path | None = None
+    tests: list[str], stacks: list[str], root_res: Path | None = None, *, uncapped=False, units=None,
 ) -> tuple[dict[str, list[str]], str | None]:
     """Keep repo-relative paths in JSON and run each group from its own module root."""
     import shlex
@@ -12502,6 +13708,9 @@ def _group_tests_by_runner(
         else:
             continue
         groups[runner][cwd].append(t)
+        if units is not None and runner != "swift_test":
+            unit = path.parent if runner == "go_test" else cwd if runner in ("npm_test", "cargo_test") else path
+            units[(runner, cwd, unit)].append(t)
 
     def _arg(path: Path) -> str:
         s = path.as_posix()
@@ -12514,9 +13723,9 @@ def _group_tests_by_runner(
     # Limit the command across workspaces, never the JSON groups. Swift stays JSON-only on Linux.
     cmds: list[str] = []
     for runner in ("vitest", "node_test", "npm_test", "go_test", "unittest", "cargo_test", "playwright"):
-        if runner not in groups or (runner == "playwright" and cmds):
+        if runner not in groups or (runner == "playwright" and cmds and not uncapped):
             continue
-        remaining = {"go_test": 10, "playwright": 8}.get(runner, 16)
+        remaining = len(tests) if uncapped else {"go_test": 10, "playwright": 8}.get(runner, 16)
         for cwd, paths in sorted(groups[runner].items()):
             if not remaining:
                 break
@@ -12561,20 +13770,31 @@ def _query_tests_for(
     targets: list[str] | None = None,
     diff_files: list[str] | None = None,
     root_res: Path | None = None,
+    fleet: dict | None = None,
 ) -> dict:
     """Compute deduplicated 1-2 hop affected tests + runner-grouped `hz` command for a diff or target list."""
     tests_set: set[str] = set()
     sources: list[str] = []
+    paths = set(diff_files or ())
+    routes, tables = [], set()
     if diff_files is not None:
         di = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None, root_res=root_res, review=False)
         tests_set.update(di.get("affected_tests") or [])
         sources.extend(diff_files[:40])
+        routes.extend(di["impacted_routes"])
+        tables.update(di["impacted_tables"])
     for t in (targets or [])[:25]:
         sl = _query_slice(graph, t, hops=2)
         br = _query_blast_radius(graph, t)
         tests_set.update(sl.get("tests") or [])
         tests_set.update(br.get("tests") or [])
         sources.append(t)
+        paths.add(t)
+        paths.update(sl.get("matched_files") or [])
+        routes.extend(sl.get("routes") or [])
+        routes.extend(br.get("api_routes") or [])
+        tables.update(sl.get("tables") or {})
+        tables.update(br.get("tables") or {})
     tests_sorted = sorted(tests_set)
     by_runner, hz_cmd = _group_tests_by_runner(tests_sorted, graph.get("stacks") or [], root_res)
     return {
@@ -12583,6 +13803,7 @@ def _query_tests_for(
         "repo": graph.get("repo"),
         "tool_version": graph.get("tool_version", VERSION),
         "target_count": len(sources),
+        **({"cross_repo_tests": _consumer_tests(graph, fleet, paths, routes, tables)} if fleet is not None else {}),
         "targets": sources[:40],
         "affected_test_count": len(tests_sorted),
         "affected_tests": tests_sorted,
@@ -12648,8 +13869,10 @@ def _build_pack(
     targets: list[str],
     *,
     diff_files: list[str] | None = None,
-    budget_tokens: int = 4000,
+    budget_tokens: int = 1500,
     root_res: Path | None = None,
+    context_args: argparse.Namespace | None = None,
+    traffic: dict | None = None,
 ) -> tuple[dict, str]:
     """Build a single deterministic, token-budgeted context packet with protected labels & full top-to-bottom lineage."""
     nodes_g = graph.get("nodes") or {}
@@ -12724,7 +13947,8 @@ def _build_pack(
 
     di_out: dict | None = None
     if diff_files is not None:
-        di_out = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None, root_res=root_res)
+        di_out = _query_diff_impact(graph, diff_files, max_routes=None, max_tests=None,
+                                    root_res=root_res, review_args=context_args)
         all_paths.update(diff_files)
         all_risk_flags.update(di_out.get("risk_flags") or [])
         all_docs.update(di_out.get("governing_docs") or [])
@@ -12820,6 +14044,11 @@ def _build_pack(
     )
     by_runner, hz_cmd = _group_tests_by_runner(sorted(all_tests), graph.get("stacks") or [], root_res)
     total_tests_cnt = len(all_tests)
+    _load_section("_69_context")
+    hits = []
+    if context_args and root_res and not getattr(context_args, "no_fsfs", False):
+        hits = _fsfs_docs(root_res, targets + (diff_files or []), repo=graph.get("repo", ""))
+    fleet = getattr(context_args, "fleet_data", {})
     payload: dict = {
         "ok": True,
         "incomplete": bool(graph.get("incomplete")),
@@ -12829,11 +14058,13 @@ def _build_pack(
         "protected_labels": protected_labels,
         "ui_callers": sorted(all_ui)[:40],
         "cron_callers": sorted_crons[:20],
-        "routes": all_routes[:40],
+        "routes": [{**rt, **_route_heat(rt, traffic)} for rt in all_routes[:40]],
+        **_context_peers(graph, fleet, all_paths, all_routes, all_tables),
         "tables": sorted(all_tables.keys())[:40],
         **({"views": sorted(all_views)[:40]} if all_views else {}),
         "rpcs": sorted(all_rpcs.keys())[:40],
-        "governing_docs": sorted(all_docs)[:20],
+        "governing_docs": (hits + sorted(all_docs.difference(hits)))[:20],
+        "fsfs_docs": hits,
         "affected_test_count": total_tests_cnt,
         "affected_tests": sorted(all_tests)[:40],
         "by_runner": by_runner,
@@ -12850,8 +14081,9 @@ def _build_pack(
     ]
     if hz_cmd:
         lines.append(f"- **Verify command:** `{hz_cmd}`")
-    if all_docs:
-        lines.append("- **Governing docs:** " + ", ".join(f"`{d}`" for d in sorted(all_docs)[:10]))
+    if payload["governing_docs"]:
+        lines.append("- **Governing docs:** " + ", ".join(f"`{d}`" for d in payload["governing_docs"][:10]))
+    lines.extend(_peer_lines(payload))
     if all_ui:
         lines.append("- **UI/Client callers:** " + ", ".join(f"`{u}`" for u in sorted(all_ui)[:12]))
     if sorted_crons:
@@ -12861,10 +14093,12 @@ def _build_pack(
         )
     if all_routes:
         lines.append("\n## API Routes")
-        for r in all_routes[:15]:
+        for r in payload["routes"][:15]:
             sr = " `service_role`" if r.get("uses_service_role") else ""
             ug = " `UNGUARDED`" if r.get("has_unguarded_method") else ""
-            lines.append(f"- `{r.get('route')}` [{r.get('auth_class')}]{sr}{ug} — `{r.get('file')}`")
+            heat = (f" · {r['traffic_band']} ({r['prod_hits']} hits/{r['prod_window_days']:g}d)"
+                    if r["prod_hits"] is not None else "")
+            lines.append(f"- `{r.get('route')}` [{r.get('auth_class')}]{sr}{ug}{heat} — `{r.get('file')}`")
     if all_views:
         lines.append("\n## SQL Views")
         lines.extend(f"- `{vk}`" for vk in sorted(all_views)[:15])
@@ -12971,8 +14205,9 @@ def _risk_exposure(nd, f_routes, tables, rpcs, ref_index):
     return len(f_tables), len(f_rpcs), rls_off, sec_def, ui_cnt, cron_cnt, has_ug, has_sr, has_unclass
 
 
-def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
+def _compute_risk_rank(graph: dict, top_n: int = 20, traffic: dict | None = None) -> dict:
     """Rank production files by composite risk (centrality x auth x SQL depth x untested x cycles x top-half exposure)."""
+    _load_section("_69_context")
     nodes = graph.get("nodes") or {}
     files = nodes.get("files") or {}
     routes = nodes.get("routes") or []
@@ -12986,10 +14221,16 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
             cycle_files.update(str(x) for x in cy)
 
     routes_by_file: dict[str, list[dict]] = collections.defaultdict(list)
+    hot_untested = set()
     for rt in routes:
         rf = rt.get("file") or ""
         if rf:
             routes_by_file[rf].append(rt)
+        if (traffic and rt.get("kind", "api-route") in HTTP_ROUTE_KINDS
+                and _route_heat(rt, traffic)["traffic_band"] == "hot"
+                and not rt.get("tested_by", files.get(rf, {}).get("tested_by"))):
+            hot_untested.add(rf)
+            hot_untested.update(rt.get("handler_files") or ())
         for hf in rt.get("handler_files") or []:
             if hf and hf != rf:
                 routes_by_file[hf].append(rt)
@@ -12997,6 +14238,7 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
     # The common case is a plain module. Keep its sort key small and defer
     # formatting reasons and allocating result dictionaries until after ranking.
     scored = []
+    deprioritized = tuple(graph.get("scope", {}).get("deprioritize_prefixes", ()))
     no_exposure = (0, 0, 0, 0, 0, 0, False, False, False)
     for rel, nd in files.items():
         incoming = nd.get("imported_by")
@@ -13008,6 +14250,8 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
         if kind in ("test", "workflow", "sql-migration") or _is_nonprod_fixture_file(rel):
             continue
         in_deg = len(incoming) if incoming else 0
+        if incoming and deprioritized:
+            in_deg = sum(not f.startswith(deprioritized) for f in incoming)
         score = in_deg * 0.5
         if rel in hub_pr:
             pr = hub_pr[rel]
@@ -13023,20 +14267,26 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
             score += min(10, ui + cron * 2)
         if (in_deg >= 5 or routes_for_file or exposure[0] or exposure[1]) and not nd.get("tested_by"):
             score += 15
+        if rel in hot_untested:
+            score += 20
         if rel in cycle_files:
             score += 15
         if score > 0:
-            scored.append((-score, -in_deg, rel, exposure))
+            scored.append((rel.startswith(deprioritized), -score, -in_deg, rel, exposure))
 
     top = []
     limit = max(1, min(200, top_n))
     scored.sort()
-    for neg_score, neg_deg, rel, exposure in scored[:limit]:
+    for secondary, neg_score, neg_deg, rel, exposure in scored[:limit]:
         in_deg = -neg_deg
         nt, nr, rls, sec, ui, cron, ug, sr, unclassified = exposure
         route_count = len(routes_by_file.get(rel, ()))
         tested = bool(files[rel].get("tested_by"))
         reasons = []
+        heat = [{"route": rt["route"], **_route_heat(rt, traffic)} for rt in routes_by_file.get(rel, ())
+                if rt.get("route") and rt.get("kind", "api-route") in HTTP_ROUTE_KINDS]
+        if rel in hot_untested:
+            reasons.append("hot_untested")
         if in_deg >= 10:
             reasons.append(f"hub(in={in_deg})")
         if ug:
@@ -13063,6 +14313,8 @@ def _compute_risk_rank(graph: dict, top_n: int = 20) -> dict:
             "route_count": route_count, "table_count": nt, "rpc_count": nr,
             "ui_callers": ui, "cron_callers": cron, "tested": tested,
             "in_cycle": rel in cycle_files, "reasons": reasons,
+            **({"deprioritized": True} if secondary else {}),
+            **({"routes": heat} if heat else {}),
         })
     return {
         "ok": True,
@@ -13118,11 +14370,7 @@ def _safe_read_external_bytes(path: Path, label: str, max_bytes: int | None = No
             os.close(fd)
 
 
-_EMBEDDED['_70_fleet'] = r'''import datetime
-import math
-
-_load_section("_00_source")
-_load_section("_20_json")
+_EMBEDDED['_70_inputs'] = r'''import datetime
 
 
 def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 * 1024) -> tuple[dict | None, str | None]:
@@ -13137,6 +14385,29 @@ def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 
         return parsed, None
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         return None, f"{label} read/parse error: {exc}"
+
+
+def _parse_iso_dt(val: str | None) -> datetime.datetime | None:
+    if not val or not isinstance(val, str):
+        return None
+    s_val = val.strip()
+    if s_val.endswith("Z"):
+        s_val = s_val[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s_val)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+'''
+_EMBEDDED['_70_fleet'] = r'''import math
+
+_load_section("_00_source")
+_load_section("_20_json")
+_load_section("_70_inputs")
 
 
 def _load_all_hydrated_graphs(*, only_repo: str | None = None) -> dict[str, tuple[str, dict]]:
@@ -13261,7 +14532,7 @@ def _build_fleet_graph(
                         "file": frel,
                         "spec": epkg,
                         "specs": [epkg],
-                        "tested_by": nd.get("tested_by", [])[:5],
+                        "tested_by": nd.get("tested_by", []),
                         "imported_by_count": len(nd.get("imported_by", [])),
                     }
                     seen_pkg_file[k_pf] = rec_pf
@@ -13342,6 +14613,7 @@ def _build_fleet_graph(
                 pkg: {
                     "provider_repo": pkg_providers.get(pkg, "unknown"),
                     "provider_exports": vault_core_exports if pkg_providers.get(pkg) == "vault-core" else {},
+                    "provider_export_sources": loaded.get(pkg_providers.get(pkg), ("", {}))[1].get("package_export_sources", {}),
                     "consumers": {rn: flist for rn, flist in sorted(cmap.items())},
                     "consumer_file_count": sum(len(v) for v in cmap.values()),
                 }
@@ -13514,21 +14786,6 @@ def _query_fleet_impact(query: str, topology_path: Path | None = None) -> dict:
         "contracts": contracts,
         "ci_downstream_repos": ci_downstream,
     }
-
-
-def _parse_iso_dt(val: str | None) -> datetime.datetime | None:
-    if not val or not isinstance(val, str):
-        return None
-    s_val = val.strip()
-    if s_val.endswith("Z"):
-        s_val = s_val[:-1] + "+00:00"
-    try:
-        dt = datetime.datetime.fromisoformat(s_val)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.timezone.utc)
-        return dt
-    except ValueError:
-        return None
 
 
 def _safe_nonneg_int(val: object, field: str) -> int:
@@ -14284,7 +15541,7 @@ def build_target_content(root_res: Path, target_rel: str, snap: dict, max_lines:
 SUBCOMMANDS = (
     "graph", "slice", "blast-radius", "diff-impact", "brief", "health", "hydrate",
     "fleet-graph", "fleet-impact", "overlay", "capabilities",
-    "tests-for", "pack", "risk-rank", "invariants",
+    "tests-for", "pack", "risk-rank", "invariants", "env-audit",
 )
 
 
@@ -14454,6 +15711,12 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--no-cache", action="store_true")
     if cmd == "graph":
         ap.add_argument("--output", default=None, help="Write unified repo-graph.json to path")
+    if cmd == "env-audit":
+        ap.add_argument("--plan", required=True, help="Names-only Infisical sync-plan-v2 or repos JSON file")
+    if cmd in ("pack", "diff-impact", "tests-for", "invariants", "health"):
+        ap.add_argument("--fleet-graph", help="Local fleet-graph.json with verified contracts")
+    if cmd in ("pack", "risk-rank"):
+        ap.add_argument("--telemetry-dir", help="Directory of production HTTP snapshot JSONL files")
     if cmd in ("slice", "blast-radius"):
         ap.add_argument("--strict-exit", action="store_true", help="Exit 1 when target is not found (ok=False)")
     if cmd in ("diff-impact", "tests-for", "pack", "invariants"):
@@ -14468,6 +15731,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--provider-root", help="Local package provider checkout")
     if cmd == "slice":
         ap.add_argument("--hops", type=int, choices=(1, 2), default=1)
+    elif cmd == "health":
+        ap.add_argument("--ratchet", action="store_true", help="Check limits in .fleet-map-ratchet.json")
     elif cmd == "invariants":
         ap.add_argument("--base", help="Limit to the impact of changes from this Git base")
         ap.add_argument("--only", action="append", default=[], help="Include only these comma-separated rules")
@@ -14487,11 +15752,15 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
         ap.add_argument("--base", default="origin/main", help="Git base ref (default: origin/main)")
         ap.add_argument("--staged", action="store_true", help="Inspect only staged git diff")
         ap.add_argument("--cmd", action="store_true", help="Print only the runnable Hetzner hz verify command")
+        ap.add_argument("--cross-repo", action="store_true", help="Include tests in verified consumer repos")
+        ap.add_argument("--max-slot-s", type=int, help="Pack tests into Hetzner slots of 1 to 120 seconds")
+        ap.add_argument("--timings", help="Test file to elapsed seconds JSON for slot estimates")
     elif cmd == "pack":
         ap.add_argument("--diff", action="store_true", help="Include git diff-impact lineage")
         ap.add_argument("--base", default="origin/main")
         ap.add_argument("--staged", action="store_true")
-        ap.add_argument("--budget", type=int, default=4000, help="Token budget for packed Markdown (default: 4000)")
+        ap.add_argument("--budget", type=int, default=1500, help="Token budget for packed Markdown (default: 1500)")
+        ap.add_argument("--no-fsfs", action="store_true", help="Skip offline ADR and runbook lookup")
     elif cmd == "risk-rank":
         ap.add_argument("--top", type=int, default=20, help="Number of highest-risk files to return (default: 20)")
     elif cmd == "overlay":
@@ -14503,6 +15772,29 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     raw_root = args.root
     root = Path(raw_root)
     info = check_cleanroom(root=root, raw_root=raw_root)
+    for label in ("fleet_graph", "telemetry_dir", "timings", "plan"):
+        value = getattr(args, label, None)
+        if value is not None:
+            _check_path_cleanroom(value, label)
+    if cmd == "env-audit":
+        _load_section("_66_env_audit")
+        try:
+            args.env_plan = _read_environment_plan(Path(args.plan))
+        except (OSError, ValueError, RecursionError):
+            sys.stderr.write("fleet-repo-map: --plan must be readable names-only plan JSON\n")
+            return 1
+    if cmd == "tests-for":
+        if args.max_slot_s is not None and not 1 <= args.max_slot_s <= 120:
+            ap.error("--max-slot-s must be between 1 and 120")
+        if args.timings and args.max_slot_s is None:
+            ap.error("--timings requires --max-slot-s")
+    if (cmd in ("pack", "diff-impact", "invariants") or cmd == "tests-for" and args.cross_repo
+            or getattr(args, "fleet_graph", None) or getattr(args, "ratchet", False)):
+        _load_section("_69_context")
+        try:
+            args.fleet_data = _query_fleet(args)
+        except ValueError as exc:
+            ap.error(str(exc))
     if cmd in ("slice", "blast-radius") and _match_cleanroom(args.target):
         _refuse(f"target {args.target!r} matched clean-room token")
     if cmd in ("brief", "tests-for", "pack"):
@@ -14595,7 +15887,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     ):
         _load_section("_70_changes")
         diff_files, gerr = _git_changed_files(
-            root_res, base_ref=args.base, staged=getattr(args, "staged", False), include_worktree_status=include_status, state=state
+            root_res, base_ref=args.base, staged=getattr(args, "staged", False), include_worktree_status=include_status,
+            state=state, verified_repo=info is not None and info.top == root_res,
         )
         if gerr:
             sys.stderr.write(f"fleet-repo-map {cmd}: {gerr}\n")
@@ -14632,6 +15925,13 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
 def _run_graph_query(
     cmd: str, args: argparse.Namespace, root_res: Path, graph: dict, cache_hit: bool, diff_files: list[str] | None
 ) -> int:
+    if cmd == "env-audit":
+        _load_section("_66_env_audit")
+        return _run_environment_audit(graph, args, cache_hit)
+    if cmd in ("pack", "risk-rank", "tests-for"):
+        _load_section("_69_context")
+    if cmd in ("pack", "risk-rank"):
+        traffic = _route_traffic(graph["repo"], getattr(args, "telemetry_dir", None))
     if cmd in ("slice", "blast-radius", "brief", "tests-for", "pack"):
         _load_section("_70_lookup")
     if cmd in ("brief", "tests-for", "pack", "diff-impact", "invariants"):
@@ -14739,6 +16039,8 @@ def _run_graph_query(
         else:
             print(f"Diff impact in `{res['repo']}` (changed={res['changed_count']}, cache_hit={cache_hit})")
             print(f"  Review tier {res['review_tier']}")
+            if res.get("xrepo_callers") or res.get("xrepo_providers"):
+                print("\n".join(_peer_lines(res)))
             if res["risk_flags"]:
                 print("  Risk flags: ", ", ".join(res["risk_flags"]))
             if res["impacted_routes"]:
@@ -14765,23 +16067,35 @@ def _run_graph_query(
         return 0
 
     if cmd == "tests-for":
-        res = _query_tests_for(graph, targets=args.targets, diff_files=diff_files, root_res=root_res)
+        fleet = getattr(args, "fleet_data", {}) if getattr(args, "cross_repo", False) else None
+        res = _query_tests_for(graph, targets=args.targets, diff_files=diff_files, root_res=root_res, fleet=fleet)
         res["cache_hit"] = cache_hit
-        if args.cmd:
-            if res.get("hz_command"):
-                print(res["hz_command"])
-        elif args.json:
+        if getattr(args, "max_slot_s", None):
+            try:
+                _shard_tests(res, root_res, args.max_slot_s, args.timings)
+                for consumer in res.get("cross_repo_tests", []):
+                    _shard_tests(consumer, None, args.max_slot_s, None)
+            except ValueError as exc:
+                sys.stderr.write(f"fleet-repo-map tests-for: {exc}\n")
+                return 1
+        if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
+        elif args.cmd:
+            for command in _test_commands(res):
+                print(command)
         else:
             print(f"Tests-for in `{res['repo']}` (targets={res['target_count']}, tests={res['affected_test_count']}, cache_hit={cache_hit})")
             for runner, tlist in sorted((res.get("by_runner") or {}).items()):
                 print(f"  {runner:11s} ({len(tlist)}): " + ", ".join(tlist[:10]))
-            if res.get("hz_command"):
-                print(f"  Command:    {res['hz_command']}")
+            for consumer in res.get("cross_repo_tests", []):
+                print(f"  {consumer['repo']} tests: " + ", ".join(consumer["files"]))
+            for command in _test_commands(res):
+                print(f"  Command:    {command}")
         return 0
 
     if cmd == "pack":
-        payload, md = _build_pack(graph, args.targets, diff_files=diff_files, budget_tokens=max(200, args.budget), root_res=root_res)
+        payload, md = _build_pack(graph, args.targets, diff_files=diff_files, budget_tokens=max(200, args.budget),
+                                  root_res=root_res, context_args=args, traffic=traffic)
         payload["cache_hit"] = cache_hit
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
@@ -14790,11 +16104,12 @@ def _run_graph_query(
         return 0
 
     if cmd == "risk-rank":
-        if isinstance(graph["nodes"]["routes"], _IndexedRoutes):
+        if isinstance(graph["nodes"]["routes"], _IndexedRoutes) and not traffic:
             res = dict(graph["_risk"])
             res["top"] = res["top"][:max(1, min(200, args.top))]
         else:
-            res = _compute_risk_rank(graph, top_n=args.top)
+            _load_section("_70_risk")
+            res = _compute_risk_rank(graph, top_n=args.top, traffic=traffic)
         res["cache_hit"] = cache_hit
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
@@ -14802,6 +16117,9 @@ def _run_graph_query(
             print(f"Risk rank `{res['repo']}` (top {len(res['top'])} of {res['total_scored']} scored, cache_hit={cache_hit})")
             for i, item in enumerate(res["top"], 1):
                 rsn = ", ".join(item["reasons"][:4])
+                for row in item.get("routes", []):
+                    if row["prod_hits"] is not None:
+                        rsn += f" · {row['route']} {row['traffic_band']} {row['prod_hits']}/{row['prod_window_days']:g}d"
                 print(f"  {i:2d}. [{item['score']:5.1f}] {item['file']} ({rsn})")
         return 0
 
@@ -14831,6 +16149,10 @@ def _run_graph_query(
     if cmd == "health":
         res = graph["_health"] if isinstance(graph["nodes"]["routes"], _IndexedRoutes) else _compute_repo_health(graph)
         res["cache_hit"] = cache_hit
+        if getattr(args, "ratchet", False):
+            _load_section("_65_invariants")
+            res["ratchet"] = _health_ratchet(graph, root_res, args, res)
+            res["ok"] = res["ratchet"]["ok"]
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
@@ -14855,7 +16177,13 @@ def _run_graph_query(
                 print("  Untested top hubs:  ", ", ".join(f"{h['file']}(in={h['in_degree']})" for h in t["top15_untested_hubs"][:8]))
             if c["runtime_cycles"]:
                 print("  Runtime cycles:     ", "; ".join(" -> ".join(cy[:4]) for cy in c["runtime_cycles"][:5]))
-        return 0
+            if "ratchet" in res:
+                print("  Health ratchet", "passed" if res["ok"] else "failed")
+                if res["incomplete"]:
+                    print("    Incomplete graph")
+                for item in res["ratchet"]["violations"]:
+                    print(f"    {item['metric']} limit {item['limit']}, actual {item['actual']} ({item['delta']:+})")
+        return 0 if res["ok"] else 1
 
     # blast-radius
     res = _query_blast_radius(graph, args.target)
@@ -14906,6 +16234,7 @@ def _split_subcommand_argv(raw_argv: list[str]) -> tuple[str | None, list[str]]:
         "--base", "--files", "--files-from", "--max-tokens", "--repo", "--sha", "--artifact",
         "--topology", "--markdown-out", "--telemetry", "--min-window-days", "--safelist",
         "--budget", "--top", "--only", "--exclude", "--allowlist", "--provider-root",
+        "--fleet-graph", "--telemetry-dir", "--max-slot-s", "--timings", "--plan",
     }
     i = 0
     while i < len(raw_argv):

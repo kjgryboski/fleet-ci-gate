@@ -2105,6 +2105,8 @@ def _build_cold_graph(
     info: _GitInfo | None,
 ) -> dict:
     files, materialized_files, _top_counts, used_git, sparse_info, _skip_wt = _walk_repo_files(root_res, state=state)
+    scope = _repo_scope(root_res)
+    excluded = tuple(scope.get("exclude_prefixes", ()))
     stacks = _detect_stacks(root_res, files)
     workflows = _parse_workflows(root_res, materialized_files)
     manifest_routes = _load_manifest_routes(root_res)
@@ -2233,11 +2235,14 @@ def _build_cold_graph(
             routes_items.extend(gr for gr in go_routes if gr.get("route") not in existing_rpaths)
 
     routes_items.extend(cg["surface_routes"])
+    routes_items = [row for row in routes_items if not row["file"].startswith(excluded) and not _test_harness(row["file"])]
 
     _attach_route_tests(routes_items, cg["tested_by"], cg["test_api_refs"], cg["go_test_handlers"])
 
-    active_sql_funcs = {k: v for k, v in sorted(sql_dump.get("functions", {}).items()) if not v.get("dropped")}
-    active_sql_tables = {k: v for k, v in sorted(sql_dump.get("tables", {}).items()) if not v.get("dropped")}
+    active_sql_funcs = {k: v for k, v in sorted(sql_dump.get("functions", {}).items())
+                        if not v.get("dropped") and not v.get("file", "").startswith(excluded)}
+    active_sql_tables = {k: v for k, v in sorted(sql_dump.get("tables", {}).items())
+                         if not v.get("dropped") and not v.get("file", "").startswith(excluded)}
     duck_tables, duck_views = _extract_duckdb_tables_and_views(root_res, set(materialized_files), cg)
     # A DuckDB project can also name its SQL directory db/. Attribute a
     # physical DDL source to one dialect only.
@@ -2360,6 +2365,8 @@ def _build_cold_graph(
         "schema_version": GRAPH_SCHEMA_VERSION,
         "tool_version": VERSION,
         "repo": repo_name,
+        **({"scope": scope} if scope else {}),
+        **({"retired_sql_tables": sql_dump["retired_tables"]} if sql_dump.get("retired_tables") else {}),
         **cg["package_contract"],
         **({"openapi_paths": openapi_paths, "client_route_calls": cg["client_route_calls"]}
            if cg["client_route_calls"] is not None else {}),
@@ -2397,6 +2404,7 @@ def _build_cold_graph(
             "files": file_nodes,
             "routes": routes_items,
             "external_http_calls": cg["external_http_calls"],
+            "env_vars": cg["env_vars"],
             "sql_rpcs": sql_rpcs_out,
             "sql_tables": sql_tables_out,
             **({"sql_views": sql_views_out} if sql_views_out else {}),

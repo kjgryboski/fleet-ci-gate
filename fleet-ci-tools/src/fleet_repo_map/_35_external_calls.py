@@ -7,7 +7,7 @@ _ENV_SERVICE = {prefix: svc for svc, config in FLEET_SERVICE_REGISTRY.items()
                 for prefix in config["env_prefixes"]}
 _HOST_SERVICE = {host: svc for svc, config in FLEET_SERVICE_REGISTRY.items() for host in config["hosts"]}
 _SUPABASE_ENV = {prefix + "_SUPABASE_URL": svc for prefix, svc in _ENV_SERVICE.items()}
-_FLEET_ENV_NAME = re.compile(r"(" + "|".join(map(re.escape, _ENV_SERVICE)) + r")(?:_[A-Z0-9]+)*_(?:URL|ORIGIN)")
+_FLEET_ENV_NAME = re.compile(r"(" + "|".join(map(re.escape, sorted(_ENV_SERVICE, key=len, reverse=True))) + r")(?:_[A-Z0-9]+)*_(?:URL|ORIGIN)")
 _ENV_MARK = "\x00env:"
 _TABLE_LITERAL = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", re.ASCII)
 

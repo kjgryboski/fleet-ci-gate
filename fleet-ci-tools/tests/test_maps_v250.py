@@ -448,6 +448,9 @@ class SQLiteIndexTests(RepoCase):
         super().setUp()
         self.directory = self.home / "cache/fleet-repo-map"
         self.route = "src/app/api/pay/route.ts"
+        plan = self.home / "plan.json"
+        plan.write_text('{"repos":{"demo":["REGION"]}}')
+        self.audit_args = ("env-audit", "--plan", str(plan))
         self.write("package.json", '{"dependencies":{"next":"16"}}')
         self.write("supabase/migrations/001.sql",
                    "create table public.invoices(id int);\n"
@@ -533,7 +536,7 @@ class SQLiteIndexTests(RepoCase):
         self.index()
         for args in (("health",), ("risk-rank",), ("slice", "/api/pay"), ("blast-radius", "pay"),
                      ("diff-impact", "--files", "src/use.ts"), ("tests-for", "src/use.ts"),
-                     ("pack", "src/use.ts"), ("brief", "src/use.ts")):
+                     ("pack", "src/use.ts"), ("brief", "src/use.ts"), self.audit_args):
             with self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as out:
                 module = load_tool()
                 with mock.patch.object(module, "_ensure_cold_modules", side_effect=AssertionError("cold compile on hit")):
@@ -551,7 +554,7 @@ class SQLiteIndexTests(RepoCase):
         try:
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            self.assertEqual(tables, {"meta", "files", "file_edges", "routes", "route_handlers",
+            self.assertEqual(tables, {"meta", "env_vars", "files", "file_edges", "routes", "route_handlers",
                                       "sql_tables", "sql_rpcs", "sql_file_objects", "route_sql_refs"})
             self.assertTrue(db.execute("SELECT 1 FROM file_edges LIMIT 1").fetchone())
         finally:
@@ -559,7 +562,7 @@ class SQLiteIndexTests(RepoCase):
         for args in (("health",), ("risk-rank", "--top", "1"), ("slice", "use.ts", "--hops", "2"),
                      ("slice", "/api/pay"), ("blast-radius", "pay"), ("blast-radius", "public.pay(int)"),
                      ("tests-for", "src/use.ts"), ("diff-impact", "--files", "supabase/migrations/001.sql"),
-                     ("pack", "src/use.ts"), ("brief", "src/use.ts")):
+                     ("pack", "src/use.ts"), ("brief", "src/use.ts"), self.audit_args):
             with self.subTest(args=args):
                 expected = self.cli(*args, "--no-cache")
                 expected.pop("cache_hit")

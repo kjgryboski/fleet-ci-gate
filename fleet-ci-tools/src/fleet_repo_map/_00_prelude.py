@@ -58,6 +58,31 @@ def _check_cleanroom_strings(value: object, label: str) -> None:
             pending.extend(item)
 
 
+def _strict_input_json(raw: bytes, label: str, *, field_allowed=None):
+    """Check all decoded strings, including values hidden by duplicate keys."""
+    text = raw.decode("utf-8")
+    _check_cleanroom_strings(text, label)
+    invalid = False
+
+    def checked_object(pairs):
+        nonlocal invalid
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                _check_cleanroom_strings(obj[key], label)
+                invalid = True
+            if field_allowed is not None and not field_allowed(key, value):
+                invalid = True
+            obj[key] = value
+        return obj
+
+    data = json.loads(text, object_pairs_hook=checked_object)
+    _check_cleanroom_strings(data, label)
+    if invalid:
+        raise ValueError("duplicate or disallowed JSON field")
+    return data
+
+
 if __name__ == "__main__":
     # Resolved paths, environment and Git metadata are checked by check_cleanroom.
     _check_cleanroom_strings(sys.argv[1:], "argument")
@@ -77,7 +102,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-TOOL_VERSION = "2.8.0"
+TOOL_VERSION = "2.9.0"
 VERSION = TOOL_VERSION
 FENCE_START = "<!-- fleet-repo-map:start -->"
 FENCE_END = "<!-- fleet-repo-map:end -->"
@@ -121,7 +146,7 @@ PRUNE_DIRS = frozenset({
     ".venv",
     "venv",
 })
-ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12})(?:[-_].*)?$", re.I)
+ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12}|fixes-\d{8})(?:[-_].*)?$", re.I)
 HTTP_METHODS_LOWER = ("get", "post", "put", "patch", "delete", "head", "options")
 WORKSPACE_ROOTS = ("apps/", "web/", "packages/", "libs/")
 HTTP_ROUTE_KINDS = frozenset({"api-route", "pages-api-route", "http-route"})
@@ -140,6 +165,8 @@ FLEET_SERVICE_REGISTRY = {
         "env_prefixes": ("FACILITY",), "mount_prefix": "/facility-api",
     },
     "komplex": {"hosts": (), "env_prefixes": ("KOMPLEX",), "external_target": True},
+    "bookclub": {"hosts": (), "env_prefixes": ("BOOKCLUB", "BOOK_CLUB")},
+    "komplex-v2": {"hosts": (), "env_prefixes": ("KOMPLEX_V2",)},
 }
 EXTERNAL_CALL_LIMIT = 200
 _check_cleanroom_strings(FLEET_SERVICE_REGISTRY, "fleet service registry")
@@ -170,7 +197,7 @@ def _ensure_cold_modules(*, incremental: bool = False) -> None:
     _load_section("_00_source")
     if incremental:
         # The overlay requests the other extractors only when their inputs change.
-        required = ("_30_code_graph", "_30_external", "_40_sql_routes", "_40_nodes", "_50_overlay_inc")
+        required = ("_30_code_graph", "_30_external", "_30_env", "_40_sql_routes", "_40_nodes", "_50_overlay_inc")
     else:
         required = tuple(k for k in _EMBEDDED if k.startswith(("_10_", "_30_", "_40_", "_50_")))
     for name in required:
@@ -443,13 +470,30 @@ def _check_contained_path(
 
 
 # --- DEFER: _00_source ---
+def _is_generated_type_file(rel: str) -> bool:
+    low = rel.lower()
+    if not low.endswith(".ts"):
+        return False
+    base = low.rsplit("/", 1)[-1]
+    return (
+        base in ("database.types.ts", "database.ts", "schema.gen.ts", "openapi.gen.ts")
+        and ("types/" in low or "supabase/" in low or base.endswith((".types.ts", ".gen.ts")))
+    ) or low.endswith((".generated.ts", ".gen.ts", "database.types.ts"))
+
+
 def _openapi_file(rel: str) -> bool:
     return (rel.rsplit("/", 1)[-1] in {"openapi.yaml", "openapi.yml", "openapi.json"}
             and not _match_cleanroom(rel) and not _is_test_file(rel))
 
 
+def _test_harness(rel: str) -> bool:
+    return bool(re.search(r"(?:^|/)scripts/e2e(?:/|[^/]*\.mjs$)|(?:^|/)[^/]*(?:stub|sink)[^/]*\.mjs$", rel, re.I))
+
+
 def _is_test_file(rel: str) -> bool:
     low = rel.lower()
+    if _test_harness(low):
+        return True
     if low.startswith(("e2e/", "test/", "tests/", "__tests__/", "benchmarks/", "evals/")):
         return True
     if any(part in low for part in ("/__tests__/", "/__mocks__/", "/fixtures/", "/tests/", "/test/")):
@@ -464,6 +508,8 @@ def _is_test_file(rel: str) -> bool:
 def _is_nonprod_fixture_file(rel: str) -> bool:
     """Detect non-production test fixtures / synthetic local harnesses (never counted as prod SQL callers)."""
     low = rel.lower()
+    if _test_harness(low):
+        return True
     if "fixture" not in low and "real-local" not in low and "src/test" not in low:
         return False
     if "/static-rule-fixtures/" in low or low.startswith("config/static-rule-fixtures/"):
@@ -624,6 +670,48 @@ def _safe_read_text_rel(
         return None, f"read-error:{exc.errno}"
     finally:
         os.close(fd)
+
+
+def _repo_scope(root: Path) -> dict[str, list[str]]:
+    """Normalize relative directory prefixes once per discovery pass. Never accept globbing or traversal."""
+    if not os.path.lexists(root / ".fleet-map.json"):
+        return {}
+    raw, _ = _safe_read_text_rel(root, ".fleet-map.json", max_bytes=65536)
+    try:
+        data = json.loads(raw or "")
+        _check_cleanroom_strings(data, "repository scope")
+        if not isinstance(data, dict):
+            raise ValueError
+        scope = {}
+        for key in ("exclude_prefixes", "deprioritize_prefixes"):
+            prefixes = data.get(key, [])
+            if not isinstance(prefixes, list):
+                raise ValueError
+            clean = set()
+            for prefix in prefixes:
+                if not isinstance(prefix, str) or re.search(r"[\x00-\x1f*?\\]", prefix):
+                    raise ValueError
+                rel = prefix.removesuffix("/")
+                if _validate_rel_spec(rel) != rel or not rel:
+                    raise ValueError
+                clean.add(rel + "/")
+            if clean:
+                scope[key] = sorted(clean)
+        return scope
+    except (ValueError, RecursionError):
+        sys.stderr.write("fleet-repo-map: invalid .fleet-map.json directory prefixes\n")
+        raise SystemExit(2)
+
+
+def _passive_tracked_path(root: Path, rel: str) -> bool:
+    """Called only for Git-tracked entries after repository identity checks."""
+    if not _match_cleanroom(rel):
+        return False
+    _, error = _check_contained_path(root, rel, check_name_cleanroom=False, require_regular=True,
+                                     allow_missing=True, allow_edge_whitespace=True)
+    if error:
+        _refuse("unsafe tracked clean-room path")
+    return True
 
 
 def _safe_read_text(path: Path, root_res: Path | None = None) -> str | None:

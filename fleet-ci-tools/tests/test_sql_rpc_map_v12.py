@@ -23,7 +23,7 @@ class Replay(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             data = json.loads(result.stdout)
-            self.assertEqual(data["version"], 12)
+            self.assertEqual(data["version"], 13)
             self.assertFalse(data["incomplete"])
             self.assertEqual(data["table_count"], len(data["tables"]))
             return data

@@ -49,7 +49,7 @@ class RouteAstTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         result = json.loads(out.stdout)
         self.assertFalse(result["incomplete"], result["read_errors"])
-        self.assertEqual((result["version"], result["parser"]), (9, parser))
+        self.assertEqual((result["version"], result["parser"]), (10, parser))
         return {row["route"]: row for row in result["items"]}
 
     def test_dynamic_alias_and_namespace_called_from_inner_helper(self):

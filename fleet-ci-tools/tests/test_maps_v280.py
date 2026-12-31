@@ -524,7 +524,7 @@ class HydratedCase(RepoCase):
     sha = "b" * 40
 
     def save(self, name, *, nodes=None, **fields):
-        graph = {"repo": name, "git_head": self.sha, "schema_version": 1, "tool_version": "2.8.0",
+        graph = {"repo": name, "git_head": self.sha, "schema_version": 1, "tool_version": maps.VERSION,
                  "incomplete": False, "nodes": nodes or {}, **fields}
         path = maps._ci_cache_save(name, self.sha, graph)
         self.assertIsNotNone(path)
@@ -543,8 +543,8 @@ class HydratedCase(RepoCase):
 
 class FleetContracts(HydratedCase):
     def test_schema_one_rollout_is_fleet_only(self):
-        self.assertEqual((maps.TOOL_VERSION, maps.LIVE_CACHE_VERSION, maps.GRAPH_SCHEMA_VERSION), ("2.8.0", 10, 1))
-        for minor in range(2, 10):
+        self.assertEqual((maps.TOOL_VERSION, maps.LIVE_CACHE_VERSION, maps.GRAPH_SCHEMA_VERSION), ("2.9.0", 11, 1))
+        for minor in range(2, 11):
             self.save(f"series-{minor}", tool_version=f"2.{minor}.7")
         for i, fields in enumerate((
             {"schema_version": 2}, {"schema_version": True}, {"tool_version": "3.3.0"},
@@ -552,10 +552,10 @@ class FleetContracts(HydratedCase):
             {"incomplete": True}, {"sparse": {"tracked_files": 1}},
         )):
             self.save(f"invalid-{i}", **fields)
-        self.assertEqual(set(self.admin("fleet-graph")["repos"]), {f"series-{n}" for n in range(3, 9)})
-        for minor in range(2, 10):
+        self.assertEqual(set(self.admin("fleet-graph")["repos"]), {f"series-{n}" for n in range(3, 10)})
+        for minor in range(2, 11):
             with self.subTest(minor=minor):
-                self.assertEqual(maps._ci_cache_load(f"series-{minor}", self.sha) is not None, minor == 8)
+                self.assertEqual(maps._ci_cache_load(f"series-{minor}", self.sha) is not None, minor == 9)
         self.assertEqual(set(maps._load_all_hydrated_graphs(only_repo="series-3")), {"series-3"})
 
     def test_fleet_graph_and_impact_in_both_directions(self):

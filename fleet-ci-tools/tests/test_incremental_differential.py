@@ -1,8 +1,8 @@
 """Round 2 golden comparisons on synthetic checkouts, seed 20261229.
 
 Each eligible case makes one genuine --no-cache graph, one CI overlay and one
-immutable SQLite index. Reuse the two materialized graphs for the seven queries
-so the oracle does not launch seven identical TypeScript and SQL cold scans.
+immutable SQLite index. Reuse the two materialized graphs for the eight queries
+so the oracle does not launch eight identical TypeScript and SQL cold scans.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ OTHER_ROUTE = "src/app/api/other/route.ts"
 SERVICE = "src/services/inner.ts"
 MIGRATION = "supabase/migrations/001.sql"
 PROVENANCE = {"hydrated_from_ci", "hydrated_sha", "hydrated_base_sha", "incremental_overlay", "incremental_dirty_count"}
-COMMANDS = ("slice", "blast-radius", "tests-for", "pack", "health", "risk-rank", "diff-impact")
+COMMANDS = ("slice", "blast-radius", "tests-for", "pack", "health", "risk-rank", "diff-impact", "env-audit")
 
 
 def normalize_graph(graph):
@@ -45,7 +45,7 @@ def fixture():
         "src/lib/AGENTS.md": "Helpers.\n",
         f"src/lib/financial/{maps.CLEANROOM_TOKENS[0]}-consumer/pin.json": "{}",
         "src/lib/x.ts": "export const x = 9 + 1;\n",
-        "src/lib/y.ts": "import { x } from './x';\nexport const y = x + 2;\n",
+        "src/lib/y.ts": "import { x } from './x';\nexport const y = x + 2;\nvoid process.env.API_REGION;\n",
         "src/lib/unresolved.ts": "import { late } from './late';\nexport const v = late();\n",
         "src/lib/a.ts": "export type A = string;\n",
         "src/lib/b.ts": "import type { A } from './a';\nexport type B = A;\n",
@@ -168,6 +168,7 @@ class GoldenRepo(RepoCase):
             with self.subTest(query=cmd):
                 args = argparse.Namespace(json=True, strict_exit=True, hops=2, top=200, budget=4000,
                                           markdown=False, step_summary=None, cmd=False,
+                                          env_plan={"demo": {"API_REGION", "RETIRED_KEY"}},
                                           target=sql if cmd == "blast-radius" else target,
                                           targets=[target, sql, "/api/other"])
                 paths = diff if cmd == "diff-impact" else None
@@ -192,7 +193,7 @@ class GoldenRepo(RepoCase):
 
 
 class EligibleEdits:
-    """Sixteen common mutations under both parsers plus three targeted cases."""
+    """Common mutations under both parsers plus targeted parser cases."""
 
     def edit(self, rel, contents, sql="items"):
         self.write(rel, contents)
@@ -200,6 +201,10 @@ class EligibleEdits:
 
     def test_ts_body(self):
         self.edit("src/lib/x.ts", "export const x = 344 - 3;\n")
+
+    def test_ts_environment_key_only(self):
+        path = "src/lib/y.ts"
+        self.edit(path, FIXTURE[path].replace("API_REGION", "NEW_REGION"))
 
     def test_js_body(self):
         self.edit("src/consumer.js", "import { y } from './lib/y';\nexport function render(){return y + 1;}\n")
