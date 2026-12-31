@@ -8,7 +8,7 @@ LABEL org.opencontainers.image.source="https://github.com/kjgryboski/fleet-ci-ga
 RUN apk add --no-cache git python3 py3-markdown-it-py ripgrep chromium nss freetype harfbuzz ca-certificates ttf-freefont \
  && git config --system safe.directory '*' \
  && corepack enable \
- && corepack prepare pnpm@12.30.1 --activate
+ && corepack prepare pnpm@12.31.0 --activate
 
 ENV CHROME_PATH=/usr/bin/chromium-browser \
     PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser \
