@@ -2803,7 +2803,7 @@ def _decode_graph_json(raw: bytes):
             gc.enable()
 
 
-def _ci_cache_load(repo_name: str, head_sha: str, *, digest=None) -> dict | None:
+def _ci_cache_load(repo_name: str, head_sha: str, *, digest=None, min_mtime: float | None = None) -> dict | None:
     fname = _ci_cache_filename(repo_name, head_sha)
     if not fname:
         return None
@@ -2825,6 +2825,8 @@ def _ci_cache_load(repo_name: str, head_sha: str, *, digest=None) -> dict | None
             if not stat.S_ISREG(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
                 return None
             if (time.time() - st.st_mtime) > CI_CACHE_TTL_S:
+                return None
+            if min_mtime is not None and st.st_mtime < min_mtime:
                 return None
             if st.st_size > CI_CACHE_MAX_BYTES:
                 return None
@@ -3068,6 +3070,36 @@ def _resolve_repo_slug(root_res: Path) -> str | None:
     return None
 
 
+def _artifact_created_ts(art: dict) -> float:
+    raw = art.get("created_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return 0.0
+    from datetime import datetime, timezone
+    try:
+        s = raw.strip()
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _artifact_sort_key(art: dict, *, prefer_default_branch: bool = False) -> tuple:
+    wr = art.get("workflow_run") if isinstance(art.get("workflow_run"), dict) else {}
+    branch = str(wr.get("head_branch") or "")
+    repo_id = wr.get("repository_id")
+    head_repo_id = wr.get("head_repository_id")
+    same_repo = (repo_id is None or head_repo_id is None or repo_id == head_repo_id)
+    is_default = 1 if (same_repo and branch in ("main", "master")) else 0
+    ts = _artifact_created_ts(art)
+    raw_id = art.get("id")
+    aid = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else 0
+    return (is_default, ts, aid) if prefer_default_branch else (ts, aid)
+
+
 def _hydrate_ci_graph(
     root_res: Path | None,
     repo_slug: str | None = None,
@@ -3110,7 +3142,7 @@ def _hydrate_ci_graph(
         return {"ok": False, "error": "gh CLI not available in PATH"}
     try:
         r_list = subprocess.run(
-            [gh_bin, "api", f"repos/{slug}/actions/artifacts?name={artifact_name}&per_page=15"],
+            [gh_bin, "api", f"repos/{slug}/actions/artifacts?name={artifact_name}&per_page=100"],
             capture_output=True,
             text=True,
             timeout=30,
@@ -3118,7 +3150,8 @@ def _hydrate_ci_graph(
         if r_list.returncode != 0:
             return {"ok": False, "error": f"gh api artifacts failed rc={r_list.returncode}: {r_list.stderr.strip()[:160]}"}
         data = json.loads(r_list.stdout)
-        arts = [a for a in data.get("artifacts", []) if not a.get("expired")]
+        raw_arts = data.get("artifacts") if isinstance(data, dict) else None
+        arts = [a for a in (raw_arts if isinstance(raw_arts, list) else []) if isinstance(a, dict) and not a.get("expired")]
         if not arts:
             # Support run-scoped artifact names (e.g. repo-graph-<run_id> in inline workflows)
             r_all = subprocess.run(
@@ -3129,37 +3162,47 @@ def _hydrate_ci_graph(
             )
             if r_all.returncode == 0:
                 d_all = json.loads(r_all.stdout)
+                raw_all = d_all.get("artifacts") if isinstance(d_all, dict) else None
                 pref = artifact_name + "-"
                 arts = [
-                    a for a in d_all.get("artifacts", [])
-                    if not a.get("expired")
+                    a for a in (raw_all if isinstance(raw_all, list) else [])
+                    if isinstance(a, dict)
+                    and not a.get("expired")
                     and (a.get("name") == artifact_name or str(a.get("name") or "").startswith(pref))
                 ]
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         return {"ok": False, "error": f"artifact list error: {exc}"}
+
+    # GitHub artifact IDs are non-monotonic with created_at; always sort newest created_at first.
+    arts = sorted(arts, key=lambda a: _artifact_sort_key(a, prefer_default_branch=False), reverse=True)
 
     chosen = None
     explicit_sha = target_sha
     if explicit_sha:
         tlow = explicit_sha.lower()
         for a in arts:
-            wsha = str((a.get("workflow_run") or {}).get("head_sha") or "").lower()
+            wr = a.get("workflow_run") if isinstance(a.get("workflow_run"), dict) else {}
+            wsha = str(wr.get("head_sha") or "").lower()
             if len(wsha) >= 7 and wsha.startswith(tlow):
                 chosen = a
                 target_sha = wsha
                 break
     if chosen is None and (allow_latest or not explicit_sha) and arts:
-        chosen = arts[0]
-        wsha0 = str((chosen.get("workflow_run") or {}).get("head_sha") or "")
+        chosen = max(arts, key=lambda a: _artifact_sort_key(a, prefer_default_branch=True))
+        wr0 = chosen.get("workflow_run") if isinstance(chosen.get("workflow_run"), dict) else {}
+        wsha0 = str(wr0.get("head_sha") or "")
         if re.fullmatch(r"[0-9a-fA-F]{7,40}", wsha0):
             target_sha = wsha0
 
     if chosen is None:
         return {"ok": False, "repo": repo_name, "sha": target_sha or "", "error": "no matching non-expired repo-graph artifact found"}
 
-    # Re-check local CI cache after resolving latest artifact's head_sha (avoids re-downloading unchanged zips)
+    # Re-check local CI cache after resolving latest artifact's head_sha (avoids re-downloading unchanged zips,
+    # while refreshing via the verified dir_fd/fstat path if a newer rerun artifact was created after caching).
     if target_sha and not force:
-        existing2 = _ci_cache_load(repo_name, target_sha)
+        chosen_ts = _artifact_created_ts(chosen)
+        min_mtime = chosen_ts if chosen_ts > 0.0 else None
+        existing2 = _ci_cache_load(repo_name, target_sha, min_mtime=min_mtime)
         if existing2 is not None:
             return {
                 "ok": True,
@@ -3170,7 +3213,7 @@ def _hydrate_ci_graph(
             }
 
     art_id = chosen.get("id")
-    if not isinstance(art_id, int):
+    if not isinstance(art_id, int) or isinstance(art_id, bool):
         return {"ok": False, "error": "invalid artifact id"}
 
     import tempfile
