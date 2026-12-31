@@ -1,7 +1,9 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended"
+    "config:recommended",
+    "group:allNonMajor",
+    "schedule:weekly"
   ],
   "packageRules": [
     {
@@ -23,6 +25,27 @@
       ],
       "automerge": false,
       "description": "pnpm bumps must also update Dockerfile and ci.yml corepack prepare pins."
+    },
+    {
+      "description": "Hold major updates behind Dependency Dashboard until explicitly checked",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Automerge green patch/minor devDependencies",
+      "matchDepTypes": [
+        "devDependencies"
+      ],
+      "matchUpdateTypes": [
+        "patch",
+        "minor"
+      ],
+      "automerge": true
     }
-  ]
+  ],
+  "prConcurrentLimit": 3,
+  "prHourlyLimit": 2,
+  "dependencyDashboard": true
 }
