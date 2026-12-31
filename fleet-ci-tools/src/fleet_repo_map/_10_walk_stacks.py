@@ -15,6 +15,7 @@ def _walk_repo_files(
     tracked: list[str] = []
     materialized: list[str] = []
     top_counts: dict[str, int] = collections.Counter()
+    excluded = tuple(_repo_scope(root_res).get("exclude_prefixes", ()))
     if os.path.lexists(root_res / ".git"):
         genv = _sanitized_git_env()
         if state is not None:
@@ -79,7 +80,7 @@ def _walk_repo_files(
             _, err = _check_contained_path(
                 root_res, norm, require_regular=True, check_name_cleanroom=False
             )
-            if _match_cleanroom(norm):
+            if _match_cleanroom(norm) or norm.startswith(excluded):
                 continue
             if err is None:
                 seen_tracked.add(norm)
@@ -118,7 +119,7 @@ def _walk_repo_files(
             if _prune_dir(d):
                 continue
             rel_d = dd.relative_to(root_res).as_posix()
-            if _match_cleanroom(rel_d):
+            if _match_cleanroom(rel_d) or (rel_d + "/").startswith(excluded):
                 continue
             next_dirs.append(d)
         dirnames[:] = next_dirs

@@ -133,6 +133,7 @@ CI_CACHE_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+-[0-9a-f]{12}\.json\.gz$")
 
 
 DIRECT_DISCOVERY_EXACT = frozenset({
+    ".fleet-map.json",
     "package.json", "tsconfig.json", ".codex/context-manifest.json", "docs/INDEX.md",
     "src/lib/api-route-manifest.generated.ts", "src/lib/runtime-migration-catalog.generated.ts",
     "api/openapi/openapi.yaml", "api/SCHEMA_SNAPSHOT.sql", "Cargo.toml", "designs.json",
@@ -542,8 +543,12 @@ def _compute_live_fingerprint(
             if _discovery_path(rel):
                 h.update(b"ignored:" + os.fsencode(rel) + b"\0")
         for xy, rel, old in state.changes:
-            if _match_cleanroom(rel) or (old and _match_cleanroom(old)):
+            if xy == "??" and _match_cleanroom(rel):
                 return None
+            if old:
+                _passive_tracked_path(git_top, old)
+            if _passive_tracked_path(git_top, rel):
+                continue
             h.update(os.fsencode(f"st:{xy}:{rel}\0{old or ''}\0"))
             p, err = _check_contained_path(git_top, rel, allow_missing=True, allow_edge_whitespace=True)
             if err or p is None:
@@ -1022,19 +1027,7 @@ DEFAULT_OVERLAY_SAFELIST = (
 
 
 def _ci_cache_dir() -> Path:
-    override = os.environ.get("FLEET_REPO_MAP_STATE_DIR", "").strip()
-    if override:
-        _check_path_cleanroom(override, "env:FLEET_REPO_MAP_STATE_DIR")
-        return Path(override) / "ci-cache"
-    return Path.home() / ".local" / "state" / "fleet-repo-map" / "ci-cache"
-
-
-def _fleet_state_dir() -> Path:
-    override = os.environ.get("FLEET_REPO_MAP_STATE_DIR", "").strip()
-    if override:
-        _check_path_cleanroom(override, "env:FLEET_REPO_MAP_STATE_DIR")
-        return Path(override)
-    return Path.home() / ".local" / "state" / "fleet-repo-map"
+    return _fleet_state_dir() / "ci-cache"
 
 
 def _ensure_private_dir_no_symlink(p: Path) -> bool:

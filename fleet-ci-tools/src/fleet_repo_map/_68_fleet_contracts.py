@@ -73,10 +73,16 @@ def _stitch_service_calls(loaded: dict) -> dict:
             if not isinstance(call, dict) or not _contract_file(call.get("file")):
                 continue
             kind, target = call.get("kind"), call.get("target_service")
+            embedded = (repo == target == "flywheel-facility" and kind == "mobile"
+                        and "flywheel-control-ios" in call["file"].lower().split("/")[:-1]
+                        and call["file"].endswith(".swift"))
             if (not isinstance(target, str) or not _safe_repo_token(target)
-                    or target == repo or kind not in ("http", "mobile", "xrepo-supabase")):
+                    or (target == repo and not embedded) or kind not in ("http", "mobile", "xrepo-supabase")):
                 continue
-            edge = {"caller_repo": repo, "caller_file": call["file"], "kind": kind, "receiver_repo": target}
+            edge = {"caller_repo": "flywheel-control-ios" if embedded else repo,
+                    "caller_file": call["file"], "kind": kind, "receiver_repo": target}
+            if embedded:
+                edge.update(caller_checkout=repo, intra_monorepo=True)
             tests = graph["nodes"].get("files", {}).get(call["file"], {}).get("tested_by", [])
             if tests:
                 edge["caller_tests"] = sorted({test for test in tests if _contract_file(test)})
@@ -159,7 +165,7 @@ def _verified_edges(fleet: dict):
                 if (not isinstance(route, str) or "?" in route or "#" in route
                         or not _normalized_fleet_path(route, edge["receiver_repo"])):
                     continue
-            record = {key: edge[key] for key in ("caller_repo", "caller_file", "receiver_repo", "receiver_file",
+            record = {key: edge[key] for key in ("caller_repo", "caller_file", "caller_checkout", "receiver_repo", "receiver_file",
                                                 "receiver_files", "caller_tests", "tested_by", "method") if key in edge}
             target = "table" if kind == "xrepo-supabase" else "route"
             yield {**record, "kind": kind, target: edge[target]}
@@ -234,7 +240,7 @@ def _context_edges(graph: dict, fleet: dict, paths, routes, tables):
             if (_receiver_files(edge) & paths or target in paths or target in urls or target in tables
                     or "table" in edge and target.rsplit(".", 1)[-1] in paths):
                 yield "xrepo_callers", edge
-        if repo == edge["caller_repo"] and edge["caller_file"] in paths:
+        if repo in (edge["caller_repo"], edge.get("caller_checkout")) and edge["caller_file"] in paths:
             yield "xrepo_providers", edge
 
 
@@ -285,7 +291,7 @@ def _service_impact(contracts: dict, repo: str, target: str, matched_files: list
     files.add(target.removeprefix("./").replace("\\", "/"))
 
     def matches(row: dict, side: str) -> bool:
-        if row.get(side + "_repo") != repo:
+        if row.get(side + "_repo") != repo and (side != "caller" or row.get("caller_checkout") != repo):
             return False
         if not target or row.get(side + "_file") in files or files.intersection(row.get(side + "_files", ())):
             return True

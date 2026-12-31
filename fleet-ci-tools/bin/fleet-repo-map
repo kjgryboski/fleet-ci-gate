@@ -125,7 +125,7 @@ PRUNE_DIRS = frozenset({
     ".venv",
     "venv",
 })
-ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12})(?:[-_].*)?$", re.I)
+ARCHIVE_SNAPSHOT_DIR_RE = re.compile(r"^(?:readiness-\d{6,8}|delivery-\d+|site-[0-9a-f]{7,12}|fixes-\d{8})(?:[-_].*)?$", re.I)
 HTTP_METHODS_LOWER = ("get", "post", "put", "patch", "delete", "head", "options")
 WORKSPACE_ROOTS = ("apps/", "web/", "packages/", "libs/")
 HTTP_ROUTE_KINDS = frozenset({"api-route", "pages-api-route", "http-route"})
@@ -144,6 +144,8 @@ FLEET_SERVICE_REGISTRY = {
         "env_prefixes": ("FACILITY",), "mount_prefix": "/facility-api",
     },
     "komplex": {"hosts": (), "env_prefixes": ("KOMPLEX",), "external_target": True},
+    "bookclub": {"hosts": (), "env_prefixes": ("BOOKCLUB", "BOOK_CLUB")},
+    "komplex-v2": {"hosts": (), "env_prefixes": ("KOMPLEX_V2",)},
 }
 EXTERNAL_CALL_LIMIT = 200
 _check_cleanroom_strings(FLEET_SERVICE_REGISTRY, "fleet service registry")
@@ -462,8 +464,14 @@ def _openapi_file(rel: str) -> bool:
             and not _match_cleanroom(rel) and not _is_test_file(rel))
 
 
+def _test_harness(rel: str) -> bool:
+    return bool(re.search(r"(?:^|/)scripts/e2e(?:/|[^/]*\.mjs$)|(?:^|/)[^/]*(?:stub|sink)[^/]*\.mjs$", rel, re.I))
+
+
 def _is_test_file(rel: str) -> bool:
     low = rel.lower()
+    if _test_harness(low):
+        return True
     if low.startswith(("e2e/", "test/", "tests/", "__tests__/", "benchmarks/", "evals/")):
         return True
     if any(part in low for part in ("/__tests__/", "/__mocks__/", "/fixtures/", "/tests/", "/test/")):
@@ -478,6 +486,8 @@ def _is_test_file(rel: str) -> bool:
 def _is_nonprod_fixture_file(rel: str) -> bool:
     """Detect non-production test fixtures / synthetic local harnesses (never counted as prod SQL callers)."""
     low = rel.lower()
+    if _test_harness(low):
+        return True
     if "fixture" not in low and "real-local" not in low and "src/test" not in low:
         return False
     if "/static-rule-fixtures/" in low or low.startswith("config/static-rule-fixtures/"):
@@ -640,6 +650,48 @@ def _safe_read_text_rel(
         os.close(fd)
 
 
+def _repo_scope(root: Path) -> dict[str, list[str]]:
+    """Normalize relative directory prefixes once per discovery pass. Never accept globbing or traversal."""
+    if not os.path.lexists(root / ".fleet-map.json"):
+        return {}
+    raw, _ = _safe_read_text_rel(root, ".fleet-map.json", max_bytes=65536)
+    try:
+        data = json.loads(raw or "")
+        _check_cleanroom_strings(data, "repository scope")
+        if not isinstance(data, dict):
+            raise ValueError
+        scope = {}
+        for key in ("exclude_prefixes", "deprioritize_prefixes"):
+            prefixes = data.get(key, [])
+            if not isinstance(prefixes, list):
+                raise ValueError
+            clean = set()
+            for prefix in prefixes:
+                if not isinstance(prefix, str) or re.search(r"[\x00-\x1f*?\\]", prefix):
+                    raise ValueError
+                rel = prefix.removesuffix("/")
+                if _validate_rel_spec(rel) != rel or not rel:
+                    raise ValueError
+                clean.add(rel + "/")
+            if clean:
+                scope[key] = sorted(clean)
+        return scope
+    except (ValueError, RecursionError):
+        sys.stderr.write("fleet-repo-map: invalid .fleet-map.json directory prefixes\n")
+        raise SystemExit(2)
+
+
+def _passive_tracked_path(root: Path, rel: str) -> bool:
+    """Called only for Git-tracked entries after repository identity checks."""
+    if not _match_cleanroom(rel):
+        return False
+    _, error = _check_contained_path(root, rel, check_name_cleanroom=False, require_regular=True,
+                                     allow_missing=True, allow_edge_whitespace=True)
+    if error:
+        _refuse("unsafe tracked clean-room path")
+    return True
+
+
 def _safe_read_text(path: Path, root_res: Path | None = None) -> str | None:
     if root_res is not None:
         try:
@@ -784,6 +836,7 @@ def _walk_repo_files(
     tracked: list[str] = []
     materialized: list[str] = []
     top_counts: dict[str, int] = collections.Counter()
+    excluded = tuple(_repo_scope(root_res).get("exclude_prefixes", ()))
     if os.path.lexists(root_res / ".git"):
         genv = _sanitized_git_env()
         if state is not None:
@@ -848,7 +901,7 @@ def _walk_repo_files(
             _, err = _check_contained_path(
                 root_res, norm, require_regular=True, check_name_cleanroom=False
             )
-            if _match_cleanroom(norm):
+            if _match_cleanroom(norm) or norm.startswith(excluded):
                 continue
             if err is None:
                 seen_tracked.add(norm)
@@ -887,7 +940,7 @@ def _walk_repo_files(
             if _prune_dir(d):
                 continue
             rel_d = dd.relative_to(root_res).as_posix()
-            if _match_cleanroom(rel_d):
+            if _match_cleanroom(rel_d) or (rel_d + "/").startswith(excluded):
                 continue
             next_dirs.append(d)
         dirnames[:] = next_dirs
@@ -1565,6 +1618,7 @@ CI_CACHE_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+-[0-9a-f]{12}\.json\.gz$")
 
 
 DIRECT_DISCOVERY_EXACT = frozenset({
+    ".fleet-map.json",
     "package.json", "tsconfig.json", ".codex/context-manifest.json", "docs/INDEX.md",
     "src/lib/api-route-manifest.generated.ts", "src/lib/runtime-migration-catalog.generated.ts",
     "api/openapi/openapi.yaml", "api/SCHEMA_SNAPSHOT.sql", "Cargo.toml", "designs.json",
@@ -1974,8 +2028,12 @@ def _compute_live_fingerprint(
             if _discovery_path(rel):
                 h.update(b"ignored:" + os.fsencode(rel) + b"\0")
         for xy, rel, old in state.changes:
-            if _match_cleanroom(rel) or (old and _match_cleanroom(old)):
+            if xy == "??" and _match_cleanroom(rel):
                 return None
+            if old:
+                _passive_tracked_path(git_top, old)
+            if _passive_tracked_path(git_top, rel):
+                continue
             h.update(os.fsencode(f"st:{xy}:{rel}\0{old or ''}\0"))
             p, err = _check_contained_path(git_top, rel, allow_missing=True, allow_edge_whitespace=True)
             if err or p is None:
@@ -2453,19 +2511,7 @@ DEFAULT_OVERLAY_SAFELIST = (
 
 
 def _ci_cache_dir() -> Path:
-    override = os.environ.get("FLEET_REPO_MAP_STATE_DIR", "").strip()
-    if override:
-        _check_path_cleanroom(override, "env:FLEET_REPO_MAP_STATE_DIR")
-        return Path(override) / "ci-cache"
-    return Path.home() / ".local" / "state" / "fleet-repo-map" / "ci-cache"
-
-
-def _fleet_state_dir() -> Path:
-    override = os.environ.get("FLEET_REPO_MAP_STATE_DIR", "").strip()
-    if override:
-        _check_path_cleanroom(override, "env:FLEET_REPO_MAP_STATE_DIR")
-        return Path(override)
-    return Path.home() / ".local" / "state" / "fleet-repo-map"
+    return _fleet_state_dir() / "ci-cache"
 
 
 def _ensure_private_dir_no_symlink(p: Path) -> bool:
@@ -3047,7 +3093,8 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
   const mcp = /inputSchema|tools\/list|\.registerTool\s*\(|\.tool\s*\(/.test(src);
   const duck = /\bduckdb|\b(?:read_parquet|read_json_auto)\s*\(|ASOF\s+JOIN/i.test(src);
   const ddl = /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW)\b/i.test(src);
-  if (!http && !mcp && !ddl && !duck) return;
+  const authSource = /\b(?:hostCheck|requireLocalhost|requireAuth\w*|authenticateRequest|verifySession\w*|timingSafeEqual|verifyBearer\w*)\b/.test(src);
+  if (!http && !mcp && !ddl && !duck && !authSource) return;
   // Comments and lists of supported file extensions are not database usage.
   if (duck && rec.specs.some(s => /^(?:@duckdb\/|duckdb(?:$|[-/]))/i.test(s))) rec.duckdb_signal = true;
 
@@ -3105,9 +3152,9 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
     return path?.startsWith("/") ? [{path}] : [{}];
   }
   function authCall(ex) {
-    const id = name(ex);
+    const id = (ex && ts.isIdentifier(ex) && imports.get(ex.text)?.orig) || name(ex);
     if (/^(?:timingSafe(?:Hex)?Equal|(?:verify|check|require|authenticate)?Bearer\w*|bearer\w*)$/.test(id)) return "cron-or-token";
-    if (/^(?:verifySession\w*|requireAuth\w*|authenticate\w*)$/.test(id) ||
+    if (/^(?:verifySession\w*|requireAuth\w*|authenticate\w*|hostCheck|requireLocalhost)$/.test(id) ||
         name(ex?.expression) === "auth" && id.startsWith("verify")) return "session-rbac";
   }
   // A verifier returning a boolean can be used for an optional feature.
@@ -3154,7 +3201,8 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
     }
     if (ts.isExpressionStatement(st)) {
       const expr = unwrap(st.expression);
-      if (ts.isCallExpression(expr) && /^(?:requireAuth|verifySession)/.test(name(expr.expression)))
+      if (ts.isCallExpression(expr) && /^(?:requireAuth\w*|verifySession\w*|hostCheck|requireLocalhost|authenticateRequest)$/.test(
+            imports.get(key(expr.expression))?.orig || name(expr.expression)))
         return authCall(expr.expression);
     }
   }
@@ -3170,10 +3218,43 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
       }
     } else return evidence(n, vars) || authCall(n);
   }
+  // Only entry guards on named functions can flow to a delegated call.
+  // A guard on a sibling export never protects an unrelated route.
+  const entryGuards = new Map();
+  if (authSource) {
+    for (const st of sf.statements) {
+      const declarations = ts.isVariableStatement(st) ? st.declarationList.declarations : [st];
+      for (const d of declarations) {
+        const fn = ts.isVariableDeclaration(d) ? unwrap(d.initializer) : d;
+        if (!fn || !ts.isFunctionLike(fn) || !fn.body) continue;
+        const g = branchGate(fn, new Map());
+        if (g && key(d.name)) entryGuards.set(key(d.name), g);
+        if (g && st.modifiers?.some(m => m.kind === K.DefaultKeyword)) entryGuards.set("default", g);
+      }
+    }
+    if (entryGuards.size) rec.dispatch_guards = Object.fromEntries(entryGuards);
+  }
+  if (!http && !mcp && !ddl && !duck) return;
+  function delegate(node) {
+    let n = unwrap(node);
+    if (ts.isIfStatement(n)) n = n.thenStatement;
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) &&
+        verb.test(name(n.expression).toUpperCase())) n = n.arguments[n.arguments.length - 1];
+    if (n && ts.isFunctionLike(n)) n = n.body;
+    if (n && (ts.isBlock(n) || ts.isCaseClause(n))) n = n.statements[n.statements.length - 1];
+    if (n && (ts.isReturnStatement(n) || ts.isExpressionStatement(n))) n = n.expression;
+    n = unwrap(n);
+    if (n && ts.isCallExpression(n)) n = n.expression;
+    return key(n);
+  }
   function emit(method, path, auth, node) {
     if (!verb.test(method) || !path || !/^\/[^\s?#]*$/.test(path)) return;
     const route = path.replace(/:([A-Za-z_]\w*)/g, "{$1}").replace(/\/+$/, "") || "/";
-    rows.push([route, method, auth || "", line(node)]);
+    const target = delegate(node), imported = imports.get(target);
+    if (!auth && ts.getLeadingCommentRanges(src, node.pos)?.some(
+        c => /^\/\/\s*@public-route\b/i.test(src.slice(c.pos,c.end)))) auth = "public-explicit";
+    if (imported) (rec.http_delegates ??= []).push([rows.length, imported.mod, imported.orig]);
+    rows.push([route, method, auth || entryGuards.get(target) || "", line(node)]);
     // One server can dispatch many independent queries. Keep SQL literals
     // and imported names inside the matching branch, including ORM aliases.
     const deps = (rec.http_deps ??= Object.create(null));
@@ -3291,8 +3372,21 @@ function collectSurfaces(sf, src, rec, imports, tableConsts) {
         toolResults(n.arguments[1]);
       if (mcp && first && (op === "tool" || op === "registerTool") &&
           /(?:server|mcp)$/i.test(name(n.expression.expression))) tools.add(first);
-      if (http && /^(app|router)$/.test(name(n.expression.expression)) && verb.test(op.toUpperCase()))
-        emit(op.toUpperCase(), first, n.arguments.slice(1).map(arg => branchGate(arg, vars)).find(Boolean) || shared, n);
+      const receiver = name(n.expression.expression);
+      if (http && /^(app|router)$/.test(receiver)) {
+        const middleware = "\0middleware:" + receiver;
+        const guards = vars.get(middleware) || [];
+        const check = arg => branchGate(arg, vars) || entryGuards.get(key(arg));
+        if (op === "use") {
+          const prefix = first || "/";
+          const g = n.arguments.slice(first ? 1 : 0).map(check).find(Boolean);
+          if (g && (first.startsWith("/") || !first && check(n.arguments[0])))
+            vars.set(middleware, [...guards, [prefix.replace(/\/+$/, ""), g]]);
+        } else if (verb.test(op.toUpperCase())) {
+          const scoped = guards.find(([p]) => first === p || first.startsWith(p + "/"));
+          emit(op.toUpperCase(), first, n.arguments.slice(1).map(check).find(Boolean) || scoped?.[1] || shared, n);
+        }
+      }
     }
     if (ddl && (ts.isStringLiteralLike(n) || ts.isTemplateExpression(n))) {
       const text = ts.isTemplateExpression(n) ? n.head.text : n.text;
@@ -5051,9 +5145,10 @@ def _tarjan_cycles(nodes: list[str], adj: list[list[int]]) -> list[list[str]]:
 
 def _compute_hubs_and_cycles(
     languages: dict[str, str], imports: dict, type_imports: dict, exports: dict,
+    deprioritized=(),
 ) -> dict:
     """Rank in lexicographic order, retaining the original IEEE-754 accumulation order."""
-    names = sorted(f for f in languages if not _is_test_file(f))
+    names = sorted(f for f in languages if not _is_test_file(f) and not f.startswith(tuple(deprioritized)))
     n = len(names)
     ids = {name: i for i, name in enumerate(names)}
     schemas = {f for f in names if _is_generated_type_file(f)}
@@ -5947,9 +6042,19 @@ def _extract_code_graph(
                 client_api_refs[rel].add(cr)
             if rel in ts_parsed and not _is_test_file(rel):
                 rec_s = ts_parsed[rel]
-                surface_routes.extend(_surface_routes(
-                    rel, "node-http", rec_s.get("http_routes", ()), rec_s.get("mcp_tools", ()),
-                ))
+                rows = rec_s.get("http_routes", ())
+                delegates = collections.defaultdict(set)
+                for idx, spec, symbol in rec_s.get("http_delegates", ()):
+                    target = _resolve_ts_spec(rel, spec, files_set, ts_ctx)
+                    if target:
+                        row = rows[idx]
+                        delegates[row[0]].add(target)
+                        if not row[2]:
+                            row[2] = ts_parsed.get(target, {}).get("dispatch_guards", {}).get(symbol, "")
+                for surface in _surface_routes(rel, "node-http", rows, rec_s.get("mcp_tools", ())):
+                    if surface["route"] in delegates:
+                        surface["handler_files"] = sorted({rel} | delegates[surface["route"]])
+                    surface_routes.append(surface)
                 if rec_s.get("ddl_tables"):
                     ddl_tables[rel] = rec_s["ddl_tables"]
                 if rec_s.get("duckdb_signal"):
@@ -6323,7 +6428,8 @@ def _extract_code_graph(
         if lang_map.get(f) in ("python", "rust", "swift"):
             runtime_edges[f].update(tgts)
 
-    ranking = _compute_hubs_and_cycles(lang_map, edges, type_edges, exports_map) if only is None else {}
+    ranking = _compute_hubs_and_cycles(lang_map, edges, type_edges, exports_map,
+                                      _repo_scope(root_res).get("deprioritize_prefixes", ())) if only is None else {}
 
     # Build reverse import (all + runtime-only) & test linkage maps
     imported_by: dict[str, list[str]] = collections.defaultdict(list)
@@ -6387,7 +6493,7 @@ _ENV_SERVICE = {prefix: svc for svc, config in FLEET_SERVICE_REGISTRY.items()
                 for prefix in config["env_prefixes"]}
 _HOST_SERVICE = {host: svc for svc, config in FLEET_SERVICE_REGISTRY.items() for host in config["hosts"]}
 _SUPABASE_ENV = {prefix + "_SUPABASE_URL": svc for prefix, svc in _ENV_SERVICE.items()}
-_FLEET_ENV_NAME = re.compile(r"(" + "|".join(map(re.escape, _ENV_SERVICE)) + r")(?:_[A-Z0-9]+)*_(?:URL|ORIGIN)")
+_FLEET_ENV_NAME = re.compile(r"(" + "|".join(map(re.escape, sorted(_ENV_SERVICE, key=len, reverse=True))) + r")(?:_[A-Z0-9]+)*_(?:URL|ORIGIN)")
 _ENV_MARK = "\x00env:"
 _TABLE_LITERAL = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", re.ASCII)
 
@@ -8953,6 +9059,8 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
     info: _GitInfo | None,
 ) -> dict:
     files, materialized_files, _top_counts, used_git, sparse_info, _skip_wt = _walk_repo_files(root_res, state=state)
+    scope = _repo_scope(root_res)
+    excluded = tuple(scope.get("exclude_prefixes", ()))
     stacks = _detect_stacks(root_res, files)
     workflows = _parse_workflows(root_res, materialized_files)
     manifest_routes = _load_manifest_routes(root_res)
@@ -9081,11 +9189,14 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
             routes_items.extend(gr for gr in go_routes if gr.get("route") not in existing_rpaths)
 
     routes_items.extend(cg["surface_routes"])
+    routes_items = [row for row in routes_items if not row["file"].startswith(excluded) and not _test_harness(row["file"])]
 
     _attach_route_tests(routes_items, cg["tested_by"], cg["test_api_refs"], cg["go_test_handlers"])
 
-    active_sql_funcs = {k: v for k, v in sorted(sql_dump.get("functions", {}).items()) if not v.get("dropped")}
-    active_sql_tables = {k: v for k, v in sorted(sql_dump.get("tables", {}).items()) if not v.get("dropped")}
+    active_sql_funcs = {k: v for k, v in sorted(sql_dump.get("functions", {}).items())
+                        if not v.get("dropped") and not v.get("file", "").startswith(excluded)}
+    active_sql_tables = {k: v for k, v in sorted(sql_dump.get("tables", {}).items())
+                         if not v.get("dropped") and not v.get("file", "").startswith(excluded)}
     duck_tables, duck_views = _extract_duckdb_tables_and_views(root_res, set(materialized_files), cg)
     # A DuckDB project can also name its SQL directory db/. Attribute a
     # physical DDL source to one dialect only.
@@ -9208,6 +9319,7 @@ _EMBEDDED['_40_build'] = r'''def _build_cold_graph(
         "schema_version": GRAPH_SCHEMA_VERSION,
         "tool_version": VERSION,
         "repo": repo_name,
+        **({"scope": scope} if scope else {}),
         **({"retired_sql_tables": sql_dump["retired_tables"]} if sql_dump.get("retired_tables") else {}),
         **cg["package_contract"],
         **({"openapi_paths": openapi_paths, "client_route_calls": cg["client_route_calls"]}
@@ -9304,6 +9416,7 @@ INCREMENTAL_INVALIDATOR_BASENAMES = frozenset({
     "next.config.ts", "next.config.js", "next.config.mjs",
 })
 INCREMENTAL_INVALIDATOR_EXACT = frozenset({
+    ".fleet-map.json",
     ".codex/context-manifest.json", ".doc-hygiene.json", "docs/INDEX.md", "docs/repo-map.md",
     "docs/generated/REPO-MAP.md", "REPO-MAP.md", "src/lib/api-route-manifest.generated.ts",
     "src/lib/runtime-migration-catalog.generated.ts", "api/openapi/openapi.yaml", "api/SCHEMA_SNAPSHOT.sql",
@@ -9337,10 +9450,15 @@ def _tracked_delta(state: _GitState, base_sha: str) -> tuple[set[str], set[str],
             continue
         if "T" in xy or "U" in xy or xy in ("AA", "DD") or not set(xy) <= set(" AMDRC"):
             return None
+        if old and _passive_tracked_path(state.root, old):
+            old = None
+            xy = "A " if "D" not in xy else xy
         if old and _invalidates_graph(old):
             return None
         if old and "R" in xy:
             deleted.add(old)
+        if _passive_tracked_path(state.root, rel):
+            continue
         if xy.endswith("D") and xy[0] in "ARC":
             continue  # staged addition removed in the worktree
         if "D" in xy:
@@ -9370,7 +9488,13 @@ def _tracked_delta(state: _GitState, base_sha: str) -> tuple[set[str], set[str],
             if (not path or len(fields) != 5 or fields[-1] not in (b"A", b"M", b"D")
                     or any(mode not in (b"100644", b"100755", b"000000") for mode in fields[:2])):
                 return None
+            if _passive_tracked_path(state.root, path):
+                continue
             {b"A": added, b"M": modified, b"D": deleted}[fields[-1]].add(path)
+    excluded = tuple(_repo_scope(state.root).get("exclude_prefixes", ()))
+    if excluded:
+        for entries in (added, modified, deleted):
+            entries.difference_update({p for p in entries if p.startswith(excluded)})
     delta = added | modified | deleted
     if len(delta) > INCREMENTAL_MAX_DIRTY or any(_invalidates_graph(path) for path in delta):
         return None
@@ -9620,6 +9744,7 @@ def _patch_code_nodes(graph: dict, cg: dict, files: set[str], touched: set[str])
             {f: n["imports"] for f, n in nodes.items() if "imports" in n},
             {f: n["type_imports"] for f, n in nodes.items() if "type_imports" in n},
             {f: n["exports"] for f, n in nodes.items() if "exports" in n},
+            graph.get("scope", {}).get("deprioritize_prefixes", ()),
         )
         for field in ("hubs", "schema_type_files", "cycles", "type_cycles"):
             graph[field] = ranking[field]
@@ -9965,8 +10090,8 @@ except ImportError:  # Python builds without _sqlite3 can still run every comman
 
 
 SQLITE_IDX_SCHEMA_VERSION = 2
-SQLITE_CACHE_MAX_FILES = 16
-SQLITE_CACHE_MAX_BYTES = 128 * 1024 * 1024
+SQLITE_CACHE_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_FILES", 4, 1)
+SQLITE_CACHE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_MB", 60, 1) * 1024 * 1024
 SQLITE_CACHE_TTL_S = 14 * 86400
 # Evict both the original SHA-only names and worktree-specific CI names.
 SQLITE_CACHE_FILE_RE = re.compile(r"^graph-idx-(?:ci-[A-Za-z0-9._-]+-[0-9a-f]{12}(?:-[0-9a-f]{12})?|live-[0-9a-f]{24})\.sqlite$")
@@ -10019,6 +10144,70 @@ def _index_uri(directory: Path, dfd: int, name: str, options: str) -> str:
 def _private_index_file(st: os.stat_result) -> bool:
     return (stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600
             and st.st_nlink == 1 and st.st_uid == os.getuid())
+
+
+def _sqlite_owned_stat(dfd: int, name: str):
+    """Only single-link regular files owned by this UID in verified private directories."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1:
+            return st
+    finally:
+        os.close(fd)
+    return None
+
+
+def _sweep_sqlite_indexes(directories, keep=None) -> None:
+    """Share one newest-first budget across tmpfs and fallback directories.
+
+    Writers populate private temporary databases without journals and readers
+    open immutable files. Any WAL/SHM siblings of published indexes are stale.
+    """
+    opened, seen, entries = [], set(), []
+    now = time.time()
+    try:
+        for directory in directories:
+            dfd = _open_verified_private_dir_safe(directory, create=False)
+            if dfd is None:
+                continue
+            opened.append(dfd)
+            st = os.fstat(dfd)
+            identity = (st.st_dev, st.st_ino)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            for name in os.listdir(dfd):
+                base = name.removesuffix("-wal").removesuffix("-shm")
+                if not SQLITE_CACHE_FILE_RE.fullmatch(base) or name not in (base, base + "-wal", base + "-shm"):
+                    continue
+                try:
+                    entry = _sqlite_owned_stat(dfd, name)
+                except OSError:
+                    continue
+                if entry:
+                    current = keep is not None and os.path.samestat(keep, entry)
+                    entries.append((not current, -entry.st_mtime_ns, name, dfd, entry))
+        count = size = 0
+        for _, _, name, dfd, st in sorted(entries):
+            if (name.endswith(".sqlite") and now - st.st_mtime <= SQLITE_CACHE_TTL_S
+                    and count < SQLITE_CACHE_MAX_FILES and size + st.st_size <= SQLITE_CACHE_MAX_BYTES):
+                count += 1
+                size += st.st_size
+                continue
+            try:
+                live = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                if (os.path.samestat(live, st) and live.st_uid == os.getuid() and live.st_nlink == 1
+                        and live.st_mtime_ns == st.st_mtime_ns):
+                    os.unlink(name, dir_fd=dfd)
+            except OSError:
+                continue
+    except OSError:
+        pass  # Cache housekeeping must not prevent authoritative JSON queries.
+    finally:
+        for dfd in opened:
+            os.close(dfd)
+
 
 
 _EMBEDDED['_60_writer'] = r'''_load_section("_20_json")
@@ -10146,6 +10335,8 @@ def _save_sqlite_index(graph: dict, fp: str, root: Path) -> Path | None:
             os.fchmod(fd, 0o600)
             db = sqlite3.connect(_index_uri(directory, dfd, tmp, "mode=rw"), uri=True, timeout=0)
             try:
+                page_size = db.execute("PRAGMA page_size").fetchone()[0]
+                db.execute(f"PRAGMA max_page_count={max(1, SQLITE_CACHE_MAX_BYTES // page_size)}")
                 _populate_index(db, key, fp, graph, _live_graph_stamp(dfd, root))
             finally:
                 db.close()
@@ -10155,8 +10346,7 @@ def _save_sqlite_index(graph: dict, fp: str, root: Path) -> Path | None:
                 return None
             os.fsync(fd)
             os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
-            _evict_cache_family(dfd, directories, name, SQLITE_CACHE_MAX_FILES, SQLITE_CACHE_MAX_BYTES,
-                                SQLITE_CACHE_TTL_S, SQLITE_CACHE_FILE_RE)
+            _sweep_sqlite_indexes(directories, st)
             return directory / name
         except _INDEX_ERRORS:
             return None
@@ -10307,7 +10497,8 @@ def _run_indexed_query(cmd, args, root: Path, state: _GitState, fp: str, diff_fi
     if sqlite3 is None:
         return None
     keys = tuple(_index_candidates(root, state, fp))
-    for directory in _candidate_cache_dirs():
+    directories = _candidate_cache_dirs()
+    for directory in directories:
         dfd = _open_verified_private_dir_safe(directory, create=False)
         if dfd is None:
             continue
@@ -10331,6 +10522,11 @@ def _run_indexed_query(cmd, args, root: Path, state: _GitState, fp: str, diff_fi
                             or not os.path.samestat(st, os.stat(name, dir_fd=dfd, follow_symlinks=False))):
                         continue
                     graph = _indexed_graph(db, key, fp, cmd, state.head_sha, _live_graph_stamp(dfd, root))
+                    try:
+                        os.utime(fd, None)
+                    except OSError:
+                        pass
+                    _sweep_sqlite_indexes(directories, st)
                     return _run_graph_query(cmd, args, root, graph, True, diff_files)
                 except _INDEX_ERRORS:
                     continue
@@ -10341,6 +10537,7 @@ def _run_indexed_query(cmd, args, root: Path, state: _GitState, fp: str, diff_fi
                         os.close(fd)
         finally:
             os.close(dfd)
+    _sweep_sqlite_indexes(directories)
     return None
 
 # --- BEGIN MODULE: _65_invariants.py ---
@@ -11088,10 +11285,16 @@ def _stitch_service_calls(loaded: dict) -> dict:
             if not isinstance(call, dict) or not _contract_file(call.get("file")):
                 continue
             kind, target = call.get("kind"), call.get("target_service")
+            embedded = (repo == target == "flywheel-facility" and kind == "mobile"
+                        and "flywheel-control-ios" in call["file"].lower().split("/")[:-1]
+                        and call["file"].endswith(".swift"))
             if (not isinstance(target, str) or not _safe_repo_token(target)
-                    or target == repo or kind not in ("http", "mobile", "xrepo-supabase")):
+                    or (target == repo and not embedded) or kind not in ("http", "mobile", "xrepo-supabase")):
                 continue
-            edge = {"caller_repo": repo, "caller_file": call["file"], "kind": kind, "receiver_repo": target}
+            edge = {"caller_repo": "flywheel-control-ios" if embedded else repo,
+                    "caller_file": call["file"], "kind": kind, "receiver_repo": target}
+            if embedded:
+                edge.update(caller_checkout=repo, intra_monorepo=True)
             tests = graph["nodes"].get("files", {}).get(call["file"], {}).get("tested_by", [])
             if tests:
                 edge["caller_tests"] = sorted({test for test in tests if _contract_file(test)})
@@ -11174,7 +11377,7 @@ def _verified_edges(fleet: dict):
                 if (not isinstance(route, str) or "?" in route or "#" in route
                         or not _normalized_fleet_path(route, edge["receiver_repo"])):
                     continue
-            record = {key: edge[key] for key in ("caller_repo", "caller_file", "receiver_repo", "receiver_file",
+            record = {key: edge[key] for key in ("caller_repo", "caller_file", "caller_checkout", "receiver_repo", "receiver_file",
                                                 "receiver_files", "caller_tests", "tested_by", "method") if key in edge}
             target = "table" if kind == "xrepo-supabase" else "route"
             yield {**record, "kind": kind, target: edge[target]}
@@ -11249,7 +11452,7 @@ def _context_edges(graph: dict, fleet: dict, paths, routes, tables):
             if (_receiver_files(edge) & paths or target in paths or target in urls or target in tables
                     or "table" in edge and target.rsplit(".", 1)[-1] in paths):
                 yield "xrepo_callers", edge
-        if repo == edge["caller_repo"] and edge["caller_file"] in paths:
+        if repo in (edge["caller_repo"], edge.get("caller_checkout")) and edge["caller_file"] in paths:
             yield "xrepo_providers", edge
 
 
@@ -11300,7 +11503,7 @@ def _service_impact(contracts: dict, repo: str, target: str, matched_files: list
     files.add(target.removeprefix("./").replace("\\", "/"))
 
     def matches(row: dict, side: str) -> bool:
-        if row.get(side + "_repo") != repo:
+        if row.get(side + "_repo") != repo and (side != "caller" or row.get("caller_checkout") != repo):
             return False
         if not target or row.get(side + "_file") in files or files.intersection(row.get(side + "_files", ())):
             return True
@@ -11340,8 +11543,16 @@ def _service_impact(contracts: dict, repo: str, target: str, matched_files: list
 '''
 
 # --- BEGIN MODULE: _69_context.py ---
+def _fleet_state_dir() -> Path:
+    override = os.environ.get("FLEET_REPO_MAP_STATE_DIR", "").strip()
+    if override:
+        _check_path_cleanroom(override, "env:FLEET_REPO_MAP_STATE_DIR")
+        return Path(override)
+    return Path.home() / ".local" / "state" / "fleet-repo-map"
+
+
 _EMBEDDED['_69_context'] = r'''# Query-only inputs stay outside graph fingerprints, hydrated graphs and sidecars.
-_load_section("_70_fleet")
+_load_section("_70_inputs")
 _load_section("_68_contracts")
 
 
@@ -11512,6 +11723,8 @@ def _consumer_tests(graph: dict, fleet: dict, paths, routes, tables) -> list[dic
             consumers[repo].update(t for t in tests if _contract_file(t))
         else:
             missing[repo].add(edge["caller_file"])
+    if missing:
+        _load_section("_70_fleet")
     for repo, files in sorted(missing.items()):
         record = _load_all_hydrated_graphs(only_repo=repo).get(repo)
         if record:
@@ -12221,14 +12434,19 @@ _EMBEDDED['_70_changes'] = r'''def _build_staged_snapshot_graph(root_res: Path, 
         )
         if r_ls.returncode != 0:
             return None, f"git ls-files --stage failed rc={r_ls.returncode}"
+        selected = []
         for ent in r_ls.stdout.split(b"\x00"):
             if not ent or b"\t" not in ent:
                 continue
             meta_b, path_b = ent.split(b"\t", 1)
             rel = os.fsdecode(path_b).replace("\\", "/")
-            if _match_cleanroom(rel):
-                _refuse(f"staged index entry matched clean-room token: {rel!r}")
             parts = meta_b.decode("ascii", errors="replace").split()
+            if _match_cleanroom(rel):
+                if not parts or parts[0] not in ("100644", "100755"):
+                    _refuse("unsafe staged clean-room entry")
+                _passive_tracked_path(root_res, rel)
+                continue
+            selected.append(path_b + b"\x00")
             if parts and parts[0] == "120000" and len(parts) >= 2:
                 r_cat = subprocess.run(
                     _git_cmd(root_res, ["cat-file", "blob", parts[1]]),
@@ -12246,7 +12464,8 @@ _EMBEDDED['_70_changes'] = r'''def _build_staged_snapshot_graph(root_res: Path, 
     repo_label = _repo_name(root_res)
     try:
         r_co = subprocess.run(
-            _git_cmd(root_res, ["checkout-index", "--all", "--force", "--ignore-skip-worktree-bits", f"--prefix={snap_dir}/"]),
+            _git_cmd(root_res, ["checkout-index", "--stdin", "-z", "--force", "--ignore-skip-worktree-bits", f"--prefix={snap_dir}/"]),
+            input=b"".join(selected),
             capture_output=True,
             env=genv,
             timeout=60,
@@ -12303,7 +12522,7 @@ def _read_changed_files(root_res: Path, source: str) -> list[str]:
 
 def _git_changed_files(
     root_res: Path, base_ref: str = "origin/main", staged: bool = False, include_worktree_status: bool = True,
-    state: _GitState | None = None,
+    state: _GitState | None = None, *, verified_repo: bool = False,
 ) -> tuple[list[str], str | None]:
     if not (root_res / ".git").exists():
         return [], "not a git repository"
@@ -12333,9 +12552,16 @@ def _git_changed_files(
             )
         if r.returncode:
             return [], f"git diff failed rc={r.returncode}: {r.stderr.decode('utf-8', errors='replace').strip()[:160]}"
-        changed.update(os.fsdecode(p).replace("\\", "/") for p in r.stdout.split(b"\x00") if p)
-        if any(_match_cleanroom(f) for f in changed):
-            _refuse("git diff path matched clean-room token")
+        for raw in r.stdout.split(b"\x00"):
+            if not raw:
+                continue
+            rel = os.fsdecode(raw).replace("\\", "/")
+            if _match_cleanroom(rel):
+                if not verified_repo:
+                    _refuse("git diff path matched clean-room token")
+                _passive_tracked_path(root_res, rel)
+                continue
+            changed.add(rel)
         if not staged and include_worktree_status:
             if state is not None:
                 changes = state.changes
@@ -12349,7 +12575,12 @@ def _git_changed_files(
                 changes = list(_status_records(r2.stdout))
             for xy, rel, old in changes:
                 if _match_cleanroom(rel) or (old and _match_cleanroom(old)):
-                    _refuse("git status path matched clean-room token")
+                    if not verified_repo or xy in ("??", "!!") or "T" in xy:
+                        _refuse("git status path matched clean-room token")
+                    if old:
+                        _passive_tracked_path(root_res, old)
+                    if _passive_tracked_path(root_res, rel):
+                        continue
                 changed.add(rel.replace("\\", "/"))
     except ValueError as exc:
         return [], str(exc)
@@ -13689,6 +13920,7 @@ def _compute_risk_rank(graph: dict, top_n: int = 20, traffic: dict | None = None
     # The common case is a plain module. Keep its sort key small and defer
     # formatting reasons and allocating result dictionaries until after ranking.
     scored = []
+    deprioritized = tuple(graph.get("scope", {}).get("deprioritize_prefixes", ()))
     no_exposure = (0, 0, 0, 0, 0, 0, False, False, False)
     for rel, nd in files.items():
         incoming = nd.get("imported_by")
@@ -13700,6 +13932,8 @@ def _compute_risk_rank(graph: dict, top_n: int = 20, traffic: dict | None = None
         if kind in ("test", "workflow", "sql-migration") or _is_nonprod_fixture_file(rel):
             continue
         in_deg = len(incoming) if incoming else 0
+        if incoming and deprioritized:
+            in_deg = sum(not f.startswith(deprioritized) for f in incoming)
         score = in_deg * 0.5
         if rel in hub_pr:
             pr = hub_pr[rel]
@@ -13720,12 +13954,12 @@ def _compute_risk_rank(graph: dict, top_n: int = 20, traffic: dict | None = None
         if rel in cycle_files:
             score += 15
         if score > 0:
-            scored.append((-score, -in_deg, rel, exposure))
+            scored.append((rel.startswith(deprioritized), -score, -in_deg, rel, exposure))
 
     top = []
     limit = max(1, min(200, top_n))
     scored.sort()
-    for neg_score, neg_deg, rel, exposure in scored[:limit]:
+    for secondary, neg_score, neg_deg, rel, exposure in scored[:limit]:
         in_deg = -neg_deg
         nt, nr, rls, sec, ui, cron, ug, sr, unclassified = exposure
         route_count = len(routes_by_file.get(rel, ()))
@@ -13761,6 +13995,7 @@ def _compute_risk_rank(graph: dict, top_n: int = 20, traffic: dict | None = None
             "route_count": route_count, "table_count": nt, "rpc_count": nr,
             "ui_callers": ui, "cron_callers": cron, "tested": tested,
             "in_cycle": rel in cycle_files, "reasons": reasons,
+            **({"deprioritized": True} if secondary else {}),
             **({"routes": heat} if heat else {}),
         })
     return {
@@ -13817,11 +14052,7 @@ def _safe_read_external_bytes(path: Path, label: str, max_bytes: int | None = No
             os.close(fd)
 
 
-_EMBEDDED['_70_fleet'] = r'''import datetime
-import math
-
-_load_section("_00_source")
-_load_section("_20_json")
+_EMBEDDED['_70_inputs'] = r'''import datetime
 
 
 def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 * 1024) -> tuple[dict | None, str | None]:
@@ -13836,6 +14067,29 @@ def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 
         return parsed, None
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         return None, f"{label} read/parse error: {exc}"
+
+
+def _parse_iso_dt(val: str | None) -> datetime.datetime | None:
+    if not val or not isinstance(val, str):
+        return None
+    s_val = val.strip()
+    if s_val.endswith("Z"):
+        s_val = s_val[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s_val)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+'''
+_EMBEDDED['_70_fleet'] = r'''import math
+
+_load_section("_00_source")
+_load_section("_20_json")
+_load_section("_70_inputs")
 
 
 def _load_all_hydrated_graphs(*, only_repo: str | None = None) -> dict[str, tuple[str, dict]]:
@@ -14214,21 +14468,6 @@ def _query_fleet_impact(query: str, topology_path: Path | None = None) -> dict:
         "contracts": contracts,
         "ci_downstream_repos": ci_downstream,
     }
-
-
-def _parse_iso_dt(val: str | None) -> datetime.datetime | None:
-    if not val or not isinstance(val, str):
-        return None
-    s_val = val.strip()
-    if s_val.endswith("Z"):
-        s_val = s_val[:-1] + "+00:00"
-    try:
-        dt = datetime.datetime.fromisoformat(s_val)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.timezone.utc)
-        return dt
-    except ValueError:
-        return None
 
 
 def _safe_nonneg_int(val: object, field: str) -> int:
@@ -15321,7 +15560,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     ):
         _load_section("_70_changes")
         diff_files, gerr = _git_changed_files(
-            root_res, base_ref=args.base, staged=getattr(args, "staged", False), include_worktree_status=include_status, state=state
+            root_res, base_ref=args.base, staged=getattr(args, "staged", False), include_worktree_status=include_status,
+            state=state, verified_repo=info is not None and info.top == root_res,
         )
         if gerr:
             sys.stderr.write(f"fleet-repo-map {cmd}: {gerr}\n")

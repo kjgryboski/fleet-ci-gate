@@ -33,8 +33,26 @@ The route summary can contain a guard even when a sibling mutation has none.
 installation it follows static imports, literal dynamic imports and local calls
 through two module hops. If Node or TypeScript is unavailable, `regex-fallback`
 provides an inventory without inferring authentication from names in the text.
-Use `// route-auth: public` immediately above a deliberately public handler.
+Use `// @public-route` or `// route-auth: public` immediately above a
+deliberately public handler. Route-auth-map 3.1 also recognizes cookie-only
+logout operations, entry guards and delegated calls. Node dispatchers respect
+the registration order, receiver and path prefix of Express middleware.
 Origin checks and service-role clients alone do not establish authentication.
+
+## Repository scope
+
+Set directory prefixes in `.fleet-map.json` at the repository root. For example,
+`{"exclude_prefixes":["snapshots/"],"deprioritize_prefixes":["fork/"]}` removes
+snapshot sources from discovery and keeps forked code available for queries.
+Deprioritized files follow first-party files in `risk-rank` and stay out of
+hub and cycle calculations. Changes to these settings invalidate the graph.
+The tools also recognize `fixes-YYYYMMDD` archives and treat E2E scripts and
+stub or sink modules as test harnesses.
+
+After verifying the repository, passive Git diff, staged and live scans skip
+tracked consumer paths behind the clean-room boundary. Explicit path lists
+and targets remain subject to hard refusal, as do repository roots, remotes,
+branch names, working directories and unsafe symlinks.
 
 Route `tested_by` lists the tests attributed to that URL or its handlers. A
 file's list can include tests of several routes. `ui_callers` shows up to 40
@@ -174,7 +192,9 @@ Other checkouts use the live fingerprint. An incremental edit is indexed on firs
 reuse so a series of edits does not rewrite a large index at each save.
 `graph`, `fleet-graph` and `overlay` continue to use JSON. Missing SQLite support,
 corruption or a mismatched index falls back to the normal graph path. The index
-budget is 16 files, 128 MiB and 14 days. `--no-cache` bypasses all graph caches.
+budget defaults to four files, 60 MiB and 14 days since last use. Set
+`FLEET_REPO_MAP_SQLITE_MAX_FILES` or `FLEET_REPO_MAP_SQLITE_MAX_MB` to change
+the shared limits. `--no-cache` bypasses all graph caches.
 
 Both `bin/fleet-repo-map` and `python3 bin/fleet-repo-map` run the same plain-text
 Python script. They work with a read-only installation and leave no bytecode

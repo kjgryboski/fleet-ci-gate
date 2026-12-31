@@ -1,6 +1,14 @@
+def _fleet_state_dir() -> Path:
+    override = os.environ.get("FLEET_REPO_MAP_STATE_DIR", "").strip()
+    if override:
+        _check_path_cleanroom(override, "env:FLEET_REPO_MAP_STATE_DIR")
+        return Path(override)
+    return Path.home() / ".local" / "state" / "fleet-repo-map"
+
+
 # --- DEFER: _69_context ---
 # Query-only inputs stay outside graph fingerprints, hydrated graphs and sidecars.
-_load_section("_70_fleet")
+_load_section("_70_inputs")
 _load_section("_68_contracts")
 
 
@@ -171,6 +179,8 @@ def _consumer_tests(graph: dict, fleet: dict, paths, routes, tables) -> list[dic
             consumers[repo].update(t for t in tests if _contract_file(t))
         else:
             missing[repo].add(edge["caller_file"])
+    if missing:
+        _load_section("_70_fleet")
     for repo, files in sorted(missing.items()):
         record = _load_all_hydrated_graphs(only_repo=repo).get(repo)
         if record:

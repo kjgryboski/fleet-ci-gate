@@ -646,14 +646,19 @@ def _build_staged_snapshot_graph(root_res: Path, snap_dir: Path) -> tuple[dict |
         )
         if r_ls.returncode != 0:
             return None, f"git ls-files --stage failed rc={r_ls.returncode}"
+        selected = []
         for ent in r_ls.stdout.split(b"\x00"):
             if not ent or b"\t" not in ent:
                 continue
             meta_b, path_b = ent.split(b"\t", 1)
             rel = os.fsdecode(path_b).replace("\\", "/")
-            if _match_cleanroom(rel):
-                _refuse(f"staged index entry matched clean-room token: {rel!r}")
             parts = meta_b.decode("ascii", errors="replace").split()
+            if _match_cleanroom(rel):
+                if not parts or parts[0] not in ("100644", "100755"):
+                    _refuse("unsafe staged clean-room entry")
+                _passive_tracked_path(root_res, rel)
+                continue
+            selected.append(path_b + b"\x00")
             if parts and parts[0] == "120000" and len(parts) >= 2:
                 r_cat = subprocess.run(
                     _git_cmd(root_res, ["cat-file", "blob", parts[1]]),
@@ -671,7 +676,8 @@ def _build_staged_snapshot_graph(root_res: Path, snap_dir: Path) -> tuple[dict |
     repo_label = _repo_name(root_res)
     try:
         r_co = subprocess.run(
-            _git_cmd(root_res, ["checkout-index", "--all", "--force", "--ignore-skip-worktree-bits", f"--prefix={snap_dir}/"]),
+            _git_cmd(root_res, ["checkout-index", "--stdin", "-z", "--force", "--ignore-skip-worktree-bits", f"--prefix={snap_dir}/"]),
+            input=b"".join(selected),
             capture_output=True,
             env=genv,
             timeout=60,
@@ -728,7 +734,7 @@ def _read_changed_files(root_res: Path, source: str) -> list[str]:
 
 def _git_changed_files(
     root_res: Path, base_ref: str = "origin/main", staged: bool = False, include_worktree_status: bool = True,
-    state: _GitState | None = None,
+    state: _GitState | None = None, *, verified_repo: bool = False,
 ) -> tuple[list[str], str | None]:
     if not (root_res / ".git").exists():
         return [], "not a git repository"
@@ -758,9 +764,16 @@ def _git_changed_files(
             )
         if r.returncode:
             return [], f"git diff failed rc={r.returncode}: {r.stderr.decode('utf-8', errors='replace').strip()[:160]}"
-        changed.update(os.fsdecode(p).replace("\\", "/") for p in r.stdout.split(b"\x00") if p)
-        if any(_match_cleanroom(f) for f in changed):
-            _refuse("git diff path matched clean-room token")
+        for raw in r.stdout.split(b"\x00"):
+            if not raw:
+                continue
+            rel = os.fsdecode(raw).replace("\\", "/")
+            if _match_cleanroom(rel):
+                if not verified_repo:
+                    _refuse("git diff path matched clean-room token")
+                _passive_tracked_path(root_res, rel)
+                continue
+            changed.add(rel)
         if not staged and include_worktree_status:
             if state is not None:
                 changes = state.changes
@@ -774,7 +787,12 @@ def _git_changed_files(
                 changes = list(_status_records(r2.stdout))
             for xy, rel, old in changes:
                 if _match_cleanroom(rel) or (old and _match_cleanroom(old)):
-                    _refuse("git status path matched clean-room token")
+                    if not verified_repo or xy in ("??", "!!") or "T" in xy:
+                        _refuse("git status path matched clean-room token")
+                    if old:
+                        _passive_tracked_path(root_res, old)
+                    if _passive_tracked_path(root_res, rel):
+                        continue
                 changed.add(rel.replace("\\", "/"))
     except ValueError as exc:
         return [], str(exc)
@@ -2118,6 +2136,7 @@ def _compute_risk_rank(graph: dict, top_n: int = 20, traffic: dict | None = None
     # The common case is a plain module. Keep its sort key small and defer
     # formatting reasons and allocating result dictionaries until after ranking.
     scored = []
+    deprioritized = tuple(graph.get("scope", {}).get("deprioritize_prefixes", ()))
     no_exposure = (0, 0, 0, 0, 0, 0, False, False, False)
     for rel, nd in files.items():
         incoming = nd.get("imported_by")
@@ -2129,6 +2148,8 @@ def _compute_risk_rank(graph: dict, top_n: int = 20, traffic: dict | None = None
         if kind in ("test", "workflow", "sql-migration") or _is_nonprod_fixture_file(rel):
             continue
         in_deg = len(incoming) if incoming else 0
+        if incoming and deprioritized:
+            in_deg = sum(not f.startswith(deprioritized) for f in incoming)
         score = in_deg * 0.5
         if rel in hub_pr:
             pr = hub_pr[rel]
@@ -2149,12 +2170,12 @@ def _compute_risk_rank(graph: dict, top_n: int = 20, traffic: dict | None = None
         if rel in cycle_files:
             score += 15
         if score > 0:
-            scored.append((-score, -in_deg, rel, exposure))
+            scored.append((rel.startswith(deprioritized), -score, -in_deg, rel, exposure))
 
     top = []
     limit = max(1, min(200, top_n))
     scored.sort()
-    for neg_score, neg_deg, rel, exposure in scored[:limit]:
+    for secondary, neg_score, neg_deg, rel, exposure in scored[:limit]:
         in_deg = -neg_deg
         nt, nr, rls, sec, ui, cron, ug, sr, unclassified = exposure
         route_count = len(routes_by_file.get(rel, ()))
@@ -2190,6 +2211,7 @@ def _compute_risk_rank(graph: dict, top_n: int = 20, traffic: dict | None = None
             "route_count": route_count, "table_count": nt, "rpc_count": nr,
             "ui_callers": ui, "cron_callers": cron, "tested": tested,
             "in_cycle": rel in cycle_files, "reasons": reasons,
+            **({"deprioritized": True} if secondary else {}),
             **({"routes": heat} if heat else {}),
         })
     return {
@@ -2246,12 +2268,8 @@ def _safe_read_external_bytes(path: Path, label: str, max_bytes: int | None = No
             os.close(fd)
 
 
-# --- DEFER: _70_fleet ---
+# --- DEFER: _70_inputs ---
 import datetime
-import math
-
-_load_section("_00_source")
-_load_section("_20_json")
 
 
 def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 * 1024) -> tuple[dict | None, str | None]:
@@ -2266,6 +2284,30 @@ def _safe_read_external_json(path: Path, label: str, max_bytes: int = 16 * 1024 
         return parsed, None
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         return None, f"{label} read/parse error: {exc}"
+
+
+def _parse_iso_dt(val: str | None) -> datetime.datetime | None:
+    if not val or not isinstance(val, str):
+        return None
+    s_val = val.strip()
+    if s_val.endswith("Z"):
+        s_val = s_val[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s_val)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+# --- END DEFER ---
+# --- DEFER: _70_fleet ---
+import math
+
+_load_section("_00_source")
+_load_section("_20_json")
+_load_section("_70_inputs")
 
 
 def _load_all_hydrated_graphs(*, only_repo: str | None = None) -> dict[str, tuple[str, dict]]:
@@ -2644,21 +2686,6 @@ def _query_fleet_impact(query: str, topology_path: Path | None = None) -> dict:
         "contracts": contracts,
         "ci_downstream_repos": ci_downstream,
     }
-
-
-def _parse_iso_dt(val: str | None) -> datetime.datetime | None:
-    if not val or not isinstance(val, str):
-        return None
-    s_val = val.strip()
-    if s_val.endswith("Z"):
-        s_val = s_val[:-1] + "+00:00"
-    try:
-        dt = datetime.datetime.fromisoformat(s_val)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.timezone.utc)
-        return dt
-    except ValueError:
-        return None
 
 
 def _safe_nonneg_int(val: object, field: str) -> int:
@@ -3752,7 +3779,8 @@ def _run_subcommand(cmd: str, rest: list[str]) -> int:
     ):
         _load_section("_70_changes")
         diff_files, gerr = _git_changed_files(
-            root_res, base_ref=args.base, staged=getattr(args, "staged", False), include_worktree_status=include_status, state=state
+            root_res, base_ref=args.base, staged=getattr(args, "staged", False), include_worktree_status=include_status,
+            state=state, verified_repo=info is not None and info.top == root_res,
         )
         if gerr:
             sys.stderr.write(f"fleet-repo-map {cmd}: {gerr}\n")
