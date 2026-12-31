@@ -4,29 +4,15 @@ def _read_environment_plan(path: Path) -> dict[str, set[str]]:
     raw, _ = _safe_read_external_bytes(path, "--plan", 16 * 1024 * 1024)
     if raw is None:
         raise ValueError
-    text = raw.decode("utf-8")
-    _check_cleanroom_strings(text, "environment plan")
-    invalid = False
 
-    def pairs(items):
-        nonlocal invalid
-        obj = {}
-        for field, value in items:
-            if field in obj:
-                # Do not let a duplicate hide an escaped token.
-                _check_cleanroom_strings(obj[field], "environment plan")
-                invalid = True
-            compact = field.lower().replace("_", "").replace("-", "")
-            if compact in ("value", "values", "secretvalue", "secretvalues", "plaintext"):
-                invalid = True
-            if compact == "valuesincluded" and value is not False:
-                invalid = True
-            obj[field] = value
-        return obj
+    def names_only(field, value):
+        compact = field.lower().replace("_", "").replace("-", "")
+        if compact in ("value", "values", "secretvalue", "secretvalues", "plaintext"):
+            return False
+        return compact != "valuesincluded" or value is False
 
-    plan = json.loads(text, object_pairs_hook=pairs)
-    _check_cleanroom_strings(plan, "environment plan")
-    if invalid or not isinstance(plan, dict) or ("repos" in plan) == ("projects" in plan):
+    plan = _strict_input_json(raw, "environment plan", field_allowed=names_only)
+    if not isinstance(plan, dict) or ("repos" in plan) == ("projects" in plan):
         raise ValueError
 
     groups: dict[str, set[str]] = {}

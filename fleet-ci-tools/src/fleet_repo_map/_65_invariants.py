@@ -40,10 +40,9 @@ def _read_invariant_allowlist(root: Path | None, explicit: str | None) -> dict[t
     if raw is None:
         _invariant_input_error(error or "unreadable invariant allowlist")
     try:
-        entries = json.loads(raw.decode("utf-8"))
+        entries = _strict_input_json(raw, "invariant allowlist")
     except (UnicodeError, ValueError, RecursionError):
         _invariant_input_error("invalid invariant allowlist JSON")
-    _check_cleanroom_strings(entries, "invariant allowlist")
     if isinstance(entries, dict):
         entries = entries.get("allowlist")
     if not isinstance(entries, list):

@@ -1950,7 +1950,7 @@ def _build_pack(
     _load_section("_69_context")
     hits = []
     if context_args and root_res and not getattr(context_args, "no_fsfs", False):
-        hits = _fsfs_docs(root_res, targets + (diff_files or []))
+        hits = _fsfs_docs(root_res, targets + (diff_files or []), repo=graph.get("repo", ""))
     fleet = getattr(context_args, "fleet_data", {})
     payload: dict = {
         "ok": True,

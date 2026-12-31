@@ -115,9 +115,9 @@ class ContextTests(RepoCase):
                     mock.patch.object(maps.subprocess, "run", return_value=mock.Mock(
                         returncode=0, stdout=json.dumps({"hits": rows}).encode())) as run:
                 self.assertEqual(maps._fsfs_docs(self.root, ["export rules"]), [paths[2], paths[1], paths[0]])
-                self.assertEqual(run.call_args.kwargs["timeout"], 0.5)
+                self.assertEqual(run.call_args.kwargs["timeout"], 1.5)
                 self.assertIn("--offline", run.call_args.args[0])
-                run.side_effect = subprocess.TimeoutExpired("fsfs", 0.5)
+                run.side_effect = subprocess.TimeoutExpired("fsfs", 1.5)
                 self.assertEqual(maps._fsfs_docs(self.root, ["rules"]), [])
                 with mock.patch.dict(os.environ, {"CI": "1"}):
                     self.assertEqual(maps._fsfs_docs(self.root, ["rules"]), [])
@@ -130,6 +130,93 @@ class ContextTests(RepoCase):
             self.assertEqual(pack["fsfs_docs"], [paths[2], paths[1], paths[0]])
             self.assertNotIn("private excerpt", str(pack))
             self.assertFalse(self.cli("pack", self.path, "--no-fsfs")["fsfs_docs"])
+
+    def test_fsfs_live_envelope_repo_discovery_and_query_boundary(self):
+        path = "docs/adr/README.md"
+        self.write(path)
+        index = self.state / "fsfs-indexes/demo"
+        index.mkdir(parents=True)
+        (index / "marker").touch()
+        (self.root / ".fsfs/index").mkdir(parents=True)
+        hit = {"rank": 1, "path": path, "line": 7, "score": 0.016, "snippet": "private excerpt",
+               "lexical_rank": 1, "in_both_sources": False}
+        response = {"v": 1, "ts": "2026-12-30", "ok": True, "hits": [],
+                    "data": {"query": "export rules", "hits": [hit]}}
+        exe = self.home / "fsfs"
+        exe.write_text("""#!/bin/sh
+set -eu
+test "$FSFS_CHECK_UPDATES" = 0
+test "$FRANKENSEARCH_OFFLINE" = 1
+while [ "$1" != "--index-dir" ]; do shift; done
+test -f "$2/marker"
+test "$3" = "--"
+test "$4" = "--export rules"
+printf '%s' """ + shlex.quote(json.dumps(response)))
+        exe.chmod(0o755)
+        with mock.patch.dict(os.environ, {"CI": "", "GITHUB_ACTIONS": "", "FSFS_INDEX_DIR": "",
+                                         "PATH": str(self.home) + os.pathsep + os.environ["PATH"],
+                                         "XDG_STATE_HOME": str(self.state)}):
+            pack = json.loads(subprocess.check_output(
+                [TOOL, "pack", "--root", self.root, "--json", "--", "--export", "rules"]))
+            self.assertEqual(pack["fsfs_docs"], [path])
+            self.assertIn(path, pack["governing_docs"])
+            self.assertNotIn("private excerpt", json.dumps(pack))
+            os.environ["FSFS_INDEX_DIR"] = str(self.root / ".fsfs/index")
+            self.assertEqual(maps._fsfs_docs(self.root, ["--export", "rules"], "demo"), [])
+
+    def test_fsfs_response_compatibility_and_incomplete_output(self):
+        path = "docs/runbooks/job.md"
+        self.write(path)
+        rows = [{"path": path}]
+        with mock.patch.dict(os.environ, {"CI": "", "GITHUB_ACTIONS": "", "FSFS_INDEX_DIR": str(self.state)}), \
+                mock.patch.object(maps.shutil, "which", return_value="/usr/bin/fsfs"), \
+                mock.patch.object(maps.subprocess, "run") as run:
+            def docs():
+                return maps._fsfs_docs(self.root, ["--query"], "demo")
+
+            for response in (rows, {"hits": rows}, {"results": [{"file": path}]},
+                             {"ok": True, "data": {"results": [{"doc_path": path}]}}):
+                run.return_value = mock.Mock(returncode=0, stdout=json.dumps(response).encode())
+                self.assertEqual(docs(), [path])
+                self.assertEqual(run.call_args.args[0][-2:], ["--", "--query"])
+            run.return_value = mock.Mock(returncode=0, stdout=json.dumps({"ok": False, "data": {"hits": rows}}).encode())
+            self.assertEqual(docs(), [])
+            complete = json.dumps({"v": 1, "ok": True, "data": {"hits": rows}}).encode()
+            for raw in (None, complete[:-1], json.dumps(rows).encode()):
+                run.side_effect = subprocess.TimeoutExpired("fsfs", 1.5, output=raw)
+                self.assertEqual(docs(), [])
+            run.side_effect = subprocess.TimeoutExpired("fsfs", 1.5, output=complete)
+            self.assertEqual(docs(), [path])
+
+    def test_fsfs_index_and_response_boundaries(self):
+        index = self.state / "fsfs-indexes/demo"
+        index.mkdir(parents=True)
+        alias = self.home / "alias"
+        alias.symlink_to(self.state, target_is_directory=True)
+        with mock.patch.dict(os.environ, {"CI": "", "GITHUB_ACTIONS": "", "XDG_STATE_HOME": str(self.state),
+                                         "XDG_DATA_HOME": str(self.home), "FSFS_INDEX_DIR": ""}), \
+                mock.patch.object(maps.shutil, "which", return_value="/usr/bin/fsfs"), \
+                mock.patch.object(maps.subprocess, "run") as run:
+            for repo in (".", "..", "../demo", "nested/demo", "nested\\demo", "/demo"):
+                self.assertEqual(maps._fsfs_docs(self.root, ["rules"], repo), [])
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(alias)}):
+                self.assertEqual(maps._fsfs_docs(self.root, ["rules"], "demo"), [])
+            with mock.patch.dict(os.environ, {"FSFS_INDEX_DIR": str(alias)}):
+                self.assertEqual(maps._fsfs_docs(self.root, ["rules"], "demo"), [])
+            run.assert_not_called()
+            for token in maps.CLEANROOM_TOKENS:
+                with self.assertRaises(SystemExit) as error:
+                    maps._fsfs_docs(self.root, ["rules"], token.upper())
+                self.assertEqual(error.exception.code, 2)
+                with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.home / token)}), \
+                        self.assertRaises(SystemExit) as error:
+                    maps._fsfs_docs(self.root, ["rules"], "demo")
+                self.assertEqual(error.exception.code, 2)
+                run.return_value = mock.Mock(returncode=0, stdout=json.dumps(
+                    {"v": 1, "ok": True, "data": {"hits": [{"path": f"docs/adr/{token}.md"}]}}).encode())
+                with self.assertRaises(SystemExit) as error:
+                    maps._fsfs_docs(self.root, ["rules"], "demo")
+                self.assertEqual(error.exception.code, 2)
 
     def test_supabase_and_legacy_caller_tests(self):
         sha = "a" * 40
@@ -149,6 +236,35 @@ class ContextTests(RepoCase):
         cmd = subprocess.check_output([TOOL, "tests-for", self.path, "--cross-repo", "--cmd", "--root", self.root],
                                       text=True)
         self.assertIn("(cd ../vaultdash && hz --time 2m ", cmd)
+
+    def test_consumer_tests_use_physical_checkout_for_embedded_app(self):
+        sha = "b" * 40
+        app = "flywheel-control-ios"
+        caller = app + "/Client.swift"
+        case = app + "/Tests/ClientTests.swift"
+        checkout = "flywheel-facility"
+        remote = {"repo": checkout, "git_head": sha, "schema_version": 1, "tool_version": maps.VERSION,
+                  "incomplete": False, "nodes": {"files": {caller: {"tested_by": [case]}}}}
+        self.assertIsNotNone(maps._ci_cache_save(checkout, sha, remote))
+        edge = dict(self.edge, kind="mobile", caller_repo=app, caller_checkout=checkout, caller_file=caller)
+        fixture = {"contracts": {"mobile_contracts": [
+            edge, dict(edge, caller_tests=["tests/sync.test.ts"]),
+            dict(edge, caller_checkout="../invalid", caller_tests=["invalid.test.ts"]),
+        ]}}
+        self.graph_path.write_text(json.dumps(fixture))
+        args = ["tests-for", self.path, "--cross-repo", "--max-slot-s", "5"]
+        consumer, = self.cli(*args)["cross_repo_tests"]
+        self.assertEqual(consumer["repo"], checkout)
+        self.assertEqual(consumer["files"], [case, "tests/sync.test.ts"])
+        cmd = subprocess.check_output([TOOL, *args, "--cmd", "--root", self.root], text=True)
+        self.assertIn("(cd ../flywheel-facility && hz --time 2m ", cmd)
+        self.assertNotIn("../flywheel-control-ios", cmd)
+        # When the host checkout is the provider, the command runs in place.
+        edge.update(caller_checkout="demo", caller_tests=["tests/internal.test.ts"])
+        self.graph_path.write_text(json.dumps({"contracts": {"mobile_contracts": [edge]}}))
+        cmd = subprocess.check_output([TOOL, *args, "--cmd", "--root", self.root], text=True)
+        self.assertIn("tests/internal.test.ts", cmd)
+        self.assertNotIn("cd ../", cmd)
 
     def test_shared_exports_match_only_their_subpath(self):
         self.write("package.json", json.dumps({"name": "@kj/vault-core", "exports": {

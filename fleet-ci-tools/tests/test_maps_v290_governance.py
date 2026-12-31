@@ -82,6 +82,26 @@ class ProviderGovernance(RepoCase):
 
 
 class StaticChecks(RepoCase):
+    def test_allowlist_rejects_duplicates_and_checks_displaced_strings(self):
+        self.write("src/example.py", "pass\n")
+        self.commit()
+        path = self.write(".fleet-invariants.json", "[]")
+        for invalid in (
+            '{"allowlist":[],"allowlist":[]}',
+            r'{"allowlist":[],"\u0061llowlist":[]}',
+            '[{"rule":"route_unclassified_auth","target":"/a","target":"/b","reason":"public"}]',
+        ):
+            path.write_text(invalid)
+            result = subprocess.run([TOOL, "invariants", "--root", self.root, "--json"], capture_output=True)
+            self.assertEqual((result.returncode, result.stdout), (2, b""))
+            self.assertIn(b"invalid invariant allowlist JSON", result.stderr)
+        for hidden in (r'{"allowlist":["\u006cedgercheck"],"allowlist":[]}',
+                       r'{"allowlist":[{"reason":"\u006ccui","reason":"public"}]}',
+                       r'{"x":{"\u0066liff-kalshi-tracker":0},"x":{},"allowlist":[]}'):
+            path.write_text(hidden)
+            self.cli("invariants", rc=2)
+            self.cli("diff-impact", "--files", "src/example.py", "--allowlist", path, rc=2)
+
     def test_column_replay_literal_chains_and_diff(self):
         self.write(MIG, """CREATE TABLE items (id int, legacy text, removed text);
             ALTER TABLE items ENABLE ROW LEVEL SECURITY;

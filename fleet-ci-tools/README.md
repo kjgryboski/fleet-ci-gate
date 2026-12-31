@@ -115,9 +115,11 @@ Optional local context is read at query time, including on SQLite hits.
 
 `pack` defaults to an estimated 1,500 Markdown tokens (four characters per
 token). JSON retains the structured details. Outside CI, an existing local
-`fsfs` index can add up to three ADR or runbook paths. The offline search has
-a 500 ms timeout. Set `FSFS_INDEX_DIR` to point at the index or pass
-`--no-fsfs` to disable lookup.
+`fsfs` index can add up to three ADR or runbook paths. The offline search
+times out after 1.5 seconds. It looks in `$XDG_STATE_HOME/fsfs-indexes/<repo>`
+(by default `~/.local/state/fsfs-indexes/<repo>`) before trying local `.fsfs`
+and shared data directories. Set `FSFS_INDEX_DIR` to override discovery or
+pass `--no-fsfs` to disable lookup.
 
 `pack` and `risk-rank` read `telemetry/<repo>-snapshots.jsonl` under the state
 directory, or use `--telemetry-dir DIR`. Exact HTTP buckets use the latest
@@ -133,8 +135,9 @@ fleet-repo-map tests-for --base origin/main --cross-repo --max-slot-s 90 --cmd
 ```
 
 `--cross-repo` lists consumer test files and commands in `cross_repo_tests`.
-Printed commands assume sibling checkouts named after their repos. Review
-runner selection in the consumer checkout. `--max-slot-s` groups runnable
+Embedded apps use their parent checkout for test discovery and execution.
+Commands for other checkouts assume sibling directories. Review runner
+selection in the consumer checkout. `--max-slot-s` groups runnable
 tests into independent `hz --time 2m` commands. JSON includes `sharded_cmds`
 and per-shard estimates. `--timings PATH` overrides `test-timings/<repo>.json`,
 a mapping from test file to seconds. Unknown durations cost three seconds.
@@ -147,6 +150,7 @@ Swift tests remain listed separately for a compatible host.
 the changed files and affected surfaces. It returns 1 for unsuppressed errors.
 Without a scope it checks the whole graph. `--only` and `--exclude` select
 rules. Use `.fleet-invariants.json` for exact rule, target and reason exceptions.
+Duplicate JSON keys anywhere in the allowlist cause an input error (exit 2).
 
 * `xrepo_contract_breakage` reports edits or removals of a verified provider
   route or table. A full scan also reports contracts missing from the current

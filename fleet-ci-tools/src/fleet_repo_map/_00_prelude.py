@@ -58,6 +58,31 @@ def _check_cleanroom_strings(value: object, label: str) -> None:
             pending.extend(item)
 
 
+def _strict_input_json(raw: bytes, label: str, *, field_allowed=None):
+    """Check all decoded strings, including values hidden by duplicate keys."""
+    text = raw.decode("utf-8")
+    _check_cleanroom_strings(text, label)
+    invalid = False
+
+    def checked_object(pairs):
+        nonlocal invalid
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                _check_cleanroom_strings(obj[key], label)
+                invalid = True
+            if field_allowed is not None and not field_allowed(key, value):
+                invalid = True
+            obj[key] = value
+        return obj
+
+    data = json.loads(text, object_pairs_hook=checked_object)
+    _check_cleanroom_strings(data, label)
+    if invalid:
+        raise ValueError("duplicate or disallowed JSON field")
+    return data
+
+
 if __name__ == "__main__":
     # Resolved paths, environment and Git metadata are checked by check_cleanroom.
     _check_cleanroom_strings(sys.argv[1:], "argument")

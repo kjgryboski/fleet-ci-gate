@@ -96,49 +96,93 @@ def _route_heat(route: dict, traffic: dict | None) -> dict:
                                {"prod_hits": None, "prod_window_days": None, "traffic_band": "unobserved"})
 
 
-def _fsfs_docs(root: Path, targets: list[str]) -> list[str]:
+def _fsfs_hits(exe: str, root: Path, index: Path, query: str) -> list:
+    # Disable the CLI's independent update check as well as network search.
+    env = dict(os.environ, FSFS_CHECK_UPDATES="0", FRANKENSEARCH_CHECK_UPDATES="0", FRANKENSEARCH_OFFLINE="1")
+    timed_out = False
+    try:
+        result = subprocess.run(
+            [exe, "search", "--format", "json", "--limit", "15", "--fast-only", "--no-daemon",
+             "--offline", "--index-dir", str(index.absolute()), "--", query],
+            cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=1.5, check=False,
+        )
+        if result.returncode:
+            return []
+        raw = result.stdout
+    except subprocess.TimeoutExpired as exc:
+        # Some builds finish writing JSON before stalling during shutdown.
+        # Only a complete, explicitly successful envelope is usable here.
+        timed_out = True
+        raw = exc.stdout
+    except OSError:
+        return []
+    if not raw or len(raw) > 1024 * 1024:
+        return []
+    try:
+        rows = _strict_input_json(raw, "fsfs results")
+    except (ValueError, RecursionError):
+        return []
+    if timed_out and not (isinstance(rows, dict) and rows.get("ok") is True and isinstance(rows.get("data"), dict)):
+        return []
+    if isinstance(rows, dict):
+        if rows.get("ok", True) is not True:
+            return []
+        data = rows.get("data")
+        if isinstance(data, dict) and ("hits" in data or "results" in data):
+            rows = data
+        rows = rows.get("hits", rows.get("results"))
+    return rows if isinstance(rows, list) else []
+
+
+def _fsfs_docs(root: Path, targets: list[str], repo: str = "") -> list[str]:
     """Use only repository-local documentation paths. Never publish snippets or run an indexer."""
+    _check_cleanroom_strings(repo, "fsfs repository")
+    if not isinstance(repo, str) or repo in (".", "..") or (repo and not _safe_repo_token(repo)):
+        return []
     if not targets or os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        return []
+    words = re.findall(r"[\w-]+", " ".join(targets[:8]))
+    if not words:
         return []
     exe = shutil.which("fsfs")
     if not exe:
         return []
     _check_path_cleanroom(exe, "fsfs")
     configured = os.environ.get("FSFS_INDEX_DIR")
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-    candidates = ([Path(configured)] if configured else
-                  [root / ".fsfs/index", root / ".fsfs", data / "frankensearch/index", data / "fsfs/index"])
+    candidates = [state / "fsfs-indexes" / repo] if repo else []
+    candidates.extend([root / ".fsfs/index", root / ".fsfs", data / "frankensearch/index", data / "fsfs/index"])
+    if configured:
+        candidates = [Path(configured)]
     for index in candidates:
-        _check_path_cleanroom(str(index), "fsfs index")
-        if index.is_dir() and not index.is_symlink():
-            break
+        fd = _open_dir_fd_no_symlink(index)
+        if fd is None:
+            continue
+        current = None
+        try:
+            rows = _fsfs_hits(exe, root, index, " ".join(words)[:300])
+            # fsfs opens the index by name. Discard hits if any component
+            # became a symlink or the directory changed during the lookup.
+            current = _open_dir_fd_no_symlink(index)
+            if current is None or not os.path.sameopenfile(fd, current):
+                return []
+        finally:
+            os.close(fd)
+            if current is not None:
+                os.close(current)
+        break
     else:
         return []
-    words = re.findall(r"[\w-]+", " ".join(targets[:8]))
-    if not words:
-        return []
-    try:
-        result = subprocess.run(
-            [exe, "search", " ".join(words)[:300], "--format", "json", "--limit", "15", "--fast-only",
-             "--no-daemon", "--offline", "--index-dir", str(index.absolute())],
-            cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=0.5, check=False,
-        )
-        if result.returncode or len(result.stdout) > 1024 * 1024:
-            return []
-        rows = json.loads(result.stdout)
-    except (OSError, subprocess.TimeoutExpired, ValueError, RecursionError):
-        return []
-    _check_cleanroom_strings(rows, "fsfs results")
-    if isinstance(rows, dict):
-        rows = rows.get("hits", rows.get("results"))
     docs = []
-    for hit in rows if isinstance(rows, list) else []:
+    for hit in rows:
         if not isinstance(hit, dict):
             continue
         meta = hit.get("metadata")
-        raw = hit.get("path") or hit.get("file_path") or (meta.get("path") if isinstance(meta, dict) else None) or hit.get("doc_id")
-        if not isinstance(raw, str):
+        raw = (hit.get("path") or hit.get("file") or hit.get("doc_path") or hit.get("file_path")
+               or (meta.get("path") if isinstance(meta, dict) else None) or hit.get("doc_id"))
+        if not isinstance(raw, str) or "\x00" in raw:
             continue
         path = Path(raw.removeprefix("file://"))
         if path.is_absolute():
@@ -173,7 +217,11 @@ def _consumer_tests(graph: dict, fleet: dict, paths, routes, tables) -> list[dic
     for direction, edge in _context_edges(graph, fleet, paths, routes, tables):
         if direction != "xrepo_callers":
             continue
-        repo = edge["caller_repo"]
+        # A logical app can share the provider's checkout. Group by the
+        # checkout so hydration, timings and commands all use the same repo.
+        repo = edge.get("caller_checkout") or edge["caller_repo"]
+        if not isinstance(repo, str) or repo in (".", "..") or not _safe_repo_token(repo):
+            continue
         tests = edge.get("caller_tests", edge.get("tested_by"))
         if isinstance(tests, list) and tests:
             consumers[repo].update(t for t in tests if _contract_file(t))
@@ -236,9 +284,10 @@ def _shard_tests(result: dict, root: Path | None, max_seconds: int, timings: str
 def _test_commands(result: dict):
     import shlex
     for entry in (result, *result.get("cross_repo_tests", [])):
+        checkout = entry["repo"]
         for command in entry.get("sharded_cmds", [entry.get("hz_command")]):
             if command:
-                if entry["repo"] != result["repo"]:
-                    command = f"(cd {shlex.quote('../' + entry['repo'])} && {command})"
+                if checkout != result["repo"]:
+                    command = f"(cd {shlex.quote('../' + checkout)} && {command})"
                 yield command
 # --- END DEFER ---
