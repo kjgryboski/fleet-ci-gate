@@ -3383,6 +3383,7 @@ def _extract_code_graph(
                     tgt = swift_sym_to_file.get(m.group(1))
                     if tgt and tgt != rel:
                         edges[rel].add(tgt)
+                        type_edges[rel].add(tgt)
             refs = _swift_route_literals(clean_s)
             if eligible:
                 local = {**constants, **_swift_constants(clean_s)}
@@ -3417,9 +3418,9 @@ def _extract_code_graph(
     )
     external_calls.extend(table_calls)
 
-    # Ensure Python/Rust/Swift edges are counted in runtime_edges too
+    # Ensure Python/Rust edges are counted in runtime_edges too (Swift shares a flat target namespace without file init order)
     for f, tgts in edges.items():
-        if lang_map.get(f) in ("python", "rust", "swift"):
+        if lang_map.get(f) in ("python", "rust"):
             runtime_edges[f].update(tgts)
 
     ranking = _compute_hubs_and_cycles(lang_map, edges, type_edges, exports_map,

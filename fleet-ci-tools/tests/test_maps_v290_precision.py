@@ -406,3 +406,176 @@ class AuthPrecision(RepoCase):
         self.assertEqual(auth_r["method_auth"]["DELETE"]["auth_class"], "public-explicit")
         self.assertEqual(auth_r["unguarded_methods"], [])
         self.assertEqual(rows["/api/review/reassigned"]["auth_class"], "public-or-unclassified")
+    def test_v292_runnable_test_filter_excludes_fixtures_and_expands_to_specs(self):
+        self.write("package.json", '{"name":"demo","scripts":{"test":"vitest run"}}')
+        self.write("src/app/api/health/route.ts", "export async function GET() { return Response.json({ ok: true }); }\n")
+        self.write(
+            "src/app/api/__tests__/rls/rights-matrix-access-fixture.ts",
+            'import { GET } from "../../health/route";\nexport const runHealth = () => GET();\n',
+        )
+        self.write(
+            "src/app/api/__tests__/rls/rights-matrix-access.test.ts",
+            'import { runHealth } from "./rights-matrix-access-fixture";\nimport { it } from "vitest";\nit("works", () => { runHealth(); });\n',
+        )
+        self.write(
+            "e2e/helpers/smoke-helper.ts",
+            'import { GET } from "../../src/app/api/health/route";\nexport const probe = GET;\n',
+        )
+        self.write(
+            "e2e/health.spec.ts",
+            'import { probe } from "./helpers/smoke-helper";\nexport const run = probe;\n',
+        )
+        self.write(
+            "src/test/health-auth.test.ts",
+            'import { GET } from "../app/api/health/route";\nimport { it } from "vitest";\nit("ok", () => GET());\n',
+        )
+        self.write("src/openapi/spec.ts", 'import { runHealth } from "../app/api/__tests__/rls/rights-matrix-access-fixture";\nexport const doc = runHealth;\n')
+        self.write(
+            "config/static-rule-fixtures/test/bad.ts",
+            'import { GET } from "../../../src/app/api/health/route";\nexport const bad = GET;\n',
+        )
+        self.write("packages/core/benchmarks/health.test.ts", 'import { GET } from "../../../src/app/api/health/route";\nexport const b = GET;\n')
+        self.write("scripts/__tests__/boundary.test.mjs", 'import { it } from "vitest";\nimport { GET } from "../../src/app/api/health/route";\nit("ok", () => GET());\n')
+        self.write("scripts/__tests__/node-check.test.mjs", 'import test from "node:test";\nimport { GET } from "../../src/app/api/health/route";\ntest("ok", () => GET());\n')
+        self.seed()
+
+        for cmd_name, out in (
+            ("tests-for", self.cli("tests-for", "src/app/api/health/route.ts", "--no-cache")),
+            ("pack", self.cli("pack", "src/app/api/health/route.ts", "--no-cache")),
+            ("pack-mixed", self.cli("pack", "src/app/api/health/route.ts", "--files", "src/app/api/health/route.ts", "--no-cache")),
+            ("diff-impact", self.cli("diff-impact", "--files", "src/app/api/health/route.ts", "--no-cache")),
+        ):
+            tests = out["affected_tests"]
+            cmd_key = "hz_test_command" if cmd_name == "diff-impact" else "hz_command"
+            hz_cmd = out[cmd_key]
+            for good in (
+                "src/app/api/__tests__/rls/rights-matrix-access.test.ts",
+                "e2e/health.spec.ts",
+                "src/test/health-auth.test.ts",
+                "scripts/__tests__/boundary.test.mjs",
+                "scripts/__tests__/node-check.test.mjs",
+            ):
+                self.assertIn(good, tests, f"{cmd_name} missing {good}")
+            for bad in (
+                "src/app/api/__tests__/rls/rights-matrix-access-fixture.ts",
+                "e2e/helpers/smoke-helper.ts",
+                "src/openapi/spec.ts",
+                "config/static-rule-fixtures/test/bad.ts",
+                "packages/core/benchmarks/health.test.ts",
+            ):
+                self.assertNotIn(bad, tests, f"{cmd_name} leaked {bad}")
+                self.assertNotIn(bad, hz_cmd or "", f"{cmd_name} {cmd_key} leaked {bad}")
+            self.assertEqual(out["affected_test_count"], len(tests), cmd_name)
+            self.assertIn("npx vitest run", hz_cmd, cmd_name)
+            self.assertIn("node --test scripts/__tests__/node-check.test.mjs", hz_cmd, cmd_name)
+
+        # Verify default Markdown output of pack (both target-only and mixed) excludes fixtures & matches count
+        for extra in ([], ["--files", "src/app/api/health/route.ts"]):
+            md = subprocess.check_output(
+                [TOOL, "pack", "src/app/api/health/route.ts", *extra, "--no-cache", "--root", str(self.root)],
+                text=True,
+            )
+            self.assertIn("## Affected Tests (5)", md)
+            self.assertIn("rights-matrix-access.test.ts", md)
+            self.assertNotIn("rights-matrix-access-fixture.ts", md)
+            self.assertNotIn("smoke-helper.ts", md)
+
+        # Verify predicate precision across Python, TS, Rust, and multi-dot real-local files
+        self.assertTrue(maps._is_runnable_test_file("tests/test_helpers.py"))
+        self.assertTrue(maps._is_runnable_test_file("tests/test_fixtures.py"))
+        self.assertTrue(maps._is_runnable_test_file("src/test/auth.test.ts"))
+        self.assertTrue(maps._is_runnable_test_file("src/tests/billing.test.ts"))
+        self.assertTrue(maps._is_runnable_test_file("e2e/test.ts"))
+        self.assertFalse(maps._is_runnable_test_file("src/openapi/spec.ts"))
+        self.assertFalse(maps._is_runnable_test_file("e2e/foo.real-local.spec.ts"))
+        self.assertFalse(maps._is_runnable_test_file("tests/common.rs"))
+        self.assertFalse(maps._is_runnable_test_file("tests/helpers.py"))
+        self.assertFalse(maps._is_runnable_test_file("packages/core/benchmarks/a.test.ts"))
+
+        # Editing the fixture itself still maps to the real spec, not the fixture
+        tf_fix = self.cli("tests-for", "src/app/api/__tests__/rls/rights-matrix-access-fixture.ts", "--no-cache")
+        self.assertEqual(tf_fix["affected_tests"], ["src/app/api/__tests__/rls/rights-matrix-access.test.ts"])
+
+    def test_v292_inline_rust_tests_and_legacy_consumer_expansion(self):
+        # 1. Extractor-confirmed inline Rust #[cfg(test)] route test must survive tests-for, pack, diff-impact, and cargo test
+        self.write("Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\n')
+        self.write("src/app/api/health/route.ts", "export async function GET() { return Response.json({ ok: true }); }\n")
+        self.write(
+            "src/lib.rs",
+            'pub fn ping() -> bool { true }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_health() { let _ = "/api/health"; }\n}\n',
+        )
+        self.seed()
+        tf = self.cli("tests-for", "src/app/api/health/route.ts", "--no-cache")
+        self.assertEqual(tf["affected_tests"], ["src/lib.rs"])
+        self.assertIn("cargo test", tf["hz_command"])
+        pk = self.cli("pack", "src/app/api/health/route.ts", "--no-cache")
+        self.assertEqual(pk["affected_tests"], ["src/lib.rs"])
+        self.assertIn("cargo test", pk["hz_command"])
+        di = self.cli("diff-impact", "--files", "src/app/api/health/route.ts", "--no-cache")
+        self.assertEqual(di["untested_changed_files"], [])
+        self.assertIn("cargo test", di["hz_test_command"])
+
+        # 2. Legacy fleet-graph.json with helper-only caller_tests must expand through consumer CI graph (standalone DEFER safe)
+        consumer_graph = {
+            "schema_version": 1, "tool_version": maps.VERSION, "repo": "vaultdash",
+            "git_head": "b" * 40, "incomplete": False, "stacks": ["nextjs"],
+            "stats": {"indexed_code_files": 3, "cycles": 0},
+            "nodes": {
+                "files": {
+                    "src/lib/sync.ts": {"tested_by": ["src/test/sync-fixture.ts"], "imported_by": []},
+                    "src/test/sync-fixture.ts": {"tested_by": ["src/test/sync.test.ts"], "imported_by": []},
+                    "src/test/sync.test.ts": {"tested_by": [], "imported_by": []},
+                },
+                "routes": [], "sql_tables": {}, "sql_rpcs": {},
+            },
+        }
+        self.assertIsNotNone(maps._ci_cache_save("vaultdash", "b" * 40, consumer_graph))
+        maps._load_section("_69_context")
+        legacy_fleet = {
+            "contracts": {
+                "http_contracts": [{
+                    "verified": True,
+                    "caller_repo": "vaultdash", "caller_file": "src/lib/sync.ts",
+                    "receiver_repo": "propvault", "receiver_file": "src/app/api/export/rules/route.ts",
+                    "route": "/api/export/rules", "kind": "http",
+                    "caller_tests": ["src/test/sync-fixture.ts"],
+                }],
+            },
+        }
+        prov_graph = {"repo": "propvault"}
+        rows = maps._consumer_tests(
+            prov_graph, legacy_fleet, {"src/app/api/export/rules/route.ts"},
+            [{"route": "/api/export/rules", "file": "src/app/api/export/rules/route.ts"}], {},
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["files"], ["src/test/sync.test.ts"])
+        self.assertIn("npx vitest run src/test/sync.test.ts", rows[0]["hz_command"])
+
+    def test_v292_swift_same_module_refs_and_legacy_cache_invalidation(self):
+        self.write("App/ViewA.swift", "import SwiftUI\nstruct ViewA { let b: ViewB? = nil }\n")
+        self.write("App/ViewB.swift", "import SwiftUI\nstruct ViewB { let a: ViewA? = nil }\n")
+        self.seed()
+        g = self.cli("graph", "--no-cache")
+        self.assertIn("App/ViewB.swift", g["nodes"]["files"]["App/ViewA.swift"]["imports"])
+        self.assertIn("App/ViewA.swift", g["nodes"]["files"]["App/ViewB.swift"]["imports"])
+        self.assertEqual(g["cycles"], [])
+        self.assertEqual(g["stats"]["cycles"], 0)
+        self.assertEqual(len(g["type_cycles"]), 1)
+
+        # Overwrite real CI cache entry with a legacy pre-V2.9.2 Swift artifact (imports without type_imports)
+        legacy = json.loads(json.dumps(g))
+        for fn in ("App/ViewA.swift", "App/ViewB.swift"):
+            legacy["nodes"]["files"][fn].pop("type_imports", None)
+        legacy["cycles"] = [["App/ViewA.swift", "App/ViewB.swift"]]
+        legacy["stats"]["cycles"] = 1
+        head = g["git_head"]
+        self.assertIsNotNone(maps._ci_cache_save(g["repo"], head, legacy))
+        # Fleet inventory must also normalize legacy Swift-only cycles to 0
+        maps._load_section("_70_fleet")
+        fg, _ = maps._build_fleet_graph(hydrated_graphs={g["repo"]: (head[:12], legacy)})
+        self.assertEqual(fg["repos"][g["repo"]]["cycles"], 0)
+        # Hydrated local path must reject the legacy Swift artifact and rebuild cleanly (not hydrated_from_ci)
+        rebuilt = self.cli("graph", "--live")
+        self.assertFalse(rebuilt.get("hydrated_from_ci"))
+        self.assertEqual(rebuilt["cycles"], [])
+        self.assertEqual(rebuilt["stats"]["cycles"], 0)

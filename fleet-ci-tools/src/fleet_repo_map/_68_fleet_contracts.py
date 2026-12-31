@@ -1,5 +1,6 @@
 # --- DEFER: _68_contracts ---
 _load_section("_30_external")
+_load_section("_00_source")
 
 _VERIFIED_SECTIONS = ("http_contracts", "mobile_contracts", "xrepo_supabase")
 _WEBHOOK_PROVIDER = re.compile(r"(?:^|[/-])(stripe|clerk|resend|twilio|github|sentry|plaid|usdc|stream)(?=[/-]|$)", re.I)
@@ -83,9 +84,12 @@ def _stitch_service_calls(loaded: dict) -> dict:
                     "caller_file": call["file"], "kind": kind, "receiver_repo": target}
             if embedded:
                 edge.update(caller_checkout=repo, intra_monorepo=True)
-            tests = graph["nodes"].get("files", {}).get(call["file"], {}).get("tested_by", [])
+            files_nodes = graph["nodes"].get("files", {})
+            tests = files_nodes.get(call["file"], {}).get("tested_by", [])
             if tests:
-                edge["caller_tests"] = sorted({test for test in tests if _contract_file(test)})
+                expanded = [test for test in _expand_runnable_tests(set(tests), files_nodes) if _contract_file(test)]
+                if expanded:
+                    edge["caller_tests"] = expanded
             service = FLEET_SERVICE_REGISTRY.get(target)
             reason = ""
             if service is None:

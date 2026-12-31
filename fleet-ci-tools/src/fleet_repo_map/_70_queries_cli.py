@@ -1014,7 +1014,7 @@ def _query_diff_impact(
             if len(hops) > 1:
                 rec["via_rpcs"] = hops
 
-    tests_sorted = sorted(tests_set)
+    tests_sorted = _expand_runnable_tests(tests_set, graph["nodes"]["files"])
     untested_changed = sorted(
         cf
         for cf in norm_changed
@@ -1022,7 +1022,7 @@ def _query_diff_impact(
         and not _is_test_file(cf)
         and not _is_nonprod_fixture_file(cf)
         and files_map[cf].get("kind") not in ("doc", "config", "workflow", "sql-migration")
-        and not (files_map[cf].get("tested_by") or [])
+        and not _expand_runnable_tests(set(files_map[cf].get("tested_by") or ()), files_map)
     )
     touched_cycles = [
         c for c in (graph.get("cycles") or []) if any(f in changed_set for f in c)
@@ -1583,6 +1583,8 @@ def _group_tests_by_runner(
         path = Path(t)
         if path.is_absolute() or ".." in path.parts:
             _refuse("invalid repo-relative test path")
+        if not _is_runnable_test_file(t):
+            continue
         cwd = Path(".")
         if t.endswith("_test.go"):
             cwd, _ = _nearest_manifest(path, "go.mod")
@@ -1698,7 +1700,7 @@ def _query_tests_for(
         routes.extend(br.get("api_routes") or [])
         tables.update(sl.get("tables") or {})
         tables.update(br.get("tables") or {})
-    tests_sorted = sorted(tests_set)
+    tests_sorted = _expand_runnable_tests(tests_set, graph["nodes"]["files"])
     by_runner, hz_cmd = _group_tests_by_runner(tests_sorted, graph.get("stacks") or [], root_res)
     return {
         "ok": True,
@@ -1945,8 +1947,9 @@ def _build_pack(
     protected_labels = _classify_protected_labels(
         sorted(all_paths), all_routes, all_tables, all_rpcs, sorted(all_risk_flags)
     )
-    by_runner, hz_cmd = _group_tests_by_runner(sorted(all_tests), graph.get("stacks") or [], root_res)
-    total_tests_cnt = len(all_tests)
+    pack_tests = _expand_runnable_tests(all_tests, graph["nodes"]["files"])
+    by_runner, hz_cmd = _group_tests_by_runner(pack_tests, graph.get("stacks") or [], root_res)
+    total_tests_cnt = len(pack_tests)
     _load_section("_69_context")
     hits = []
     if context_args and root_res and not getattr(context_args, "no_fsfs", False):
@@ -1969,7 +1972,7 @@ def _build_pack(
         "governing_docs": (hits + sorted(all_docs.difference(hits)))[:20],
         "fsfs_docs": hits,
         "affected_test_count": total_tests_cnt,
-        "affected_tests": sorted(all_tests)[:40],
+        "affected_tests": pack_tests[:40],
         "by_runner": by_runner,
         "hz_command": hz_cmd,
         **({"diff_impact": di_out} if di_out is not None else {}),
@@ -2029,9 +2032,9 @@ def _build_pack(
             lines.append("- **Callees (1-hop):** " + ", ".join(f"`{x}`" for x in sl["callees_1hop"][:10]))
         if sl.get("cycles"):
             lines.append("- **Cycles:** " + "; ".join(" -> ".join(c[:5]) for c in sl["cycles"][:3]))
-    if all_tests:
-        lines.append(f"\n## Affected Tests ({len(all_tests)})")
-        lines.append(", ".join(f"`{x}`" for x in sorted(all_tests)[:20]))
+    if pack_tests:
+        lines.append(f"\n## Affected Tests ({len(pack_tests)})")
+        lines.append(", ".join(f"`{x}`" for x in pack_tests[:20]))
 
     md = _markdown_text("\n".join(lines) + "\n")
     char_budget = max(800, budget_tokens * 4)
@@ -2420,7 +2423,22 @@ def _build_fleet_graph(
             "skipped_large_files": st.get("skipped_large_files", 0),
             "sql_tables": st.get("sql_tables", 0),
             "sql_rpcs": st.get("sql_rpcs", 0),
-            "cycles": st.get("cycles", 0),
+            "cycles": (
+                0 if (
+                    isinstance(g.get("nodes", {}).get("files"), dict)
+                    and any(isinstance(nd, dict) and nd.get("lang") == "swift" for nd in g["nodes"]["files"].values())
+                    and all(
+                        not isinstance(nd, dict) or not nd.get("lang") or nd.get("lang") == "swift"
+                        for nd in g["nodes"]["files"].values()
+                    )
+                ) else max(
+                    0,
+                    int(st.get("cycles", 0)) - sum(
+                        1 for c in (g.get("cycles") or [])
+                        if isinstance(c, list) and c and all(isinstance(x, str) and x.endswith(".swift") for x in c)
+                    ),
+                )
+            ),
             "top_hubs": [h["file"] for h in g.get("hubs", [])[:5]],
         }
         files_map = g.get("nodes", {}).get("files", {})
@@ -2438,7 +2456,7 @@ def _build_fleet_graph(
                         "file": frel,
                         "spec": epkg,
                         "specs": [epkg],
-                        "tested_by": nd.get("tested_by", []),
+                        "tested_by": _expand_runnable_tests(set(nd.get("tested_by", [])), files_map),
                         "imported_by_count": len(nd.get("imported_by", [])),
                     }
                     seen_pkg_file[k_pf] = rec_pf

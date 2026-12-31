@@ -7,7 +7,7 @@ except ImportError:  # Python builds without _sqlite3 can still run every comman
     sqlite3 = None
 
 
-SQLITE_IDX_SCHEMA_VERSION = 3
+SQLITE_IDX_SCHEMA_VERSION = 4
 SQLITE_CACHE_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_FILES", 4, 1)
 SQLITE_CACHE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_MB", 60, 1) * 1024 * 1024
 SQLITE_CACHE_TTL_S = 14 * 86400

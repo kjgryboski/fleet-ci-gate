@@ -503,6 +503,7 @@ def _compute_live_fingerprint(
     h = hashlib.sha256()
     env_cfg = os.environ.get('FLEET_CI_TOOLS_NODE_MODULES', '')
     h.update(os.fsencode(f"v{VERSION}|c{LIVE_CACHE_VERSION}|g{GRAPH_SCHEMA_VERSION}|{kind}|{mode}|{target_rel}|{root_res}|{env_cfg}\n"))
+    h.update(b"swift_type_edges_v292\n")
     h.update(
         f"caps:{TS_MAX_FILES}:{GO_MAX_FILES}:{PY_MAX_FILES}:{RS_MAX_FILES}:{SWIFT_MAX_FILES}:"
         f"{TSCONFIG_MAX_FILES}:{WORKSPACE_PKG_MAX_FILES}:{GO_MOD_MAX_FILES}:"
@@ -1401,6 +1402,11 @@ def _try_hydrated_graph(root_res: Path, fp: str | None, state: _GitState | None 
         return None
     if stats.get("ts_parser") == "none" and any(
             row.get("lang") in ("js", "ts") for row in graph["nodes"]["files"].values() if isinstance(row, dict)):
+        return None
+    if any(
+            isinstance(row, dict) and row.get("lang") == "swift"
+            and set(row.get("imports") or ()) - set(row.get("type_imports") or ())
+            for row in graph["nodes"]["files"].values()):
         return None
     dirty_rows: set[str] = set()
     if sha != state.head_sha or state.changes:

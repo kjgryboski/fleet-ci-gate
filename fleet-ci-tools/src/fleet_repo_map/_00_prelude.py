@@ -525,6 +525,82 @@ def _is_nonprod_fixture_file(rel: str) -> bool:
     return bool(re.search(r"(?:^|/)[^/]+[-_.]fixture\.[a-z0-9]+$", low))
 
 
+_NON_RUNNABLE_TEST_DIR_SEGS = frozenset({
+    "__mocks__", "mocks", "fixtures", "__fixtures__", "helpers", "support", "configs",
+    "benchmarks", "evals", "static-rule-fixtures", "e2e-fixtures", "test-fixtures", "real-local",
+})
+_NON_RUNNABLE_TEST_BASENAME_RE = re.compile(
+    r"(?:\.(?:bench|setup|teardown|config|real-local)\.[a-z0-9]+$|[-_.](?:mock|mocks|stub|stubs|helper|helpers|fixture|fixtures)\.[a-z0-9]+$)",
+    re.I,
+)
+_JS_DOTTED_TEST_RE = re.compile(r"\.(?:test|spec|e2e|canary)\.[cm]?[jt]sx?$", re.I)
+_JS_BARE_TEST_RE = re.compile(r"^(?:test|spec|e2e|canary)\.[cm]?[jt]sx?$", re.I)
+_PY_RUNNABLE_TEST_RE = re.compile(r"^(?:test_[^/]+|[^/]+_test)\.py$", re.I)
+_SWIFT_RUNNABLE_TEST_RE = re.compile(r"^[A-Za-z0-9_]+Tests?\.swift$")
+_RUST_NON_RUNNABLE_BASENAMES = frozenset({"common.rs", "helpers.rs", "support.rs", "fixtures.rs", "mod.rs"})
+
+
+def _is_runnable_test_file(rel: str) -> bool:
+    """Return True only for executable test specs safe to hand to vitest/node/go/unittest/playwright/cargo."""
+    norm = rel.replace("\\", "/").lstrip("./")
+    low = norm.lower()
+    if not low or _test_harness(low):
+        return False
+    if low.endswith((".d.ts", ".d.mts", ".d.cts")):
+        return False
+    parts = low.split("/")
+    if any(seg in _NON_RUNNABLE_TEST_DIR_SEGS for seg in parts[:-1]):
+        return False
+    if (len(parts) >= 3 and parts[0] == "e2e" and parts[1] == "lib") or "/e2e/lib/" in low:
+        return False
+    base = parts[-1]
+    if ".real-local." in base:
+        return False
+    if low.endswith(".py"):
+        # Python test_* suites legitimately test helpers/fixtures/mocks (e.g. test_helpers.py)
+        return bool(_PY_RUNNABLE_TEST_RE.match(base))
+    if _NON_RUNNABLE_TEST_BASENAME_RE.search(base):
+        return False
+    if low.endswith("_test.go"):
+        return True
+    if low.endswith(".rs"):
+        # Preserve extractor-confirmed inline Rust #[cfg(test)] modules while excluding Rust helpers/fixtures
+        return "common" not in parts[:-1] and base not in _RUST_NON_RUNNABLE_BASENAMES
+    if low.endswith(".swift"):
+        return bool(_SWIFT_RUNNABLE_TEST_RE.match(norm.rsplit("/", 1)[-1]))
+    if low.endswith((".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")):
+        if _JS_DOTTED_TEST_RE.search(base):
+            return True
+        return bool(_JS_BARE_TEST_RE.match(base) and _is_test_file(norm))
+    return False
+
+
+def _expand_runnable_tests(tests_set: set[str], files_map: dict) -> list[str]:
+    """Expand non-runnable test fixtures/helpers up to 2 hops into runnable test specs."""
+    out = set(tests_set)
+    frontier = [t for t in out if not _is_runnable_test_file(t)]
+    seen = set(frontier)
+    for _ in range(2):
+        if not frontier:
+            break
+        nxt: list[str] = []
+        for hf in frontier:
+            hnd = files_map.get(hf, {}) or {}
+            for caller in (hnd.get("tested_by") or ()):
+                if _is_runnable_test_file(caller):
+                    out.add(caller)
+                elif (_is_test_file(caller) or _is_nonprod_fixture_file(caller)) and caller not in seen:
+                    seen.add(caller)
+                    nxt.append(caller)
+            for caller in (hnd.get("imported_by") or ()):
+                if _is_runnable_test_file(caller) and (not caller.lower().endswith(".rs") or _is_test_file(caller)):
+                    out.add(caller)
+                elif (_is_test_file(caller) or _is_nonprod_fixture_file(caller)) and caller not in seen:
+                    seen.add(caller)
+                    nxt.append(caller)
+        frontier = nxt
+    return sorted(t for t in out if _is_runnable_test_file(t))
+
 def _classify_file_kind(rel: str) -> str:
     if _is_test_file(rel):
         return "test"

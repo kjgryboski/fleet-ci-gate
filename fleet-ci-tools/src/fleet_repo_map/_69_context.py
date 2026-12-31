@@ -224,23 +224,39 @@ def _consumer_tests(graph: dict, fleet: dict, paths, routes, tables) -> list[dic
             continue
         tests = edge.get("caller_tests", edge.get("tested_by"))
         if isinstance(tests, list) and tests:
-            consumers[repo].update(t for t in tests if _contract_file(t))
+            valid = [t for t in tests if _contract_file(t)]
+            has_helper = False
+            for t in valid:
+                if _is_runnable_test_file(t):
+                    consumers[repo].add(t)
+                else:
+                    has_helper = True
+                    missing[repo].add(("test", t))
+            if has_helper or not valid:
+                missing[repo].add(("file", edge["caller_file"]))
         else:
-            missing[repo].add(edge["caller_file"])
+            missing[repo].add(("file", edge["caller_file"]))
     if missing:
         _load_section("_70_fleet")
-    for repo, files in sorted(missing.items()):
+    for repo, entries in sorted(missing.items()):
         record = _load_all_hydrated_graphs(only_repo=repo).get(repo)
         if record:
             nodes = record[1]["nodes"]["files"]
-            for path in files:
-                consumers[repo].update(t for t in nodes.get(path, {}).get("tested_by", []) if _contract_file(t))
+            raw_tests: set[str] = set()
+            for kind_m, path in entries:
+                if kind_m == "test":
+                    raw_tests.add(path)
+                else:
+                    raw_tests.update(nodes.get(path, {}).get("tested_by", []))
+            consumers[repo].update(t for t in _expand_runnable_tests(raw_tests, nodes) if _contract_file(t))
     result = []
     for repo, tests in sorted(consumers.items()):
-        if not tests:
+        runnable = sorted(t for t in tests if _is_runnable_test_file(t))
+        if not runnable:
             continue
-        groups, command = _group_tests_by_runner(sorted(tests), [], uncapped=True)
-        result.append({"repo": repo, "files": sorted(tests), "by_runner": groups, "hz_command": command})
+        _load_section("_70_reports")
+        groups, command = _group_tests_by_runner(runnable, [], uncapped=True)
+        result.append({"repo": repo, "files": runnable, "by_runner": groups, "hz_command": command})
     return result
 
 
@@ -259,6 +275,7 @@ def _shard_tests(result: dict, root: Path | None, max_seconds: int, timings: str
             value = value.get("duration_s", value.get("seconds"))
         return value if type(value) in (float, int) and 0 < value <= 86400 else 3
 
+    _load_section("_70_reports")
     units = collections.defaultdict(list)
     _group_tests_by_runner(result.get("affected_tests", result.get("files", [])), [], root, units=units)
     weighted = [(sum(estimate(t) for t in tests), tests) for tests in units.values()]
