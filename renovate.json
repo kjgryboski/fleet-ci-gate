@@ -2,5 +2,27 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended"
+  ],
+  "packageRules": [
+    {
+      "matchFileNames": [
+        "fleet-ci-tools/package.json"
+      ],
+      "matchPackageNames": [
+        "typescript"
+      ],
+      "allowedVersions": "<7.0.0",
+      "description": "route-auth-map requires TypeScript 5.x JS createSourceFile API; TS 7 drops the root JS compiler API."
+    },
+    {
+      "matchFileNames": [
+        "fleet-ci-tools/package.json"
+      ],
+      "matchPackageNames": [
+        "pnpm"
+      ],
+      "automerge": false,
+      "description": "pnpm bumps must also update Dockerfile and ci.yml corepack prepare pins."
+    }
   ]
 }

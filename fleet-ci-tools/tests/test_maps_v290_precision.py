@@ -282,3 +282,127 @@ class AuthPrecision(RepoCase):
         self.assertTrue(mobile["verified"] and mobile["intra_monorepo"])
         self.assertEqual((mobile["caller_repo"], mobile["receiver_repo"], mobile["caller_file"]),
                          ("flywheel-control-ios", "flywheel-facility", swift))
+
+    def test_v291_unified_total_cache_cap_and_live_companion_pinning(self):
+        import time as _time
+        from pathlib import Path as _Path
+        cache_dir = _Path(self.home) / "v291-cap-cache"
+        cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(cache_dir, 0o700)
+        f_old_sql = cache_dir / "graph-idx-live-000000000000000000000001.sqlite"
+        f_mid_json = cache_dir / "graph-000000000000000000000002.json.gz"
+        f_new_sql = cache_dir / "graph-idx-live-000000000000000000000003.sqlite"
+        f_wal = cache_dir / "graph-idx-live-000000000000000000000003.sqlite-wal"
+        f_old_sql.write_bytes(b"A" * 4000)
+        f_mid_json.write_bytes(b"B" * 4000)
+        f_new_sql.write_bytes(b"C" * 4000)
+        f_wal.write_bytes(b"W" * 500)
+        now = _time.time()
+        os.utime(f_old_sql, (now - 300, now - 300))
+        os.utime(f_mid_json, (now - 200, now - 200))
+        os.utime(f_new_sql, (now - 10, now - 10))
+        # Pin BOTH f_new_sql and older companion f_old_sql (even if older than f_mid_json!)
+        kept_files, kept_bytes = maps._enforce_total_cache_cap(
+            [cache_dir], keep_stats=(os.stat(f_new_sql), os.stat(f_old_sql)), max_bytes=9000
+        )
+        self.assertEqual(kept_files, 2)
+        self.assertEqual(kept_bytes, 8000)
+        self.assertTrue(f_old_sql.exists())
+        self.assertTrue(f_new_sql.exists())
+        self.assertFalse(f_mid_json.exists())
+        self.assertFalse(f_wal.exists())
+
+    def test_v291_documented_read_wrapper_and_const_map_delete_boundaries(self):
+        self.write("tsconfig.json", json.dumps({"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/*"]}}}))
+        self.write("src/lib/product-api-read.ts", """
+            export function withProductApiRead(opts: { access: 'public-or-pro'; bucket: string }, fn: () => Promise<Response>) {
+              return async () => fn();
+            }
+            export function withCacheRead(opts: { access: 'public'; bucket: string }, fn: () => Promise<Response>) {
+              return async () => fn();
+            }
+            export function withRateLimitUnavailable(fn: any) { return fn; }
+            export function createAdminSupabase() { return { from: () => ({ select: () => [] }) }; }
+        """)
+        self.write("src/app/api/v2/quant/compare/route.ts", """
+            import { withProductApiRead, withRateLimitUnavailable } from '@/lib/product-api-read';
+            export const GET = withRateLimitUnavailable(withProductApiRead(
+              { access: 'public-or-pro', bucket: 'quant:compare:read' },
+              async () => Response.json({ ok: true }),
+            ));
+            export const POST = withRateLimitUnavailable(withProductApiRead(
+              { access: 'public-or-pro', bucket: 'quant:compare:write' },
+              async () => Response.json({ ok: true }),
+            ));
+        """)
+        # Negative controls: arbitrary with*Read helper & depth-0 service-role client inside withProductApiRead MUST NOT be public-explicit.
+        self.write("src/app/api/v2/private-cache/route.ts", """
+            import { withCacheRead } from '@/lib/product-api-read';
+            export const GET = withCacheRead({ access: 'public', bucket: 'cache' }, async () => Response.json({ secret: 1 }));
+        """)
+        self.write("src/app/api/v2/admin-leak/route.ts", """
+            import { withProductApiRead, createAdminSupabase } from '@/lib/product-api-read';
+            export const GET = withProductApiRead(
+              { access: 'public', bucket: 'leak' },
+              async () => { createAdminSupabase(); return Response.json({ ok: true }); },
+            );
+        """)
+        self.write("src/lib/rate-limit.ts", """
+            export function rateLimit() {
+              const hits = new Map<string, number>();
+              return (ip: string) => { hits.delete(ip); return { allowed: true }; };
+            }
+        """)
+        self.write("src/lib/review-auth.ts", """
+            import { timingSafeEqual, createHash } from 'node:crypto';
+            export function buildClearSessionCookie() { return 's=; Max-Age=0'; }
+            export function verifyReviewPassphrase(v: string) {
+              return timingSafeEqual(createHash('sha256').update(v).digest(), createHash('sha256').update(process.env.REVIEW_ADMIN_SECRET || '').digest());
+            }
+            export function isReviewAuthenticated(req: any) { return verifyReviewPassphrase(req.headers?.cookie || ''); }
+        """)
+        self.write("src/pages/api/review/auth.ts", """
+            import { rateLimit } from '@/lib/rate-limit';
+            import { buildClearSessionCookie, isReviewAuthenticated, verifyReviewPassphrase } from '@/lib/review-auth';
+            const check = rateLimit();
+            export default function handler(req: any, res: any) {
+              check('127.0.0.1');
+              if (req.method === 'GET') return res.json({ ok: isReviewAuthenticated(req) });
+              if (req.method === 'DELETE') {
+                res.setHeader('Set-Cookie', buildClearSessionCookie());
+                return res.json({ authenticated: false });
+              }
+              if (req.method === 'POST') {
+                if (!verifyReviewPassphrase(req.body?.secret || '')) return res.status(401).end();
+                res.setHeader('Set-Cookie', 's=1');
+                return res.json({ authenticated: true });
+              }
+            }
+        """)
+        # Negative control: reassigned `let store = new Map(); store = db; store.delete(...)` MUST still mark db & block cookie-clear!
+        self.write("src/pages/api/review/reassigned.ts", """
+            import { buildClearSessionCookie } from '@/lib/review-auth';
+            export default function handler(req: any, res: any, db: any) {
+              if (req.method === 'DELETE') {
+                let store: any = new Map();
+                store = db;
+                store.delete('row');
+                res.setHeader('Set-Cookie', buildClearSessionCookie());
+                return res.json({ authenticated: false });
+              }
+            }
+        """)
+        self.seed()
+        graph = self.cli("graph", "--no-cache")
+        rows = {r["route"]: r for r in graph["nodes"]["routes"]}
+        cmp_r = rows["/api/v2/quant/compare"]
+        self.assertEqual(cmp_r["method_auth"]["GET"]["auth_class"], "public-explicit")
+        self.assertIn("public:documented-read", cmp_r["method_auth"]["GET"]["auth_guards"])
+        self.assertEqual(cmp_r["method_auth"]["POST"]["auth_class"], "public-or-unclassified")
+        self.assertEqual(cmp_r["unguarded_methods"], ["POST"])
+        self.assertEqual(rows["/api/v2/private-cache"]["auth_class"], "public-or-unclassified")
+        self.assertEqual(rows["/api/v2/admin-leak"]["auth_class"], "public-or-unclassified")
+        auth_r = rows["/api/review/auth"]
+        self.assertEqual(auth_r["method_auth"]["DELETE"]["auth_class"], "public-explicit")
+        self.assertEqual(auth_r["unguarded_methods"], [])
+        self.assertEqual(rows["/api/review/reassigned"]["auth_class"], "public-or-unclassified")
