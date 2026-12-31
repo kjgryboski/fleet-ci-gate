@@ -19,6 +19,8 @@ def _safe_int_env(key: str, default: int, minimum: int = 0) -> int:
 LIVE_CACHE_TTL_S = _safe_int_env("FLEET_REPO_MAP_CACHE_TTL_S", 7200, 0)
 LIVE_CACHE_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_CACHE_MAX_FILES", 8, 1)
 LIVE_CACHE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_CACHE_MAX_BYTES", 15 * 1024 * 1024, 1)
+TOTAL_CACHE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_TOTAL_CACHE_MAX_MB", 60, 1) * 1024 * 1024
+SQLITE_CACHE_FILE_RE = re.compile(r"^graph-idx-(?:ci-[A-Za-z0-9._-]+-[0-9a-f]{12}(?:-[0-9a-f]{12})?|live-[0-9a-f]{24})\.sqlite$")
 LIVE_CACHE_MAX_DECOMPRESSED = 128 * 1024 * 1024
 TS_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_TS_MAX_FILES", 25000, 1)
 GO_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_GO_MAX_FILES", 5000, 1)
@@ -964,6 +966,92 @@ def _evict_cache_family(
             os.close(other)
 
 
+def _enforce_total_cache_cap(
+    directories: list[Path],
+    keep_stats=None,
+    max_bytes: int | None = None,
+) -> tuple[int, int]:
+    """Enforce one unified byte ceiling across both gzipped JSON caches and SQLite sidecars."""
+    limit = TOTAL_CACHE_MAX_BYTES if max_bytes is None else max(0, max_bytes)
+    pinned = [s for s in (keep_stats or ()) if s is not None]
+    opened: list[int] = []
+    seen: set[tuple[int, int]] = set()
+    entries: list[tuple[bool, int, str, int, os.stat_result]] = []
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    try:
+        for directory in directories:
+            dfd = _open_verified_private_dir_safe(directory, create=False)
+            if dfd is None:
+                continue
+            opened.append(dfd)
+            dst = os.fstat(dfd)
+            ident = (dst.st_dev, dst.st_ino)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            try:
+                names = os.listdir(dfd)
+            except OSError:
+                continue
+            for name in names:
+                base = name.removesuffix("-wal").removesuffix("-shm")
+                is_json = bool(LIVE_CACHE_FILE_RE.fullmatch(name))
+                is_sql = bool(SQLITE_CACHE_FILE_RE.fullmatch(base) and name in (base, base + "-wal", base + "-shm"))
+                if not (is_json or is_sql):
+                    continue
+                try:
+                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if uid is not None and st.st_uid != uid:
+                    continue
+                if st.st_nlink != 1:
+                    continue
+                if is_sql and not name.endswith(".sqlite"):
+                    try:
+                        live = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                        if (os.path.samestat(live, st) and (uid is None or live.st_uid == uid)
+                                and live.st_nlink == 1 and live.st_mtime_ns == st.st_mtime_ns):
+                            os.unlink(name, dir_fd=dfd)
+                    except OSError:
+                        pass
+                    continue
+                is_keep = any(os.path.samestat(ks, st) for ks in pinned)
+                entries.append((not is_keep, -st.st_mtime_ns, name, dfd, st))
+        kept_files = 0
+        kept_bytes = 0
+        for not_keep, _, name, dfd, st in sorted(entries):
+            if (not not_keep) or (kept_bytes + st.st_size <= limit):
+                kept_files += 1
+                kept_bytes += st.st_size
+                continue
+            removed = False
+            try:
+                live = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                if (os.path.samestat(live, st) and (uid is None or live.st_uid == uid)
+                        and live.st_nlink == 1 and live.st_mtime_ns == st.st_mtime_ns):
+                    os.unlink(name, dir_fd=dfd)
+                    removed = True
+            except FileNotFoundError:
+                removed = True
+            except OSError:
+                removed = False
+            if not removed:
+                kept_files += 1
+                kept_bytes += st.st_size
+        return kept_files, kept_bytes
+    except OSError:
+        return 0, 0
+    finally:
+        for dfd in opened:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+
 def _live_cache_save(root_res: Path, kind: str, mode: str, target_rel: str, fp: str, payload: dict) -> None:
     key = hashlib.sha256(os.fsencode(f"{root_res}|{kind}|{mode}|{target_rel}")).hexdigest()[:24]
     fname = f"{kind}-{key}.json.gz"
@@ -1003,8 +1091,13 @@ def _live_cache_save(root_res: Path, kind: str, mode: str, target_rel: str, fp: 
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp_name, fname, src_dir_fd=dfd, dst_dir_fd=dfd)
+            try:
+                kept_st = os.stat(fname, dir_fd=dfd, follow_symlinks=False)
+            except OSError:
+                kept_st = None
             _evict_cache_family(dfd, cands, fname, LIVE_CACHE_MAX_FILES, LIVE_CACHE_MAX_BYTES,
                                 LIVE_CACHE_TTL_S, LIVE_CACHE_FILE_RE)
+            _enforce_total_cache_cap(cands, keep_stats=(kept_st,))
             return
         except OSError:
             if fd >= 0:

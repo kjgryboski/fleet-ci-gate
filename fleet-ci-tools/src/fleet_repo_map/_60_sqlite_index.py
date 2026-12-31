@@ -11,8 +11,7 @@ SQLITE_IDX_SCHEMA_VERSION = 3
 SQLITE_CACHE_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_FILES", 4, 1)
 SQLITE_CACHE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_MB", 60, 1) * 1024 * 1024
 SQLITE_CACHE_TTL_S = 14 * 86400
-# Evict both the original SHA-only names and worktree-specific CI names.
-SQLITE_CACHE_FILE_RE = re.compile(r"^graph-idx-(?:ci-[A-Za-z0-9._-]+-[0-9a-f]{12}(?:-[0-9a-f]{12})?|live-[0-9a-f]{24})\.sqlite$")
+# SQLITE_CACHE_FILE_RE is defined in _20_cache.py so unified cache eviction shares one pattern.
 INDEXED_COMMANDS = frozenset({
     "health", "risk-rank", "slice", "blast-radius", "diff-impact", "tests-for", "pack", "brief", "env-audit",
 })
@@ -43,13 +42,20 @@ def _index_candidates(root: Path, state: _GitState, fp: str):
     yield "live-" + fp[:24]
 
 
-def _live_graph_stamp(dfd: int, root: Path) -> str:
+def _live_graph_stat(dfd: int, root: Path):
     token = hashlib.sha256(os.fsencode(f"{root}|graph|full|")).hexdigest()[:24]
     try:
         st = os.stat(f"graph-{token}.json.gz", dir_fd=dfd, follow_symlinks=False)
-        return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
-    except FileNotFoundError:
+        return st if stat.S_ISREG(st.st_mode) else None
+    except OSError:
+        return None
+
+
+def _live_graph_stamp(dfd: int, root: Path) -> str:
+    st = _live_graph_stat(dfd, root)
+    if st is None:
         return ""
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
 
 
 def _index_uri(directory: Path, dfd: int, name: str, options: str) -> str:
@@ -267,12 +273,16 @@ def _save_sqlite_index(graph: dict, fp: str, root: Path) -> Path | None:
             finally:
                 db.close()
             st = os.fstat(fd)
+            live_st = _live_graph_stat(dfd, root) if key.startswith("live-") else None
+            pair_bytes = st.st_size + (live_st.st_size if live_st is not None else 0)
             if (not _private_index_file(st) or not 0 < st.st_size <= SQLITE_CACHE_MAX_BYTES
+                    or pair_bytes > TOTAL_CACHE_MAX_BYTES
                     or not os.path.samestat(st, os.stat(tmp, dir_fd=dfd, follow_symlinks=False))):
                 return None
             os.fsync(fd)
             os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
             _sweep_sqlite_indexes(directories, st)
+            _enforce_total_cache_cap(directories, keep_stats=(st, live_st))
             return directory / name
         except _INDEX_ERRORS:
             return None
