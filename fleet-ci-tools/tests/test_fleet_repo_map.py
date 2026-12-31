@@ -5217,13 +5217,13 @@ class MapsV241Tests(unittest.TestCase):
                          ({"swift_test": groups["swift_test"]}, None))
 
     def test_unittest_discover_protects_leading_hyphens(self):
-        paths = ["-suite/test_file.py", "test-tools/-pattern.py"]
+        paths = ["-suite/test_file.py", "test-tools/-pattern_test.py"]
         _, hz = self.mod._group_tests_by_runner(paths, [])
         commands = [shlex.split(c) for c in shlex.split(hz)[-1].split(" && ")]
         prefix = ["python3", "-m", "unittest", "discover", "-s"]
         self.assertEqual(commands, [
             [*prefix, "./-suite", "-p=test_file.py"],
-            [*prefix, "test-tools", "-p=-pattern.py"],
+            [*prefix, "test-tools", "-p=-pattern_test.py"],
         ])
         self._write(paths[0], "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n")
         run = subprocess.run(commands[0], cwd=self.root, capture_output=True, text=True, check=True)

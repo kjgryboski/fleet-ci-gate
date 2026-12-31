@@ -528,6 +528,82 @@ def _is_nonprod_fixture_file(rel: str) -> bool:
     return bool(re.search(r"(?:^|/)[^/]+[-_.]fixture\.[a-z0-9]+$", low))
 
 
+_NON_RUNNABLE_TEST_DIR_SEGS = frozenset({
+    "__mocks__", "mocks", "fixtures", "__fixtures__", "helpers", "support", "configs",
+    "benchmarks", "evals", "static-rule-fixtures", "e2e-fixtures", "test-fixtures", "real-local",
+})
+_NON_RUNNABLE_TEST_BASENAME_RE = re.compile(
+    r"(?:\.(?:bench|setup|teardown|config|real-local)\.[a-z0-9]+$|[-_.](?:mock|mocks|stub|stubs|helper|helpers|fixture|fixtures)\.[a-z0-9]+$)",
+    re.I,
+)
+_JS_DOTTED_TEST_RE = re.compile(r"\.(?:test|spec|e2e|canary)\.[cm]?[jt]sx?$", re.I)
+_JS_BARE_TEST_RE = re.compile(r"^(?:test|spec|e2e|canary)\.[cm]?[jt]sx?$", re.I)
+_PY_RUNNABLE_TEST_RE = re.compile(r"^(?:test_[^/]+|[^/]+_test)\.py$", re.I)
+_SWIFT_RUNNABLE_TEST_RE = re.compile(r"^[A-Za-z0-9_]+Tests?\.swift$")
+_RUST_NON_RUNNABLE_BASENAMES = frozenset({"common.rs", "helpers.rs", "support.rs", "fixtures.rs", "mod.rs"})
+
+
+def _is_runnable_test_file(rel: str) -> bool:
+    """Return True only for executable test specs safe to hand to vitest/node/go/unittest/playwright/cargo."""
+    norm = rel.replace("\\", "/").lstrip("./")
+    low = norm.lower()
+    if not low or _test_harness(low):
+        return False
+    if low.endswith((".d.ts", ".d.mts", ".d.cts")):
+        return False
+    parts = low.split("/")
+    if any(seg in _NON_RUNNABLE_TEST_DIR_SEGS for seg in parts[:-1]):
+        return False
+    if (len(parts) >= 3 and parts[0] == "e2e" and parts[1] == "lib") or "/e2e/lib/" in low:
+        return False
+    base = parts[-1]
+    if ".real-local." in base:
+        return False
+    if low.endswith(".py"):
+        # Python test_* suites legitimately test helpers/fixtures/mocks (e.g. test_helpers.py)
+        return bool(_PY_RUNNABLE_TEST_RE.match(base))
+    if _NON_RUNNABLE_TEST_BASENAME_RE.search(base):
+        return False
+    if low.endswith("_test.go"):
+        return True
+    if low.endswith(".rs"):
+        # Preserve extractor-confirmed inline Rust #[cfg(test)] modules while excluding Rust helpers/fixtures
+        return "common" not in parts[:-1] and base not in _RUST_NON_RUNNABLE_BASENAMES
+    if low.endswith(".swift"):
+        return bool(_SWIFT_RUNNABLE_TEST_RE.match(norm.rsplit("/", 1)[-1]))
+    if low.endswith((".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")):
+        if _JS_DOTTED_TEST_RE.search(base):
+            return True
+        return bool(_JS_BARE_TEST_RE.match(base) and _is_test_file(norm))
+    return False
+
+
+def _expand_runnable_tests(tests_set: set[str], files_map: dict) -> list[str]:
+    """Expand non-runnable test fixtures/helpers up to 2 hops into runnable test specs."""
+    out = set(tests_set)
+    frontier = [t for t in out if not _is_runnable_test_file(t)]
+    seen = set(frontier)
+    for _ in range(2):
+        if not frontier:
+            break
+        nxt: list[str] = []
+        for hf in frontier:
+            hnd = files_map.get(hf, {}) or {}
+            for caller in (hnd.get("tested_by") or ()):
+                if _is_runnable_test_file(caller):
+                    out.add(caller)
+                elif (_is_test_file(caller) or _is_nonprod_fixture_file(caller)) and caller not in seen:
+                    seen.add(caller)
+                    nxt.append(caller)
+            for caller in (hnd.get("imported_by") or ()):
+                if _is_runnable_test_file(caller) and (not caller.lower().endswith(".rs") or _is_test_file(caller)):
+                    out.add(caller)
+                elif (_is_test_file(caller) or _is_nonprod_fixture_file(caller)) and caller not in seen:
+                    seen.add(caller)
+                    nxt.append(caller)
+        frontier = nxt
+    return sorted(t for t in out if _is_runnable_test_file(t))
+
 def _classify_file_kind(rel: str) -> str:
     if _is_test_file(rel):
         return "test"
@@ -2013,6 +2089,7 @@ def _compute_live_fingerprint(
     h = hashlib.sha256()
     env_cfg = os.environ.get('FLEET_CI_TOOLS_NODE_MODULES', '')
     h.update(os.fsencode(f"v{VERSION}|c{LIVE_CACHE_VERSION}|g{GRAPH_SCHEMA_VERSION}|{kind}|{mode}|{target_rel}|{root_res}|{env_cfg}\n"))
+    h.update(b"swift_type_edges_v292\n")
     h.update(
         f"caps:{TS_MAX_FILES}:{GO_MAX_FILES}:{PY_MAX_FILES}:{RS_MAX_FILES}:{SWIFT_MAX_FILES}:"
         f"{TSCONFIG_MAX_FILES}:{WORKSPACE_PKG_MAX_FILES}:{GO_MOD_MAX_FILES}:"
@@ -2909,6 +2986,11 @@ def _try_hydrated_graph(root_res: Path, fp: str | None, state: _GitState | None 
         return None
     if stats.get("ts_parser") == "none" and any(
             row.get("lang") in ("js", "ts") for row in graph["nodes"]["files"].values() if isinstance(row, dict)):
+        return None
+    if any(
+            isinstance(row, dict) and row.get("lang") == "swift"
+            and set(row.get("imports") or ()) - set(row.get("type_imports") or ())
+            for row in graph["nodes"]["files"].values()):
         return None
     dirty_rows: set[str] = set()
     if sha != state.head_sha or state.changes:
@@ -6544,6 +6626,7 @@ def _extract_code_graph(
                     tgt = swift_sym_to_file.get(m.group(1))
                     if tgt and tgt != rel:
                         edges[rel].add(tgt)
+                        type_edges[rel].add(tgt)
             refs = _swift_route_literals(clean_s)
             if eligible:
                 local = {**constants, **_swift_constants(clean_s)}
@@ -6578,9 +6661,9 @@ def _extract_code_graph(
     )
     external_calls.extend(table_calls)
 
-    # Ensure Python/Rust/Swift edges are counted in runtime_edges too
+    # Ensure Python/Rust edges are counted in runtime_edges too (Swift shares a flat target namespace without file init order)
     for f, tgts in edges.items():
-        if lang_map.get(f) in ("python", "rust", "swift"):
+        if lang_map.get(f) in ("python", "rust"):
             runtime_edges[f].update(tgts)
 
     ranking = _compute_hubs_and_cycles(lang_map, edges, type_edges, exports_map,
@@ -10339,7 +10422,7 @@ except ImportError:  # Python builds without _sqlite3 can still run every comman
     sqlite3 = None
 
 
-SQLITE_IDX_SCHEMA_VERSION = 3
+SQLITE_IDX_SCHEMA_VERSION = 4
 SQLITE_CACHE_MAX_FILES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_FILES", 4, 1)
 SQLITE_CACHE_MAX_BYTES = _safe_int_env("FLEET_REPO_MAP_SQLITE_MAX_MB", 60, 1) * 1024 * 1024
 SQLITE_CACHE_TTL_S = 14 * 86400
@@ -11578,6 +11661,7 @@ def _run_environment_audit(graph, args, cache_hit) -> int:
 
 # --- BEGIN MODULE: _68_fleet_contracts.py ---
 _EMBEDDED['_68_contracts'] = r'''_load_section("_30_external")
+_load_section("_00_source")
 
 _VERIFIED_SECTIONS = ("http_contracts", "mobile_contracts", "xrepo_supabase")
 _WEBHOOK_PROVIDER = re.compile(r"(?:^|[/-])(stripe|clerk|resend|twilio|github|sentry|plaid|usdc|stream)(?=[/-]|$)", re.I)
@@ -11661,9 +11745,12 @@ def _stitch_service_calls(loaded: dict) -> dict:
                     "caller_file": call["file"], "kind": kind, "receiver_repo": target}
             if embedded:
                 edge.update(caller_checkout=repo, intra_monorepo=True)
-            tests = graph["nodes"].get("files", {}).get(call["file"], {}).get("tested_by", [])
+            files_nodes = graph["nodes"].get("files", {})
+            tests = files_nodes.get(call["file"], {}).get("tested_by", [])
             if tests:
-                edge["caller_tests"] = sorted({test for test in tests if _contract_file(test)})
+                expanded = [test for test in _expand_runnable_tests(set(tests), files_nodes) if _contract_file(test)]
+                if expanded:
+                    edge["caller_tests"] = expanded
             service = FLEET_SERVICE_REGISTRY.get(target)
             reason = ""
             if service is None:
@@ -12134,23 +12221,39 @@ def _consumer_tests(graph: dict, fleet: dict, paths, routes, tables) -> list[dic
             continue
         tests = edge.get("caller_tests", edge.get("tested_by"))
         if isinstance(tests, list) and tests:
-            consumers[repo].update(t for t in tests if _contract_file(t))
+            valid = [t for t in tests if _contract_file(t)]
+            has_helper = False
+            for t in valid:
+                if _is_runnable_test_file(t):
+                    consumers[repo].add(t)
+                else:
+                    has_helper = True
+                    missing[repo].add(("test", t))
+            if has_helper or not valid:
+                missing[repo].add(("file", edge["caller_file"]))
         else:
-            missing[repo].add(edge["caller_file"])
+            missing[repo].add(("file", edge["caller_file"]))
     if missing:
         _load_section("_70_fleet")
-    for repo, files in sorted(missing.items()):
+    for repo, entries in sorted(missing.items()):
         record = _load_all_hydrated_graphs(only_repo=repo).get(repo)
         if record:
             nodes = record[1]["nodes"]["files"]
-            for path in files:
-                consumers[repo].update(t for t in nodes.get(path, {}).get("tested_by", []) if _contract_file(t))
+            raw_tests: set[str] = set()
+            for kind_m, path in entries:
+                if kind_m == "test":
+                    raw_tests.add(path)
+                else:
+                    raw_tests.update(nodes.get(path, {}).get("tested_by", []))
+            consumers[repo].update(t for t in _expand_runnable_tests(raw_tests, nodes) if _contract_file(t))
     result = []
     for repo, tests in sorted(consumers.items()):
-        if not tests:
+        runnable = sorted(t for t in tests if _is_runnable_test_file(t))
+        if not runnable:
             continue
-        groups, command = _group_tests_by_runner(sorted(tests), [], uncapped=True)
-        result.append({"repo": repo, "files": sorted(tests), "by_runner": groups, "hz_command": command})
+        _load_section("_70_reports")
+        groups, command = _group_tests_by_runner(runnable, [], uncapped=True)
+        result.append({"repo": repo, "files": runnable, "by_runner": groups, "hz_command": command})
     return result
 
 
@@ -12169,6 +12272,7 @@ def _shard_tests(result: dict, root: Path | None, max_seconds: int, timings: str
             value = value.get("duration_s", value.get("seconds"))
         return value if type(value) in (float, int) and 0 < value <= 86400 else 3
 
+    _load_section("_70_reports")
     units = collections.defaultdict(list)
     _group_tests_by_runner(result.get("affected_tests", result.get("files", [])), [], root, units=units)
     weighted = [(sum(estimate(t) for t in tests), tests) for tests in units.values()]
@@ -13216,7 +13320,7 @@ def _query_diff_impact(
             if len(hops) > 1:
                 rec["via_rpcs"] = hops
 
-    tests_sorted = sorted(tests_set)
+    tests_sorted = _expand_runnable_tests(tests_set, graph["nodes"]["files"])
     untested_changed = sorted(
         cf
         for cf in norm_changed
@@ -13224,7 +13328,7 @@ def _query_diff_impact(
         and not _is_test_file(cf)
         and not _is_nonprod_fixture_file(cf)
         and files_map[cf].get("kind") not in ("doc", "config", "workflow", "sql-migration")
-        and not (files_map[cf].get("tested_by") or [])
+        and not _expand_runnable_tests(set(files_map[cf].get("tested_by") or ()), files_map)
     )
     touched_cycles = [
         c for c in (graph.get("cycles") or []) if any(f in changed_set for f in c)
@@ -13783,6 +13887,8 @@ def _group_tests_by_runner(
         path = Path(t)
         if path.is_absolute() or ".." in path.parts:
             _refuse("invalid repo-relative test path")
+        if not _is_runnable_test_file(t):
+            continue
         cwd = Path(".")
         if t.endswith("_test.go"):
             cwd, _ = _nearest_manifest(path, "go.mod")
@@ -13898,7 +14004,7 @@ def _query_tests_for(
         routes.extend(br.get("api_routes") or [])
         tables.update(sl.get("tables") or {})
         tables.update(br.get("tables") or {})
-    tests_sorted = sorted(tests_set)
+    tests_sorted = _expand_runnable_tests(tests_set, graph["nodes"]["files"])
     by_runner, hz_cmd = _group_tests_by_runner(tests_sorted, graph.get("stacks") or [], root_res)
     return {
         "ok": True,
@@ -14145,8 +14251,9 @@ def _build_pack(
     protected_labels = _classify_protected_labels(
         sorted(all_paths), all_routes, all_tables, all_rpcs, sorted(all_risk_flags)
     )
-    by_runner, hz_cmd = _group_tests_by_runner(sorted(all_tests), graph.get("stacks") or [], root_res)
-    total_tests_cnt = len(all_tests)
+    pack_tests = _expand_runnable_tests(all_tests, graph["nodes"]["files"])
+    by_runner, hz_cmd = _group_tests_by_runner(pack_tests, graph.get("stacks") or [], root_res)
+    total_tests_cnt = len(pack_tests)
     _load_section("_69_context")
     hits = []
     if context_args and root_res and not getattr(context_args, "no_fsfs", False):
@@ -14169,7 +14276,7 @@ def _build_pack(
         "governing_docs": (hits + sorted(all_docs.difference(hits)))[:20],
         "fsfs_docs": hits,
         "affected_test_count": total_tests_cnt,
-        "affected_tests": sorted(all_tests)[:40],
+        "affected_tests": pack_tests[:40],
         "by_runner": by_runner,
         "hz_command": hz_cmd,
         **({"diff_impact": di_out} if di_out is not None else {}),
@@ -14229,9 +14336,9 @@ def _build_pack(
             lines.append("- **Callees (1-hop):** " + ", ".join(f"`{x}`" for x in sl["callees_1hop"][:10]))
         if sl.get("cycles"):
             lines.append("- **Cycles:** " + "; ".join(" -> ".join(c[:5]) for c in sl["cycles"][:3]))
-    if all_tests:
-        lines.append(f"\n## Affected Tests ({len(all_tests)})")
-        lines.append(", ".join(f"`{x}`" for x in sorted(all_tests)[:20]))
+    if pack_tests:
+        lines.append(f"\n## Affected Tests ({len(pack_tests)})")
+        lines.append(", ".join(f"`{x}`" for x in pack_tests[:20]))
 
     md = _markdown_text("\n".join(lines) + "\n")
     char_budget = max(800, budget_tokens * 4)
@@ -14617,7 +14724,22 @@ def _build_fleet_graph(
             "skipped_large_files": st.get("skipped_large_files", 0),
             "sql_tables": st.get("sql_tables", 0),
             "sql_rpcs": st.get("sql_rpcs", 0),
-            "cycles": st.get("cycles", 0),
+            "cycles": (
+                0 if (
+                    isinstance(g.get("nodes", {}).get("files"), dict)
+                    and any(isinstance(nd, dict) and nd.get("lang") == "swift" for nd in g["nodes"]["files"].values())
+                    and all(
+                        not isinstance(nd, dict) or not nd.get("lang") or nd.get("lang") == "swift"
+                        for nd in g["nodes"]["files"].values()
+                    )
+                ) else max(
+                    0,
+                    int(st.get("cycles", 0)) - sum(
+                        1 for c in (g.get("cycles") or [])
+                        if isinstance(c, list) and c and all(isinstance(x, str) and x.endswith(".swift") for x in c)
+                    ),
+                )
+            ),
             "top_hubs": [h["file"] for h in g.get("hubs", [])[:5]],
         }
         files_map = g.get("nodes", {}).get("files", {})
@@ -14635,7 +14757,7 @@ def _build_fleet_graph(
                         "file": frel,
                         "spec": epkg,
                         "specs": [epkg],
-                        "tested_by": nd.get("tested_by", []),
+                        "tested_by": _expand_runnable_tests(set(nd.get("tested_by", [])), files_map),
                         "imported_by_count": len(nd.get("imported_by", [])),
                     }
                     seen_pkg_file[k_pf] = rec_pf
