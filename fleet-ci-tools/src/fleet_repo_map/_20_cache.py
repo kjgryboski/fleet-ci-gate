@@ -503,7 +503,7 @@ def _compute_live_fingerprint(
     h = hashlib.sha256()
     env_cfg = os.environ.get('FLEET_CI_TOOLS_NODE_MODULES', '')
     h.update(os.fsencode(f"v{VERSION}|c{LIVE_CACHE_VERSION}|g{GRAPH_SCHEMA_VERSION}|{kind}|{mode}|{target_rel}|{root_res}|{env_cfg}\n"))
-    h.update(b"swift_type_edges_v292\n")
+    h.update(b"swift_type_edges_v292|py_auth_helpers_v294\n")
     h.update(
         f"caps:{TS_MAX_FILES}:{GO_MAX_FILES}:{PY_MAX_FILES}:{RS_MAX_FILES}:{SWIFT_MAX_FILES}:"
         f"{TSCONFIG_MAX_FILES}:{WORKSPACE_PKG_MAX_FILES}:{GO_MOD_MAX_FILES}:"

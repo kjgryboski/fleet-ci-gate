@@ -2524,6 +2524,126 @@ def _python_http_routes(tree) -> list[tuple[str, str, str, int]]:
                 and test.args and isinstance(test.args[0], ast.Constant)):
             return test.args[0].value
 
+    def _is_direct_digest_expr(expr, negative: bool = False) -> bool:
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+            return _is_direct_digest_expr(expr.operand, not negative)
+        if isinstance(expr, ast.BoolOp):
+            combine = all if isinstance(expr.op, ast.Or) != negative else any
+            return combine(_is_direct_digest_expr(v, negative) for v in expr.values)
+        return not negative and isinstance(expr, ast.Call) and (
+            attr(expr.func, "hmac", "compare_digest") or attr(expr.func, "secrets", "compare_digest")
+        )
+
+    def _is_falsy_return(val) -> bool:
+        return val is None or (isinstance(val, ast.Constant) and val.value in (False, None, 0, ""))
+
+    def _is_positive_auth_helper(fn: ast.FunctionDef) -> bool:
+        for dec in fn.decorator_list:
+            if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute):
+                if isinstance(dec.func.value, ast.Name) and dec.func.value.id in ("app", "router"):
+                    return False
+        saw_positive_return = False
+
+        def check_body(stmts, guaranteed_auth: bool) -> bool:
+            nonlocal saw_positive_return
+            auth = guaranteed_auth
+            for st in stmts:
+                if isinstance(st, (*funcs, ast.ClassDef)):
+                    continue
+                if isinstance(st, ast.Return):
+                    if _is_falsy_return(st.value):
+                        return True
+                    if auth or _is_direct_digest_expr(st.value, negative=False):
+                        saw_positive_return = True
+                        return True
+                    return False
+                if isinstance(st, ast.Raise):
+                    return True
+                if isinstance(st, ast.If):
+                    pos = _is_direct_digest_expr(st.test, negative=False)
+                    neg = _is_direct_digest_expr(st.test, negative=True)
+                    if not check_body(st.body, auth or pos):
+                        return False
+                    if st.orelse and not check_body(st.orelse, auth or neg):
+                        return False
+                    if neg and st.body and isinstance(st.body[-1], (ast.Return, ast.Raise)):
+                        auth = True
+                    continue
+                if isinstance(st, (ast.With, ast.AsyncWith)):
+                    if not check_body(st.body, auth):
+                        return False
+                    continue
+                if isinstance(st, ast.Try):
+                    if not check_body(st.body, auth):
+                        return False
+                    for handler in st.handlers:
+                        if not check_body(handler.body, False):
+                            return False
+                    if st.orelse and not check_body(st.orelse, auth):
+                        return False
+                    if st.finalbody and not check_body(st.finalbody, False):
+                        return False
+                    continue
+                if isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                    if not check_body(st.body, auth):
+                        return False
+                    if st.orelse and not check_body(st.orelse, auth):
+                        return False
+                    continue
+                if hasattr(ast, "Match") and isinstance(st, ast.Match):
+                    for case in st.cases:
+                        if not check_body(case.body, auth):
+                            return False
+                    continue
+                if hasattr(ast, "TryStar") and isinstance(st, ast.TryStar):
+                    if not check_body(st.body, auth):
+                        return False
+                    for handler in st.handlers:
+                        if not check_body(handler.body, False):
+                            return False
+                    if st.orelse and not check_body(st.orelse, auth):
+                        return False
+                    if st.finalbody and not check_body(st.finalbody, False):
+                        return False
+                    continue
+                # Fail closed on any future/unhandled compound statement containing a non-nested Return
+                stack = list(ast.iter_child_nodes(st))
+                while stack:
+                    sub = stack.pop()
+                    if isinstance(sub, (*funcs, ast.ClassDef, ast.Lambda)):
+                        continue
+                    if isinstance(sub, ast.Return):
+                        return False
+                    stack.extend(ast.iter_child_nodes(sub))
+            return True
+
+        return check_body(fn.body, False) and saw_positive_return
+
+    auth_helpers: set[str] = set()
+    for st in tree.body:
+        if isinstance(st, ast.FunctionDef):
+            if _is_positive_auth_helper(st):
+                auth_helpers.add(st.name)
+            else:
+                auth_helpers.discard(st.name)
+        elif isinstance(st, (ast.AsyncFunctionDef, ast.ClassDef)):
+            auth_helpers.discard(st.name)
+        elif isinstance(st, (ast.Import, ast.ImportFrom)):
+            for alias in st.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                auth_helpers.discard(bound)
+        elif isinstance(st, ast.Assign):
+            for tgt in st.targets:
+                for sub in ast.walk(tgt):
+                    if isinstance(sub, ast.Name):
+                        auth_helpers.discard(sub.id)
+        elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+            auth_helpers.discard(st.target.id)
+        elif isinstance(st, ast.Delete):
+            for tgt in st.targets:
+                if isinstance(tgt, ast.Name):
+                    auth_helpers.discard(tgt.id)
+
     def guarded(n, negative=False):
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
             return guarded(n.operand, not negative)
@@ -2531,7 +2651,10 @@ def _python_http_routes(tree) -> list[tuple[str, str, str, int]]:
             combine = all if isinstance(n.op, ast.Or) != negative else any
             return combine(guarded(v, negative) for v in n.values)
         return not negative and isinstance(n, ast.Call) and (
-            attr(n.func, "self", "_authorized") or attr(n.func, "hmac", "compare_digest")
+            attr(n.func, "self", "_authorized")
+            or attr(n.func, "hmac", "compare_digest")
+            or attr(n.func, "secrets", "compare_digest")
+            or (isinstance(n.func, ast.Name) and n.func.id in auth_helpers)
         )
 
     def denies_access(st):

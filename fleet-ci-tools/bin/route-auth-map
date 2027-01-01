@@ -767,7 +767,11 @@ function analyze({rel, src, pages, route}) {
             }
           }
         }
-        const callback = ts.isFunctionLike(strip(a)) || /^(with|define|wrap|compose|handle)/.test(name);
+        const isReactCache = b.spec === 'react' && (
+          (b.sym === 'cache' && !b.path?.length) ||
+          (b.sym === 'default' && b.path?.length === 1 && b.path[0] === 'cache')
+        );
+        const callback = ts.isFunctionLike(strip(a)) || /^(with|define|wrap|compose|handle)/.test(name) || isReactCache;
         walk(a, callback ? 'handler' : undefined);
       }
       if (factory) clientDepth--;
@@ -1758,7 +1762,7 @@ def _discover_candidates(root: Path) -> tuple[list[tuple[str, Path, bool]], list
 def _fingerprint(root: Path, git_head: str, candidates: list[tuple[str, Path, bool]]) -> tuple[str, list[dict]]:
     h = hashlib.sha256()
     # Invalidate pre-review V3 classifications without changing the cache format.
-    h.update(f"v{CACHE_VERSION}|scoped-verifiers-v291|{git_head}\n".encode("utf-8"))
+    h.update(f"v{CACHE_VERSION}|react-cache-v294|{git_head}\n".encode("utf-8"))
     errs: list[dict] = []
     for rel, fp, is_api in candidates:
         try:
