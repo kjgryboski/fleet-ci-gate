@@ -721,3 +721,169 @@ class AuthPrecision(RepoCase):
                     maps._hydrate_ci_graph(None, repo_slug="kjgryboski/propvault", allow_latest=True)
                 self.assertEqual(cm.exception.code, 2)
                 self.assertEqual(dl_calls_sym, [])
+
+    def test_v294_react_cache_wrapper_and_python_module_auth_helper(self) -> None:
+        """v2.9.4: React cache() (named/aliased/default/namespace, excluding member props/shadowing) and polarity-safe Python compare_digest helpers."""
+        import subprocess, sys, tempfile
+        from pathlib import Path
+        TOOLS_DIR = TOOL.parent
+        with tempfile.TemporaryDirectory(prefix="v294_auth_") as td:
+            root = Path(td)
+            (root / "package.json").write_text('{"name":"v294-app","dependencies":{"next":"16.0.0","react":"19.0.0"}}\n', encoding="utf-8")
+            (root / "src" / "lib").mkdir(parents=True)
+            (root / "src" / "lib" / "other-cache.ts").write_text(
+                'export function cache<T>(fn: T): T { return fn; }\n', encoding="utf-8",
+            )
+            (root / "src" / "app" / "v3").mkdir(parents=True)
+            (root / "src" / "app" / "v3" / "gate.ts").write_text(
+                'import { cache } from "react";\n'
+                'import { cache as memo } from "react";\n'
+                'import React from "react";\n'
+                'import * as ReactNS from "react";\n'
+                'import { cache as otherCache } from "../../lib/other-cache";\n'
+                'async function ask(supabase: any) { return await supabase.auth.getUser(); }\n'
+                'const answerNamed = cache(ask);\n'
+                'const answerAliased = memo(ask);\n'
+                'const answerDefault = React.cache(ask);\n'
+                'const answerNamespace = ReactNS.cache(ask);\n'
+                'const badProp = (cache as any).foo(ask);\n'
+                'const badOther = otherCache(ask);\n'
+                'function runShadowed(s: any) { const cache = <T>(fn: T): T => fn; return cache(ask)(s); }\n'
+                'const badShadow = runShadowed;\n'
+                'export async function checkNamed(s: any) { return answerNamed(s); }\n'
+                'export async function checkAliased(s: any) { return answerAliased(s); }\n'
+                'export async function checkDefault(s: any) { return answerDefault(s); }\n'
+                'export async function checkNamespace(s: any) { return answerNamespace(s); }\n'
+                'export async function checkBadProp(s: any) { return badProp(s); }\n'
+                'export async function checkBadOther(s: any) { return badOther(s); }\n'
+                'export async function checkBadShadow(s: any) { return badShadow(s); }\n',
+                encoding="utf-8",
+            )
+            for fname, fn_call in [
+                ("named-action.ts", "checkNamed"),
+                ("aliased-action.ts", "checkAliased"),
+                ("default-action.ts", "checkDefault"),
+                ("ns-action.ts", "checkNamespace"),
+                ("bad-prop-action.ts", "checkBadProp"),
+                ("bad-other-action.ts", "checkBadOther"),
+                ("bad-shadow-action.ts", "checkBadShadow"),
+            ]:
+                (root / "src" / "app" / "v3" / fname).write_text(
+                    f'"use server";\nimport {{ {fn_call} }} from "./gate";\n'
+                    f'export async function run(s: any) {{ const r = await {fn_call}(s); if (!r) return {{ ok: false }}; return {{ ok: true }}; }}\n',
+                    encoding="utf-8",
+                )
+            (root / "solver").mkdir()
+            (root / "solver" / "server.py").write_text(
+                "import hmac\n"
+                "import secrets\n"
+                "from http.server import BaseHTTPRequestHandler\n\n"
+                "def _is_authorized_hmac(header: str, expected: str) -> bool:\n"
+                "    if not expected or not header:\n"
+                "        return False\n"
+                "    return hmac.compare_digest(header, expected)\n\n"
+                "def _is_authorized_secrets(header: str, expected: str) -> bool:\n"
+                "    if not secrets.compare_digest(header, expected):\n"
+                "        return False\n"
+                "    return True\n\n"
+                "def _is_unauthorized(header: str, expected: str) -> bool:\n"
+                "    return not hmac.compare_digest(header, expected)\n\n"
+                "def _log_only(header: str, expected: str) -> bool:\n"
+                "    if hmac.compare_digest(header, expected):\n"
+                "        print('ok')\n"
+                "    return True\n\n"
+                "def _fail_open(header: str, expected: str) -> bool:\n"
+                "    if not expected:\n"
+                "        return True\n"
+                "    return hmac.compare_digest(header, expected)\n\n"
+                "def _or_bypass(header: str, expected: str) -> bool:\n"
+                "    return not expected or hmac.compare_digest(header, expected)\n\n"
+                "def _nested_unused(header: str, expected: str) -> bool:\n"
+                "    def _inner(a: str, b: str) -> bool:\n"
+                "        return hmac.compare_digest(a, b)\n"
+                "    return True\n\n"
+                "async def _async_helper(header: str, expected: str) -> bool:\n"
+                "    return hmac.compare_digest(header, expected)\n\n"
+                "def _redefined(header: str, expected: str) -> bool:\n"
+                "    return hmac.compare_digest(header, expected)\n\n"
+                "def _redefined(header: str, expected: str) -> bool:\n"
+                "    return True\n\n"
+                "def _match_bypass(header: str, expected: str) -> bool:\n"
+                "    match header:\n"
+                "        case 'admin':\n"
+                "            return True\n"
+                "    return hmac.compare_digest(header, expected)\n\n"
+                "class Handler(BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        if self.path == '/authz-hmac':\n"
+                "            if not _is_authorized_hmac('a', 'b'):\n"
+                "                return\n"
+                "            return\n"
+                "        if self.path == '/authz-secrets':\n"
+                "            if not _is_authorized_secrets('a', 'b'):\n"
+                "                return\n"
+                "            return\n"
+                "        if self.path == '/bad-inverted':\n"
+                "            if not _is_unauthorized('a', 'b'):\n"
+                "                return\n"
+                "            return\n"
+                "        if self.path == '/bad-log':\n"
+                "            if not _log_only('a', 'b'):\n"
+                "                return\n"
+                "            return\n"
+                "        if self.path == '/bad-fail-open':\n"
+                "            if not _fail_open('a', 'b'):\n"
+                "                return\n"
+                "            return\n"
+                "        if self.path == '/bad-or-bypass':\n"
+                "            if not _or_bypass('a', 'b'):\n"
+                "                return\n"
+                "            return\n"
+                "        if self.path == '/bad-nested':\n"
+                "            if not _nested_unused('a', 'b'):\n"
+                "                return\n"
+                "            return\n"
+                "        if self.path == '/bad-async':\n"
+                "            if not _async_helper('a', 'b'):\n"
+                "                return\n"
+                "            return\n"
+                "        if self.path == '/bad-redef':\n"
+                "            if not _redefined('a', 'b'):\n"
+                "                return\n"
+                "            return\n"
+                "        if self.path == '/bad-match':\n"
+                "            if not _match_bypass('a', 'b'):\n"
+                "                return\n"
+                "            return\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            ram_out = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "route-auth-map"), "audit", "--root", str(root), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            ram_data = json.loads(ram_out.stdout)
+            by_file = {r["file"]: r for r in ram_data["items"]}
+            for good in ("named-action.ts", "aliased-action.ts", "default-action.ts", "ns-action.ts"):
+                r = by_file[f"src/app/v3/{good}"]
+                self.assertEqual(r["auth_class"], "session-rbac", f"{good}: {r}")
+                self.assertIn("auth.getUser", r["auth_guards"])
+            for bad in ("bad-prop-action.ts", "bad-other-action.ts", "bad-shadow-action.ts"):
+                r = by_file[f"src/app/v3/{bad}"]
+                self.assertEqual(r["auth_class"], "public-or-unclassified", f"{bad}: {r}")
+
+            # Verify v2.9.4 fingerprint salts bumped in both binaries
+            self.assertIn("react-cache-v294", (TOOLS_DIR / "route-auth-map").read_text(encoding="utf-8"))
+            self.assertIn("py_auth_helpers_v294", (TOOLS_DIR / "fleet-repo-map").read_text(encoding="utf-8"))
+
+            g_out = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "fleet-repo-map"), "graph", "--root", str(root), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            graph = json.loads(g_out.stdout)
+            py_routes = {r["route"]: r for r in graph["nodes"]["routes"] if r.get("file") == "solver/server.py"}
+            self.assertEqual(py_routes["/authz-hmac"]["auth_class"], "cron-or-token")
+            self.assertEqual(py_routes["/authz-secrets"]["auth_class"], "cron-or-token")
+            for bad_path in ("/bad-inverted", "/bad-log", "/bad-fail-open", "/bad-or-bypass", "/bad-nested", "/bad-async", "/bad-redef", "/bad-match"):
+                self.assertEqual(py_routes[bad_path]["auth_class"], "public-or-unclassified", f"{bad_path}: {py_routes[bad_path]}")
