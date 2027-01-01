@@ -1,0 +1,453 @@
+name: Fleet PR Hygiene
+
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    # Daily at 09:17 UTC — observe-only ping for stale drafts (>7d) and conflicting PRs (>14d)
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  delete-closed-pr-branch:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Evaluate branch eligibility and PR SHA agreement
+        id: check
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          FLEET_PR_HYGIENE_ENFORCE: ${{ vars.FLEET_PR_HYGIENE_ENFORCE || 'false' }}
+        with:
+          script: |
+            const eventPr = context.payload.pull_request;
+            const branch = eventPr.head.ref;
+            const sha = eventPr.head.sha;
+            const { owner, repo } = context.repo;
+            const defaultBranch = context.payload.repository?.default_branch || 'main';
+            const enforce = process.env.FLEET_PR_HYGIENE_ENFORCE === 'true';
+
+            // 0. Standing clean-room & level-zero observe hold (enforced independently of rollout flags!)
+            const heldExact = new Set(['ledgercheck', 'lcui', 'fliff-kalshi-tracker', 'fleet-sync']);
+            const repoLow = repo.toLowerCase();
+            if (heldExact.has(repoLow) || repoLow.startsWith('lc-') || repoLow.startsWith('.lc-') || repoLow.includes('ledgercheck') || repoLow.includes('fliff')) {
+              core.info(`Repository ${owner}/${repo} is under standing clean-room/observe hold; refusing any branch deletion.`);
+              return;
+            }
+
+            // 1. Re-fetch live PR state & verify explicit merged === false + live PR head SHA still matches event SHA
+            const livePrRes = await github.rest.pulls.get({ owner, repo, pull_number: eventPr.number });
+            const livePr = livePrRes?.data;
+            if (!livePr || livePr.state !== 'closed' || livePr.merged !== false || livePr.head?.sha !== sha || livePr.head?.ref !== branch) {
+              core.info(`Skipping PR #${eventPr.number}: state=${livePr?.state}, merged=${String(livePr?.merged)}, live_sha=${livePr?.head?.sha}, event_sha=${sha}`);
+              return;
+            }
+
+            // 2. Protected branch names & prefixes are NEVER auto-deleted
+            const protectedExact = new Set([defaultBranch, 'main', 'master', 'production', 'staging', 'release', 'develop', 'gh-pages']);
+            const protectedPrefixes = ['release/', 'release-', 'hotfix/', 'backup/', 'preserve/', 'preservation-'];
+            if (protectedExact.has(branch) || protectedPrefixes.some((p) => branch.startsWith(p))) {
+              core.info(`Skipping protected branch: ${branch}`);
+              return;
+            }
+
+            // 3. Only auto-delete known disposable branch prefixes with shell-safe literal ref characters
+            //    (prevents shell variable/quote expansion in copy-paste recovery receipts, e.g. fix/price-$USD)
+            const disposablePrefixes = [
+              'fix/', 'feat/', 'chore/', 'perf/', 'refactor/', 'repair/',
+              'ci/', 'docs/', 'test/', 'tests/', 'sec/', 'queue/', 'facility/',
+              'wave/', 'wave-', 'codex/', 'astra/', 'renovate/', 'dependabot/'
+            ];
+            if (!disposablePrefixes.some((p) => branch.startsWith(p))) {
+              core.info(`Skipping non-disposable branch prefix: ${branch}`);
+              return;
+            }
+            if (!/^[A-Za-z0-9._\/-]+$/.test(branch) || branch.includes('..')) {
+              core.info(`Skipping branch with shell-unsafe or non-standard characters: ${branch}`);
+              return;
+            }
+
+            // 4. Safety check: ensure NO open PR uses this branch as head OR base (guards stacked PRs, reopens & malformed responses)
+            const [openHeads, openBases] = await Promise.all([
+              github.rest.pulls.list({ owner, repo, state: 'open', head: `${owner}:${branch}`, per_page: 5 }),
+              github.rest.pulls.list({ owner, repo, state: 'open', base: branch, per_page: 5 }),
+            ]);
+            if (!Array.isArray(openHeads?.data) || !Array.isArray(openBases?.data)) {
+              core.info(`Indeterminate open-PR API response for ${branch}; refusing branch deletion.`);
+              return;
+            }
+            if (openHeads.data.length > 0 || openBases.data.length > 0) {
+              core.info(`Keeping ${branch}: referenced by open PR (heads=${openHeads.data.length}, bases=${openBases.data.length}).`);
+              return;
+            }
+
+            // 5. Verify exact remote ref exists (guarding against prefix-array HTTP 200) & matches closed PR SHA
+            let refData;
+            try {
+              const res = await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` });
+              refData = res.data;
+            } catch (err) {
+              if (err.status === 404) {
+                core.info(`Branch ${branch} not found/accessible via refs API (HTTP 404); skipping deletion.`);
+                return;
+              }
+              throw err;
+            }
+            if (Array.isArray(refData) || refData.ref !== `refs/heads/${branch}`) {
+              core.info(`Exact branch refs/heads/${branch} not found (already deleted).`);
+              return;
+            }
+            if (refData.object.sha !== sha) {
+              core.info(`Keeping ${branch}: remote HEAD (${refData.object.sha}) moved past closed PR SHA (${sha}).`);
+              return;
+            }
+
+            if (!enforce) {
+              core.info(`[OBSERVE] Would verify refs/pull/${eventPr.number}/head==${sha}, commit receipt, and atomically delete refs/heads/${branch}.`);
+              return;
+            }
+
+            core.setOutput('eligible', 'true');
+            core.setOutput('branch', branch);
+            core.setOutput('sha', sha);
+            core.setOutput('pr_number', String(eventPr.number));
+
+      - name: Independently verify durable recovery ref (refs/pull/N/head == exact SHA)
+        id: verify_recovery
+        if: steps.check.outputs.eligible == 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.check.outputs.pr_number }}
+          TARGET_SHA: ${{ steps.check.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tmp_repo="$(mktemp -d)"
+          trap 'rm -rf "$tmp_repo"' EXIT
+          git init -q --bare "$tmp_repo"
+          auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          set +e
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="$auth_hdr" \
+            git -C "$tmp_repo" fetch --no-tags --depth=1 \
+            "https://github.com/${GITHUB_REPOSITORY}.git" \
+            "+refs/pull/${PR_NUMBER}/head:refs/verify/pr-head" >/dev/null 2>&1
+          frc=$?
+          set -e
+          if [ "$frc" -ne 0 ]; then
+            echo "Recovery ref refs/pull/${PR_NUMBER}/head could not be fetched; refusing delete."
+            echo "verified=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          got_sha=$(git -C "$tmp_repo" rev-parse --verify --quiet refs/verify/pr-head || true)
+          got_type=$(git -C "$tmp_repo" cat-file -t "$got_sha" 2>/dev/null || true)
+          if [ "$got_sha" = "$TARGET_SHA" ] && [ "$got_type" = "commit" ]; then
+            echo "Verified refs/pull/${PR_NUMBER}/head == ${TARGET_SHA} (commit object fetched)."
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Recovery ref mismatch (got=${got_sha} type=${got_type}, expected=${TARGET_SHA}); refusing delete."
+            echo "verified=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit durable pre-deletion receipt, re-verify live PR usage, and execute atomic CAS delete
+        id: execute_cas
+        if: steps.verify_recovery.outputs.verified == 'true'
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_BRANCH: ${{ steps.check.outputs.branch }}
+          TARGET_SHA: ${{ steps.check.outputs.sha }}
+          PR_NUMBER: ${{ steps.check.outputs.pr_number }}
+        with:
+          script: |
+            const { execFileSync, spawnSync } = require('child_process');
+            const fs = require('fs');
+            const os = require('os');
+            const path = require('path');
+
+            const { owner, repo } = context.repo;
+            const prNumber = Number(process.env.PR_NUMBER);
+            const branch = process.env.TARGET_BRANCH;
+            const sha = process.env.TARGET_SHA;
+
+            // 0. Re-assert standing clean-room & level-zero observe hold before any mutation
+            const heldExact = new Set(['ledgercheck', 'lcui', 'fliff-kalshi-tracker', 'fleet-sync']);
+            const repoLow = repo.toLowerCase();
+            if (heldExact.has(repoLow) || repoLow.startsWith('lc-') || repoLow.startsWith('.lc-') || repoLow.includes('ledgercheck') || repoLow.includes('fliff')) {
+              core.info(`Repository ${owner}/${repo} is under standing hold; refusing mutation.`);
+              return;
+            }
+
+            const makeBody = (statusLabel) => [
+              `### Fleet PR Hygiene — Recovery Receipt (${statusLabel})`,
+              `- **Branch:** \`refs/heads/${branch}\``,
+              `- **Pinned HEAD SHA:** \`${sha}\``,
+              `- **Verified recovery ref:** \`refs/pull/${prNumber}/head\` (independently fetched & verified before deletion)`,
+              `- **Verified restore:** \`git fetch origin pull/${prNumber}/head && [ "$(git rev-parse FETCH_HEAD)" = '${sha}' ] && git push origin 'FETCH_HEAD:refs/heads/${branch}'\``,
+            ].join('\n');
+
+            // 1. Commit durable pre-deletion receipt BEFORE any remote ref mutation & validate returned comment ID
+            const commentRes = await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: prNumber,
+              body: makeBody('Pending Atomic Delete'),
+            });
+            const commentId = commentRes?.data?.id;
+            if (!Number.isSafeInteger(commentId) || commentId <= 0) {
+              core.setOutput('outcome', 'INDETERMINATE');
+              throw new Error(`Invalid receipt comment ID returned by GitHub API: ${String(commentId)}`);
+            }
+            core.setOutput('receipt_comment_id', String(commentId));
+
+            // 2. Final live PR state (explicit merged === false) + exact head SHA + open-PR array re-check before CAS push
+            const [livePrRes2, openHeads2, openBases2] = await Promise.all([
+              github.rest.pulls.get({ owner, repo, pull_number: prNumber }),
+              github.rest.pulls.list({ owner, repo, state: 'open', head: `${owner}:${branch}`, per_page: 5 }),
+              github.rest.pulls.list({ owner, repo, state: 'open', base: branch, per_page: 5 }),
+            ]);
+            const livePr2 = livePrRes2?.data;
+            if (
+              !livePr2 ||
+              livePr2.state !== 'closed' ||
+              livePr2.merged !== false ||
+              livePr2.head?.sha !== sha ||
+              livePr2.head?.ref !== branch ||
+              !Array.isArray(openHeads2?.data) ||
+              !Array.isArray(openBases2?.data) ||
+              openHeads2.data.length > 0 ||
+              openBases2.data.length > 0
+            ) {
+              core.setOutput('outcome', 'KEPT_PRECHECK');
+              return;
+            }
+
+            // 3. Atomic compare-and-swap delete via --force-with-lease (auth via GIT_CONFIG_* env vars only)
+            const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-cas-'));
+            try {
+              execFileSync('git', ['init', '-q', '--bare', tmpRepo], { stdio: 'pipe' });
+              const authHdr = 'Authorization: Basic ' + Buffer.from(`x-access-token:${process.env.GITHUB_TOKEN}`).toString('base64');
+              const gitEnv = {
+                ...process.env,
+                GIT_TERMINAL_PROMPT: '0',
+                GIT_CONFIG_COUNT: '1',
+                GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
+                GIT_CONFIG_VALUE_0: authHdr,
+              };
+              const res = spawnSync(
+                'git',
+                [
+                  '-C', tmpRepo, 'push',
+                  `https://github.com/${owner}/${repo}.git`,
+                  `--force-with-lease=refs/heads/${branch}:${sha}`,
+                  `:refs/heads/${branch}`,
+                ],
+                { env: gitEnv, encoding: 'utf8', timeout: 60000 }
+              );
+              if (res.status === 0) {
+                core.setOutput('outcome', 'DELETED');
+                return;
+              }
+              core.info(`CAS push returned status=${res.status}: ${(res.stderr || res.stdout || '').trim()}`);
+              // Resolve ambiguous/error push outcome against live remote ref state (only positively established absence = DELETED_AFTER_ERROR!)
+              try {
+                const checkRef = await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` });
+                const data = checkRef?.data;
+                if (Array.isArray(data)) {
+                  const allValid =
+                    data.length > 0 &&
+                    data.every((x) => x && typeof x === 'object' && typeof x.ref === 'string' && x.ref.startsWith(`refs/heads/${branch}`));
+                  if (!allValid) {
+                    core.setOutput('outcome', 'INDETERMINATE');
+                  } else {
+                    const exactPresent = data.some((x) => x.ref === `refs/heads/${branch}`);
+                    core.setOutput('outcome', exactPresent ? 'KEPT_CAS_REFUSED' : 'DELETED_AFTER_ERROR');
+                  }
+                } else if (data && typeof data === 'object' && data.ref === `refs/heads/${branch}`) {
+                  core.setOutput('outcome', 'KEPT_CAS_REFUSED');
+                } else {
+                  core.setOutput('outcome', 'INDETERMINATE');
+                }
+              } catch (refErr) {
+                if (refErr.status === 404) {
+                  try {
+                    const repoCheck = await github.rest.repos.get({ owner, repo });
+                    const fullName = repoCheck?.data?.full_name || '';
+                    const defBr = repoCheck?.data?.default_branch || '';
+                    if (
+                      fullName.toLowerCase() === `${owner}/${repo}`.toLowerCase() &&
+                      typeof defBr === 'string' &&
+                      defBr.length > 0 &&
+                      defBr !== branch
+                    ) {
+                      // Prove authoritative Git-ref read access on a DISTINCT default branch with a valid Git OID!
+                      const defRef = await github.rest.git.getRef({ owner, repo, ref: `heads/${defBr}` });
+                      const dData = defRef?.data;
+                      const dSha = dData?.object?.sha;
+                      if (
+                        dData &&
+                        !Array.isArray(dData) &&
+                        dData.ref === `refs/heads/${defBr}` &&
+                        typeof dSha === 'string' &&
+                        /^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(dSha)
+                      ) {
+                        core.setOutput('outcome', 'DELETED_AFTER_ERROR');
+                      } else {
+                        core.setOutput('outcome', 'INDETERMINATE');
+                      }
+                    } else {
+                      core.setOutput('outcome', 'INDETERMINATE');
+                    }
+                  } catch (_repoErr) {
+                    core.setOutput('outcome', 'INDETERMINATE');
+                  }
+                } else {
+                  core.setOutput('outcome', 'INDETERMINATE');
+                }
+              }
+            } finally {
+              fs.rmSync(tmpRepo, { recursive: true, force: true });
+            }
+
+      - name: Finalize pre-deletion receipt status
+        if: always() && steps.execute_cas.outputs.receipt_comment_id != ''
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          TARGET_BRANCH: ${{ steps.check.outputs.branch }}
+          TARGET_SHA: ${{ steps.check.outputs.sha }}
+          PR_NUMBER: ${{ steps.check.outputs.pr_number }}
+          RECEIPT_COMMENT_ID: ${{ steps.execute_cas.outputs.receipt_comment_id }}
+          CAS_OUTCOME: ${{ steps.execute_cas.outputs.outcome || 'INDETERMINATE' }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const prNumber = Number(process.env.PR_NUMBER);
+            const branch = process.env.TARGET_BRANCH;
+            const sha = process.env.TARGET_SHA;
+
+            // 0. Re-assert standing clean-room & level-zero observe hold before any mutation
+            const heldExact = new Set(['ledgercheck', 'lcui', 'fliff-kalshi-tracker', 'fleet-sync']);
+            const repoLow = repo.toLowerCase();
+            if (heldExact.has(repoLow) || repoLow.startsWith('lc-') || repoLow.startsWith('.lc-') || repoLow.includes('ledgercheck') || repoLow.includes('fliff')) {
+              core.info(`Repository ${owner}/${repo} is under standing hold; refusing mutation.`);
+              return;
+            }
+            const labels = {
+              DELETED: 'Deleted via Atomic CAS',
+              KEPT_PRECHECK: 'KEPT — PR state or open-PR usage changed before delete',
+              KEPT_CAS_REFUSED: 'KEPT — Atomic CAS refused (branch moved or protected)',
+              DELETED_AFTER_ERROR: 'Deleted (verified absent after push transport error)',
+              INDETERMINATE: 'INDETERMINATE — Push/API error; inspect remote branch manually',
+            };
+            const statusLabel = labels[process.env.CAS_OUTCOME] || labels.INDETERMINATE;
+            await github.rest.issues.updateComment({
+              owner,
+              repo,
+              comment_id: Number(process.env.RECEIPT_COMMENT_ID),
+              body: [
+                `### Fleet PR Hygiene — Recovery Receipt (${statusLabel})`,
+                `- **Branch:** \`refs/heads/${branch}\``,
+                `- **Pinned HEAD SHA:** \`${sha}\``,
+                `- **Verified recovery ref:** \`refs/pull/${prNumber}/head\` (independently fetched & verified before deletion)`,
+                `- **Verified restore:** \`git fetch origin pull/${prNumber}/head && [ "$(git rev-parse FETCH_HEAD)" = '${sha}' ] && git push origin 'FETCH_HEAD:refs/heads/${branch}'\``,
+              ].join('\n'),
+            });
+
+  stale-pr-ping:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: fleet-pr-hygiene-stale-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Flag idle Draft PRs (>7d) and Conflicting PRs (>14d)
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          FLEET_PR_HYGIENE_STALE_PING: ${{ vars.FLEET_PR_HYGIENE_STALE_PING || 'false' }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const heldExact = new Set(['ledgercheck', 'lcui', 'fliff-kalshi-tracker', 'fleet-sync']);
+            const repoLow = repo.toLowerCase();
+            if (heldExact.has(repoLow) || repoLow.startsWith('lc-') || repoLow.startsWith('.lc-') || repoLow.includes('ledgercheck') || repoLow.includes('fliff')) {
+              core.info(`Repository ${owner}/${repo} is under standing clean-room/observe hold; skipping stale-PR ping.`);
+              return;
+            }
+            const now = Date.now();
+            const DAY_MS = 86400 * 1000;
+            const MARKER = '<!-- fleet-pr-hygiene-ping -->';
+            const sinceIso = new Date(now - 7 * DAY_MS).toISOString();
+            const postComments = process.env.FLEET_PR_HYGIENE_STALE_PING === 'true';
+
+            const prs = await github.paginate(github.rest.pulls.list, {
+              owner,
+              repo,
+              state: 'open',
+              per_page: 100,
+            });
+            // Sort oldest-updated first; scan up to 120 aged PRs and stop after 20 actionable pings
+            // so already-pinged/non-actionable old PRs cannot starve newer actionable candidates.
+            prs.sort((a, b) => Date.parse(a.updated_at) - Date.parse(b.updated_at));
+
+            let scanned = 0;
+            let actionable = 0;
+            for (const item of prs) {
+              const updatedDays = (now - Date.parse(item.updated_at)) / DAY_MS;
+              if (updatedDays < 7) continue;
+              if (scanned >= 120 || actionable >= 20) {
+                core.info(`Reached per-run budget (scanned=${scanned}, actionable=${actionable}); remainder deferred.`);
+                break;
+              }
+              scanned++;
+
+              const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: item.number });
+              if (pr.state !== 'open') continue;
+              const freshUpdatedDays = (Date.now() - Date.parse(pr.updated_at)) / DAY_MS;
+              const isStaleDraft = pr.draft && freshUpdatedDays >= 7;
+              const isStaleConflict = pr.mergeable_state === 'dirty' && freshUpdatedDays >= 14;
+              if (!isStaleDraft && !isStaleConflict) continue;
+
+              const recentComments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: pr.number,
+                since: sinceIso,
+                per_page: 100,
+              });
+              if (recentComments.some((c) => c.body && c.body.includes(MARKER))) continue;
+
+              actionable++;
+              const reasons = [];
+              if (isStaleDraft) reasons.push(`Draft idle for **${Math.floor(freshUpdatedDays)}d** (threshold: 7d)`);
+              if (isStaleConflict) reasons.push(`Merge conflicts unresolved for **${Math.floor(freshUpdatedDays)}d** (threshold: 14d)`);
+
+              if (!postComments) {
+                core.info(`[OBSERVE] Would ping PR #${pr.number}: ${reasons.join('; ')}`);
+                continue;
+              }
+
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: pr.number,
+                body: [
+                  MARKER,
+                  `### Fleet PR Hygiene Notice`,
+                  ...reasons.map((r) => `- ${r}`),
+                  ``,
+                  `Please update, mark ready, or close if superseded.`,
+                ].join('\n'),
+              });
+            }
